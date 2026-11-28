@@ -21489,6 +21489,26 @@ mod tests {
             })
         }
 
+        /// Confirming a delete closes the dialog and queues `target` for the
+        /// trash on the next tick (a runner-owned `PlatformServices` call),
+        /// rather than removing it inline.
+        fn assert_trash_queued(engine: &crate::core::Engine, target: &std::path::Path, via: &str) {
+            assert!(
+                target.exists(),
+                "{via} must not remove the target inline -- the move happens \
+                 via a queued MoveToTrash action on the next tick"
+            );
+            let actions = &engine.pending_platform_actions;
+            assert!(
+                actions.iter().any(|a| matches!(
+                    a,
+                    crate::core::engine::PendingPlatformAction::MoveToTrash { path, is_dir }
+                        if path == target && !*is_dir
+                )),
+                "{via} must queue a MoveToTrash action for the target; got {actions:?}"
+            );
+        }
+
         #[test]
         fn delete_dialog_click_on_delete_deletes_like_enter() {
             let dir = scratch_project("click_delete");
@@ -21515,10 +21535,7 @@ mod tests {
                 "clicking Delete must close the dialog; screen:\n{}",
                 driver.screen()
             );
-            assert!(
-                !target.exists(),
-                "clicking Delete must delete the target, exactly as Enter does"
-            );
+            assert_trash_queued(&h.engine.borrow(), &target, "clicking Delete");
             let _ = std::fs::remove_dir_all(&dir);
         }
 
@@ -21538,7 +21555,7 @@ mod tests {
                 "Enter must close the dialog; screen:\n{}",
                 driver.screen()
             );
-            assert!(!target.exists(), "Enter must delete the target");
+            assert_trash_queued(&h.engine.borrow(), &target, "Enter");
             let _ = std::fs::remove_dir_all(&dir);
         }
 
@@ -21559,7 +21576,7 @@ mod tests {
                 "the Delete hotkey must close the dialog; screen:\n{}",
                 driver.screen()
             );
-            assert!(!target.exists(), "the Delete hotkey must delete the target");
+            assert_trash_queued(&h.engine.borrow(), &target, "the Delete hotkey");
             let _ = std::fs::remove_dir_all(&dir);
         }
 
