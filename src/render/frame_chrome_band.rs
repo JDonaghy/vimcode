@@ -15,15 +15,15 @@ use super::*;
 // **Not in this band, deliberately** — the rungs quadraui already owns:
 //
 //   * the **activity bar** and the **sidebar separator**. On both live paths
-//     `AppShell::render` (quadraui `compose::app_shell`) paints these *before*
+//     `ShellView::render` (quadraui `compose::app_shell`) paints these *before*
 //     `render_content` is entered. The test-only `draw_frame` was deleted when
 //     it had no production caller.
 //   * the **debug toolbar**, **quickfix panel** and **bottom panel**. These are
-//     vimcode's own stacked bottom chrome, which `AppShellLayout` has no concept
+//     vimcode's own stacked bottom chrome, which `ShellLayout` has no concept
 //     of. They are chrome, but they are *not* part of this slice.
 //
 // **Why here and not in quadraui**, for the five rungs that *are* in the band:
-// `AppShell` composes the *shell's* own zones and stops there; the menu row's
+// `ShellView` composes the *shell's* own zones and stops there; the menu row's
 // contents, the wildmenu, the global status line and the Vim command line are
 // vimcode's app-level surfaces, and the sidebar *body* is explicitly handed back
 // to the app as `sidebar_content_bounds` for the app to fill. quadraui states no
@@ -74,22 +74,22 @@ impl FrameMetrics {
 /// painter-order vs. ratatui cell coalescence).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FrameOp {
-    /// The reserved title-bar band (`AppShellLayout::title_bar_bounds`):
+    /// The reserved title-bar band (`ShellLayout::title_bar_bounds`):
     /// measure the menu bar, publish the band's rect for hit-testing, and work
     /// out where the command centre / window controls go.
     ///
     /// Measure-only on **both** backends. The band is actually *painted* from
-    /// [`FrameOp::MenuDropdown`], because `MenuSystem::render` repaints
-    /// `draw_menu_bar` across the whole band and would erase anything laid down
+    /// [`FrameOp::MenuDropdown`], because `AppMenu::render` repaints
+    /// the menu bar across the whole band and would erase anything laid down
     /// first. It is still the first rung of the sequence: every later rung's gate,
     /// and the dropdown arm itself, read the rect this one publishes.
     MenuRow,
-    /// The *active panel's body*, into `AppShellLayout::sidebar_content_bounds`
+    /// The *active panel's body*, into `ShellLayout::sidebar_content_bounds`
     /// — explorer / search / debug / source control / extensions / AI / plugin
     /// extension panels. The surrounding sidebar chrome (header, activity bar,
     /// separator) is quadraui's, painted before `render_content` is entered.
     SidebarPanel,
-    /// The command-line Tab-completion bar (`Backend::draw_status_bar` with
+    /// The command-line Tab-completion bar (`render::draw_status_bar` with
     /// [`wildmenu_to_status_bar`]).
     Wildmenu,
     /// The global status line — drawn only when per-window status lines are
@@ -101,29 +101,29 @@ pub enum FrameOp {
     /// The folder / workspace picker modal — the first rung of the overlay
     /// tail.
     ///
-    /// `quadraui::FolderPickerController` renders through the existing
-    /// `Palette` primitive (`Backend::draw_palette`) on **both** backends.
+    /// `quadraui::FolderPicker` renders through the existing
+    /// `Palette` widget (painted with `draw_dyn`) on **both** backends.
     FolderPicker,
-    /// `MenuSystem::render` — repaints the whole title-bar band, so it must
+    /// `AppMenu::render` — repaints the whole title-bar band, so it must
     /// come before anything else that draws into that band. On GTK this arm
     /// also paints the app-icon slot and the inline window controls.
     ///
     /// First rung of the overlay tail, and gated identically to
     /// [`Self::MenuRow`] — the band it paints is the band that rung measured.
     MenuDropdown,
-    /// `Backend::draw_command_center`. Must follow [`Self::MenuDropdown`]:
-    /// `MenuSystem::render` repaints `draw_menu_bar` across the entire band,
+    /// The Command Center widget. Must follow [`Self::MenuDropdown`]:
+    /// `AppMenu::render` repaints the menu bar across the entire band,
     /// including the command centre's columns, and painting the centre first
     /// left a populated-but-invisible `command_center_layout` on both backends.
     CommandCenter,
-    /// `Backend::draw_find_replace`.
+    /// `DrawsPrimitives::draw_primitive`.
     FindReplace,
     /// The unified picker / command palette — [`paint_picker_rung`] on both
     /// backends.
     UnifiedPicker,
-    /// The Ctrl+Tab MRU popup (`Backend::draw_list`).
+    /// The Ctrl+Tab MRU popup (a `ListView` widget).
     TabSwitcher,
-    /// `Backend::draw_context_menu`.
+    /// The in-window context menu (`render::draw_context_menu`).
     ContextMenu,
     /// The change-review surface — [`paint_change_review_rung`] on both backends.
     /// A full-viewport `quadraui::DiffView` for the currently-shown proposed
@@ -141,10 +141,10 @@ pub enum FrameOp {
     /// `Engine::handle_key`, clicks in `App::handle_mouse_click_msg`) rather
     /// than through [`route_modal_overlay_click`].
     PluginViewModal,
-    /// `Backend::draw_dialog` — modal, so above every rung but the toasts,
+    /// The modal dialog (`render::draw_dialog`) — modal, so above every rung but the toasts,
     /// matching [`route_modal_overlay_click`]'s own arbitration.
     Dialog,
-    /// `Backend::draw_toast_stack` — top of the sequence on both backends, and
+    /// The `ToastOverlay` widget via `draw_dyn` — top of the sequence on both backends, and
     /// the first rung [`route_modal_overlay_click`] arbitrates.
     ToastStack,
 }
@@ -215,7 +215,7 @@ pub const FRAME_Z_ORDER: [FrameOp; 17] = [
 /// exactly these rungs must have been composed, in this order".
 ///
 /// Twelve of the fourteen fields are derived from `ScreenLayout` +
-/// `AppShellLayout` by [`Self::from_screen`]. The two that are not
+/// `ShellLayout` by [`Self::from_screen`]. The two that are not
 /// (`toast_stack`, and any backend-specific suppression) are left to the
 /// caller, because they are engine/geometry state rather than screen state.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -228,7 +228,7 @@ pub struct FramePresence {
     /// See [`FrameOp::FolderPicker`]. Not derivable from `ScreenLayout` (the
     /// picker lives on each backend's own shell app / `App`, not the shared
     /// engine), so [`Self::from_screen`] leaves it `false` and the caller
-    /// sets it from its own `Option<FolderPickerController>`.
+    /// sets it from its own `Option<FolderPicker>`.
     pub folder_picker: bool,
     pub menu_dropdown: bool,
     pub command_center: bool,
@@ -244,7 +244,7 @@ pub struct FramePresence {
 }
 
 impl FramePresence {
-    /// The eleven rungs whose gate is a `ScreenLayout` / `AppShellLayout`
+    /// The eleven rungs whose gate is a `ScreenLayout` / `ShellLayout`
     /// field, so a caller only has to supply `toast_stack` (engine state).
     ///
     /// `layout` supplies the shell-reserved bands (title bar, sidebar content)
@@ -252,10 +252,10 @@ impl FramePresence {
     /// line tall", in the caller's own units — see [`FrameMetrics`].
     pub fn from_screen(
         screen: &ScreenLayout,
-        layout: &quadraui::AppShellLayout,
+        layout: &quadraui::ShellLayout,
         metrics: FrameMetrics,
     ) -> Self {
-        // `title_bar_bounds` is `Some` only while `AppShell::set_title_bar_visible`
+        // `title_bar_bounds` is `Some` only while `ShellView::set_title_bar_visible`
         // is set — but the band can still be degenerate on a window too small to hold
         // it, and a degenerate band must not be measured (its `menu_bar_layout` would
         // hand the command centre and the window controls a zero-width strip and leave
@@ -393,7 +393,7 @@ pub fn paint_wildmenu_rung(
     rect: quadraui::Rect,
 ) {
     let bar = wildmenu_to_status_bar(wm, theme);
-    let _ = b.draw_status_bar_interactive(rect, &bar, &quadraui::InteractionState::new());
+    let _ = crate::render::draw_status_bar(b, rect, &bar, &quadraui::InteractionState::new());
 }
 
 /// The [`FrameOp::StatusBar`] (global status line) rung's whole body on both
@@ -408,8 +408,8 @@ pub fn paint_global_status_bar_rung(
     rect: quadraui::Rect,
 ) -> quadraui::StatusBarLayout {
     engine.global_status_rect.set(rect);
-    let _ = b.draw_status_bar_interactive(rect, bar, &quadraui::InteractionState::new());
-    b.status_bar_layout(rect, bar)
+    let _ = crate::render::draw_status_bar(b, rect, bar, &quadraui::InteractionState::new());
+    crate::render::status_bar_layout(b, rect, bar)
 }
 
 /// The [`FrameOp::FindReplace`] rung's whole body on both backends.
@@ -422,7 +422,8 @@ pub fn paint_find_replace_rung(
     panel: &FindReplacePanel,
     viewport: quadraui::Rect,
 ) {
-    b.draw_find_replace(viewport, panel);
+    let rect = panel.anchored_rect(&*b, viewport);
+    quadraui::DrawsPrimitives::draw_primitive(b, rect, panel);
 }
 
 /// The [`FrameOp::CommandCenter`] rung's whole body on both backends.
@@ -436,14 +437,14 @@ pub fn paint_command_center_rung(
     rect: quadraui::Rect,
     cc: &quadraui::CommandCenter,
 ) {
-    let layout = b.draw_command_center(rect, cc);
+    let layout = crate::render::draw_widget_plain(b, rect, cc);
     engine.command_center_layout.replace(Some(layout));
 }
 
 /// The backdrop scrim colour painted behind modal overlays
 /// ([`paint_picker_rung`]): semi-transparent black, signalling modality by
 /// separating the popup from the editor band behind it. Backends that
-/// composite alpha (GTK) blend it into a dim tint; TUI's `draw_solid_fill`
+/// composite alpha (GTK) blend it into a dim tint; TUI's `fill_solid`
 /// drops the alpha channel and fills the band with flat scrim-coloured cells
 /// instead, the terminal-idiomatic equivalent. Either way the fill is confined
 /// to [`modal_scrim_rect`], so the chrome around the editor band stays
@@ -502,7 +503,7 @@ pub fn modal_scrim_rect(
 /// geometry cheaply at click time instead and ignores the return value.
 ///
 /// Paints [`MODAL_SCRIM_COLOR`] into `scrim_rect` before the popup itself, via
-/// `Backend::draw_solid_fill` — the one rect-fill primitive every backend
+/// `render::fill_solid` — the one rect-fill primitive every backend
 /// implements — so the editor/sidebar behind the picker dim on every backend
 /// with zero per-backend code here. `scrim_rect` is the caller's own concern:
 /// it must cover only the editor/sidebar band, never a chrome rung
@@ -523,12 +524,12 @@ pub fn paint_picker_rung(
     sizing: &PickerSizing,
     theme: &Theme,
 ) -> quadraui::Rect {
-    b.draw_solid_fill(scrim_rect, MODAL_SCRIM_COLOR);
+    super::fill_solid(b, scrim_rect, MODAL_SCRIM_COLOR);
     let has_preview = picker.preview.is_some();
     let geo = PickerGeometry::compute(viewport, picker.items.len(), has_preview, sizing);
     let palette = picker_panel_to_palette(picker, theme);
     let rect = quadraui::Rect::new(geo.popup_x, geo.popup_y, geo.popup_w, geo.popup_h);
-    b.draw_palette(rect, &palette);
+    let _ = crate::render::draw_widget_plain(b, rect, &palette);
     rect
 }
 
@@ -599,9 +600,7 @@ pub fn context_menu_state_to_panel(cm: &crate::core::engine::ContextMenuState) -
 /// `open` state, so there is nothing to leak when this transient instance
 /// is dropped at the end of the call. A persistent controller would only
 /// matter for driving the `Custom` branch too, which vimcode does not
-/// route through this controller — see [`paint_context_menu_rung`]'s doc
-/// for the capability gap (no `MouseMove` hover) that keeps the in-window
-/// path on vimcode's own state for now.
+/// route through this controller — see [`paint_context_menu_rung`]'s doc.
 ///
 /// Uses the same `ContextMenu`/`WidgetId`s [`paint_context_menu_rung`]'s
 /// in-window path does, so `UiEvent::ContextMenuItemActivated` resolves
@@ -628,14 +627,15 @@ pub fn show_context_menu_now(
 /// panel (to make room for the ASCII border) is per-backend geometry prep and
 /// stays at the call site, not here.
 ///
-/// # Why this stays vimcode's own state instead of quadraui controller
+/// # State, placement and routing
 ///
-/// [`quadraui::ContextMenuController`] matches only `KeyPressed(Escape/Down/Up/
-/// Enter)` and `MouseDown` — there is no `MouseMove` arm — so it cannot
-/// host vimcode's tested hover-follows-pointer behaviour. The highlighted row
-/// must move as the mouse moves over it, before any click. Once quadraui grows a
-/// `MouseMove` hover arm for `ContextMenuController::handle`, this rung, the
-/// click routing, and related state can fold into the controller.
+/// The menu paints as quadraui's `ContextMenu` widget, but its open state,
+/// selected row, placement ([`context_menu_generic_layout`]) and click and
+/// hover routing are vimcode's own (`Engine::context_menu`,
+/// `route_modal_overlay_click`). [`quadraui::ContextMenuController`] owns
+/// all of those itself, hover-follows-pointer included.
+// TODO(#2177): move the in-window menu's state, placement and routing onto
+// `quadraui::ContextMenuController`.
 pub fn paint_context_menu_rung(
     b: &mut dyn quadraui::Backend,
     panel: &ContextMenuPanel,
@@ -644,31 +644,28 @@ pub fn paint_context_menu_rung(
     line_height: f64,
     border_chrome_inset: f64,
 ) -> quadraui::ContextMenuLayout {
+    let row_heights = crate::render::context_menu_row_heights(b);
     let (menu, layout) = context_menu_generic_layout(
         panel,
         viewport,
         char_width,
         line_height,
         border_chrome_inset,
+        row_heights,
     );
-    let _ = b.draw_context_menu(&menu, &layout);
+    crate::render::draw_context_menu(b, &menu, &layout);
     layout
 }
 
 /// The [`FrameOp::Dialog`] rung's whole body on both backends.
 ///
-/// `char_width`/`line_height` are [`dialog_generic_layout`]'s — GTK passes
-/// its measured pixel metrics, TUI passes `1.0`/`1.0` for one cell.
 pub fn paint_dialog_rung(
     b: &mut dyn quadraui::Backend,
     panel: &DialogPanel,
     viewport: quadraui::Rect,
-    char_width: f64,
-    line_height: f64,
 ) -> quadraui::DialogLayout {
-    let (dialog, layout) = dialog_generic_layout(panel, viewport, char_width, line_height);
-    let _ = b.draw_dialog(&dialog, &layout);
-    layout
+    let dialog = dialog_panel_to_quadraui_dialog(panel);
+    crate::render::draw_dialog(b, viewport, &dialog)
 }
 
 /// The [`FrameOp::ToastStack`] rung's whole body on both backends.
@@ -678,7 +675,7 @@ pub fn paint_toast_stack_rung(
     stack: &quadraui::ToastOverlay,
     viewport: quadraui::Rect,
 ) {
-    let layout = b.draw_toast_overlay(viewport, stack);
+    let layout = crate::render::draw_widget_plain(b, viewport, stack).layout;
     engine.toast_layout.replace(Some(layout));
 }
 
@@ -721,7 +718,7 @@ pub fn reconcile_change_review_modal_stack(
         stack.push(change_review_modal_id(), viewport);
         // No quadraui rasteriser marks this surface painted — the
         // three `mark_painted` call sites upstream are wired only for
-        // `draw_palette`/`draw_menu`/`draw_dialog`, and the change-review
+        // the palette, menu and dialog widgets, and the change-review
         // surface is a `DiffView` + `StatusBar`, neither of which is
         // modal-capable there. Without this the entry shows up in
         // `ModalStack::unpainted_ids()` every frame it is open and each
@@ -774,7 +771,7 @@ pub fn paint_change_review_rung(
     // — see `crate::core::review::view_with_inline_comments`'s doc for why
     // this lives in core rather than as backend-specific text munging.
     let painted_view = crate::core::review::view_with_inline_comments(&review.comments, entry);
-    let _ = b.draw_diff_view(diff_rect, &painted_view);
+    quadraui::DrawsPrimitives::draw_primitive(b, diff_rect, painted_view.as_ref());
     engine.change_review_diff_rect.set(diff_rect);
 
     let decision = match entry.decision {
@@ -840,7 +837,8 @@ pub fn paint_change_review_rung(
         viewport.width,
         footer_h,
     );
-    let _ = b.draw_status_bar_interactive(footer_rect, &status, &quadraui::InteractionState::new());
+    let _ =
+        crate::render::draw_status_bar(b, footer_rect, &status, &quadraui::InteractionState::new());
 }
 
 /// Build the "you are editing a real branch checkout, not your own" status
@@ -933,7 +931,7 @@ pub struct TitleBarBands {
 /// Measure the title-bar band's two right-hand slots, in the caller's units.
 ///
 /// The [`FrameOp::MenuRow`] rung's whole body on both backends. `band` is the
-/// shell-reserved row (`AppShellLayout::title_bar_bounds`); `items` is the part
+/// shell-reserved row (`ShellLayout::title_bar_bounds`); `items` is the part
 /// of it the menu labels are laid out in.
 ///
 /// `controls_bar` is `Some` only on GTK. With `None` the controls band collapses
@@ -946,7 +944,7 @@ pub fn measure_title_bar_bands(
     menu_bar: &quadraui::MenuBar,
     controls_bar: Option<&quadraui::StatusBar>,
 ) -> TitleBarBands {
-    let mb_layout = backend.menu_bar_layout(items, menu_bar);
+    let mb_layout = quadraui::DrawsPrimitives::layout_primitive(&*backend, items, menu_bar).layout;
     // An item-less bar still starts *after* the app-icon slot, so the
     // Command Center / window controls must not be handed the icon's real
     // estate back — hence `items.x`, not `band.x`, as the fallback.
@@ -965,8 +963,7 @@ pub fn measure_title_bar_bands(
     // buttons paint at.
     let controls_start = controls_bar
         .map(|cb| {
-            backend
-                .status_bar_layout(full, cb)
+            crate::render::status_bar_layout(backend, full, cb)
                 .visible_segments
                 .iter()
                 .map(|vs| vs.bounds.x)
@@ -978,7 +975,7 @@ pub fn measure_title_bar_bands(
         // - edge_inset` never goes negative and all three buttons come back
         // — but `controls` below is narrowed to (nearly) that painted width,
         // and it is *that* narrower rect `paint_title_bar_band` hands to
-        // `Backend::draw_status_bar_interactive` for the actual paint.
+        // `render::draw_status_bar` for the actual paint.
         // `window_controls_status_bar` has no left segments, so re-laying-out
         // at a `bar_width` that only covers the buttons makes the identical
         // subtraction go negative and silently drops the front (lowest-
@@ -1052,6 +1049,7 @@ pub fn command_line_view(command: &CommandLineData) -> quadraui::CommandLine {
             None
         },
         right_align: command.right_align,
+        selection: None,
     }
 }
 

@@ -228,7 +228,7 @@ impl App {
     ///
     /// Divider hit-testing must run against the geometry the renderer used, not
     /// a parallel re-derivation: `render_content` anchors `editor_bounds` at
-    /// `AppShellLayout::main_content_bounds` (offset right by the activity
+    /// `ShellLayout::main_content_bounds` (offset right by the activity
     /// bar/sidebar, down by the title-bar band), so any handler that rebuilt
     /// bounds at `(0.0, 0.0)` hit-tested a phantom divider displaced by that offset.
     ///
@@ -239,7 +239,7 @@ impl App {
     }
 
     /// Left edge of the bottom panel as last painted — the same `x`
-    /// `render_content` hands `draw_tab_bar` / the terminal pane, i.e. the
+    /// `render_content` hands the bottom tab strip / the terminal pane, i.e. the
     /// editor's left edge, right of the activity bar and sidebar.
     ///
     /// [`render::BottomPanelMetrics::panel_left`]. Falls back to `0.0`
@@ -340,11 +340,9 @@ impl App {
     /// divider lines *within* each group.
     ///
     /// `window_editors` collects each window's owned `quadraui::Editor` for
-    /// the caller's `FrameHitMap`. `Surface::Editor` owns its `Editor` by
-    /// value, so the one pushed onto the frame is a clone taken immediately
-    /// before `window_editors` takes the original — same content, so the
-    /// map hit-tests against data identical to what was painted rather than
-    /// a second, independently-built copy that could drift.
+    /// the caller's click surfaces: the same `Editor` that was painted, so
+    /// clicks hit-test against the rect that was painted rather than a
+    /// second, independently-built copy that could drift.
     ///
     /// TUI's twin is `render_impl::render_all_windows`, which also paints its
     /// within-group separators (`render_separators`) from the same rung.
@@ -355,7 +353,6 @@ impl App {
         lh: f64,
         window_editors: &mut Vec<quadraui::Editor>,
     ) {
-        use quadraui::{ScreenLayout as QSL, Surface};
         for rw in &screen.windows {
             let editor = render::to_q_editor(rw);
             let rect = editor.rect;
@@ -364,14 +361,14 @@ impl App {
             // paints a `Form`, not buffer text — the same shared
             // `quadraui::Form` primitive + adapter
             // (`render::plugin_view_to_form`) the sidebar body already paints
-            // through, just routed through its own `FormController`/rect pair
+            // through, just routed through its own `ScrolledForm`/rect pair
             // (`Engine::plugin_view_tab_form_controller`/`_tab_form_rect`) so
             // a simultaneously-visible sidebar view can't clobber this one's
             // cached click geometry. `window_editors` still gets `editor`
             // (an empty placeholder — `rw.lines` is `vec![]` for a
             // plugin-view window, see `render::build_rendered_window`'s
             // short-circuit) so its indices stay 1:1 with `screen.windows`
-            // for `compose_editor_band_rungs`' later `FrameHitMap` build.
+            // for `compose_editor_band_rungs`' later click-surface record.
             if let Some(view_name) = &rw.plugin_view {
                 let engine = self.engine.borrow();
                 engine.plugin_view_tab_form_rect.set(rect);
@@ -406,7 +403,7 @@ impl App {
                             engine
                                 .plugin_view_tab_tree_controller
                                 .borrow()
-                                .render(backend, rect);
+                                .paint(backend, rect);
                         }
                     }
                     Some("table") => {
@@ -459,7 +456,7 @@ impl App {
                             engine
                                 .plugin_view_tab_form_controller
                                 .borrow_mut()
-                                .render_and_cache(backend, rect);
+                                .paint(backend, rect);
                             render::paint_plugin_view_combo_box_dropdown(
                                 &engine,
                                 view_name,
@@ -475,17 +472,21 @@ impl App {
                 continue;
             }
 
-            let mut frame = QSL::new();
-            frame.push(Surface::Editor {
-                // Narrowed by `rw.minimap_reserved_w` — see
-                // `render::tui_editor_paint_rect`'s doc for why this is safe
-                // for GTK/Win-GUI (they ignore this `rect` and paint against
-                // `editor.rect`, left untouched above) and only takes effect
-                // on TUI, which is the backend that actually consults it.
-                rect: render::tui_editor_paint_rect(rect, rw.minimap_reserved_w),
-                editor: editor.clone(),
-            });
-            frame.draw(backend);
+            // The pixel backends paint across the full pane, the minimap
+            // strip painting over its right edge; the cell grid narrows the
+            // pane by `rw.minimap_reserved_w` — see
+            // `render::tui_editor_paint_rect`'s doc.
+            let paint_options = quadraui::EditorPaintOptions {
+                v_scrollbar_w: self.units.editor_v_scrollbar_w,
+                ..editor.paint_options
+            };
+            let editor = editor.with_paint_options(paint_options);
+            let paint_rect = if self.units.is_gui_backend {
+                rect
+            } else {
+                render::tui_editor_paint_rect(rect, rw.minimap_reserved_w)
+            };
+            let _ = render::draw_widget_plain(backend, paint_rect, &editor);
             window_editors.push(editor);
 
             // Per-window status bar (when `window_status_line` is true, which
@@ -509,11 +510,11 @@ impl App {
             // terminal width *before* the real (window-bounded) bar below —
             // VS Code's status bar runs under the activity bar and sidebar
             // too, not just the editor pane (see the issue's side-by-side
-            // pixel sampling). `AppShell::render` paints the sidebar/
+            // pixel sampling). `ShellView::render` paints the sidebar/
             // activity bar *before* `render_content` ever runs (see
             // `shell_adapter::render`), so this backdrop, painted here,
             // after, simply draws over their bottom edge, capping them —
-            // with no `AppShellLayout`/sidebar-height change needed. See
+            // with no `ShellLayout`/sidebar-height change needed. See
             // `render::paint_status_backdrop`'s doc for why this is a
             // separate, content-free paint rather than widening `sb_rect`
             // itself. With two or more windows there is no single
@@ -543,7 +544,8 @@ impl App {
             // regardless of `sb_rect`'s own origin, which is exactly the
             // window-relative `local_x` `window_zone_hit_test` hit-tests with.
             // This is the layout the paint resolved, not a second re-measure.
-            let sb_layout = backend.draw_status_bar_interactive(
+            let sb_layout = crate::render::draw_status_bar(
+                backend,
                 sb_rect,
                 &win_bar,
                 &quadraui::InteractionState::new(),
@@ -568,12 +570,10 @@ impl App {
     /// Multi-group (post-split) layouts get a bar per group at the top edge of
     /// its own bounds; a single group gets one full-width bar at the editor top.
     ///
-    /// Painting goes through `render::paint_tab_bars` →
-    /// `Backend::draw_tab_bar_icons` rather than a `Surface::TabBar` push,
-    /// because quadraui's `Surface` enum carries no icon sidecar. With an
-    /// empty sidecar the two are byte-identical — quadraui's `draw_tab_bar`
-    /// forwards to `draw_tab_bar_icons` with `&[]` — so this is a pure
-    /// superset of the old call.
+    /// Painting goes through `render::paint_tab_bars`, which paints each
+    /// `TabBar` widget (icons included) through the widget contract; each painted
+    /// bar is recorded as a `FrameTree` node in `click::EditorBandHits` for
+    /// click routing.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn paint_sidebar_panel_rung(
         &self,
@@ -597,7 +597,7 @@ impl App {
                 // `panels::render_explorer_sidebar_content` uses the same
                 // composer with `background: Some(tab_bar_bg)`. `render_with`
                 // takes the body as a closure with no `Send + 'static` bound,
-                // so the `!Send`, `Rc<RefCell<_>>`-backed `TreeController` on
+                // so the `!Send`, `Rc<RefCell<_>>`-backed `TreeView` on
                 // `Engine` can be the body directly instead of the
                 // hand-copied `render::paint_sidebar_panel_chrome` split
                 // #1242 needed before #1059 existed.
@@ -627,22 +627,17 @@ impl App {
                 let layout = panel.render_with(backend, q_sb, |backend, body_rect| {
                     engine.explorer_tree_rect.set(body_rect);
                     engine.explorer_viewport_rows.set(body_rect.height as usize);
-                    engine.explorer_tree.borrow().render(backend, body_rect);
+                    engine.explorer_tree.borrow().paint(backend, body_rect);
                 });
                 engine
                     .explorer_toolbar_hits
                     .replace(layout.status_bar_hit_regions);
             }
             PANEL_SEARCH => {
-                // `search_sidebar_system` needs backend info set so `handle_cached`
-                // returns real events instead of `Ignored` unconditionally.
-                // Every content-row press and every wheel notch over the search results
-                // list was silently no-op before this call was added.
-                let search_lh = backend.line_height();
-                engine
-                    .search_sidebar_system
-                    .borrow_mut()
-                    .set_backend_info(search_lh, (self.units.sidebar_system_metrics)(search_lh));
+                // `search_sidebar` needs this backend's metrics recorded so
+                // `handle_cached` returns real events instead of `Ignored`
+                // unconditionally.
+                engine.search_sidebar.borrow_mut().record_metrics(&*backend);
                 render::populate_search_sidebar_system(engine, &engine.cwd, theme);
                 // Wrap in `SidebarPanelBody` so the sidebar background is
                 // filled with `tab_bar_bg` before the search system renders.
@@ -655,10 +650,7 @@ impl App {
                 };
                 panel.render_with(backend, q_sb, |backend, body_rect| {
                     engine.search_sidebar_body_rect.set(body_rect);
-                    engine
-                        .search_sidebar_system
-                        .borrow()
-                        .render(backend, body_rect);
+                    engine.search_sidebar.borrow_mut().paint(backend, body_rect);
                 });
             }
             PANEL_DEBUG => {
@@ -676,10 +668,7 @@ impl App {
                 let layout = panel.render_with(backend, q_sb, |backend, body_rect| {
                     engine.dap_sidebar_body_rect.set(body_rect);
                     render::populate_dap_sidebar_system(engine);
-                    engine
-                        .dap_sidebar_system
-                        .borrow()
-                        .render(backend, body_rect);
+                    engine.dap_sidebar.borrow_mut().paint(backend, body_rect);
                 });
                 engine
                     .dap_sidebar_action_hits
@@ -714,14 +703,15 @@ impl App {
                         );
                         self.cached_sc_bands.set(Some(bands));
                         let header_bar = render::sc_header_status_bar(sc, theme);
-                        let _ = backend.draw_status_bar_interactive(
+                        let _ = crate::render::draw_status_bar(
+                            backend,
                             bands.header,
                             &header_bar,
                             &quadraui::InteractionState::new(),
                         );
 
                         let ti = render::sc_commit_message_to_text_input(sc);
-                        backend.draw_text_input(bands.commit_input, &ti);
+                        let _ = render::draw_widget_plain(backend, bands.commit_input, &ti);
 
                         // Render the toolbar-slab + section list below the
                         // header + commit input.
@@ -733,7 +723,8 @@ impl App {
                         // has focus) so it can't show unreserved space.
                         if let Some(hint_rect) = bands.hint {
                             let hint_bar = render::sc_hint_status_bar(theme);
-                            let _ = backend.draw_status_bar_interactive(
+                            let _ = crate::render::draw_status_bar(
+                                backend,
                                 hint_rect,
                                 &hint_bar,
                                 &quadraui::InteractionState::new(),
@@ -746,7 +737,7 @@ impl App {
                             .map(|l| l.content_bounds)
                             .unwrap_or(slab_rect);
                         engine.sc_sidebar_body_rect.set(body_rect);
-                        // Without this, `sc_sidebar_system.handle_cached`
+                        // Without this, `sc_sidebar.handle_cached`
                         // returns `Ignored` unconditionally and every
                         // content-row press (header collapse, row select) is a
                         // silent no-op — see `render::UnitProfile::
@@ -759,13 +750,9 @@ impl App {
                         // lines down actually reads it — so the metrics
                         // `handle_cached` hit-tests against can never disagree
                         // with what this exact `render()` call paints.
-                        let sc_lh = backend.line_height();
-                        engine
-                            .sc_sidebar_system
-                            .borrow_mut()
-                            .set_backend_info(sc_lh, (self.units.sidebar_system_metrics)(sc_lh));
+                        engine.sc_sidebar.borrow_mut().record_metrics(&*backend);
                         render::populate_sc_sidebar_system(engine, theme);
-                        engine.sc_sidebar_system.borrow().render(backend, body_rect);
+                        engine.sc_sidebar.borrow_mut().paint(backend, body_rect);
 
                         // Branch picker / create popup and help dialog — both keyboard-reachable
                         // even though the git sidebar has no live mouse-click routing yet.
@@ -780,7 +767,8 @@ impl App {
                             };
                             let popup_x = q_sb.x + (q_sb.width - popup_w) / 2.0;
                             let popup_y = q_sb.y + 2.0 * lh as f32;
-                            backend.draw_palette(
+                            let _ = render::draw_widget_plain(
+                                backend,
                                 quadraui::Rect::new(popup_x, popup_y, popup_w, popup_h),
                                 &palette,
                             );
@@ -788,9 +776,8 @@ impl App {
 
                         if sc.help_open {
                             let viewport = q_sb;
-                            let (dialog, dlayout) =
-                                render::sc_help_dialog_layout(viewport, cw as f32, lh as f32);
-                            backend.draw_dialog(&dialog, &dlayout);
+                            let _ =
+                                render::draw_dialog(backend, viewport, &render::sc_help_dialog());
                         }
                     } else {
                         // Git panel is the active tab but there's no repo open
@@ -805,7 +792,7 @@ impl App {
                 });
             }
             PANEL_EXTENSIONS => {
-                // The shell's own `AppShell` sidebar header already
+                // The shell's own `ShellView` sidebar header already
                 // paints " EXTENSIONS " above `q_sb` — this arm paints only
                 // the search/filter row (#1256 found GTK painting neither
                 // row at all).
@@ -829,32 +816,30 @@ impl App {
                     scrollbar_gutter: None,
                 };
                 panel.render_with(backend, q_sb, |backend, body_rect| {
-                    Self::refresh_ext_sidebar_metrics(backend, engine, self.units);
                     render::populate_ext_sidebar_system(engine);
                     engine.ext_sidebar_body_rect.set(body_rect);
-                    engine
-                        .ext_sidebar_system
-                        .borrow()
-                        .render(backend, body_rect);
+                    engine.ext_sidebar.borrow_mut().paint(backend, body_rect);
                 });
             }
             PANEL_BOARD => {
                 // Generic Board panel host — the *only* GTK-specific
                 // code here is picking which `screen.board` field to read
                 // and where to put the rect; the actual rasterisation is
-                // `Backend::draw_board`, the same call TUI's
+                // `DrawsPrimitives::draw_primitive`, the same call TUI's
                 // `panels::render_board_panel` makes (Platform-Neutrality
                 // Rule: no bespoke board drawing per backend).
                 if let Some(ref board) = screen.board {
                     if let Some(ref model) = board.model {
-                        let layout = backend.draw_board(q_sb, model);
+                        let layout =
+                            quadraui::DrawsPrimitives::draw_primitive(backend, q_sb, model);
                         engine.board_layout.replace(Some(layout));
                     } else {
                         engine.board_layout.replace(None);
                         if let Some(ref status) = board.status {
                             let bar = render::board_status_bar(status, theme);
                             let rect = quadraui::Rect::new(q_sb.x, q_sb.y, q_sb.width, lh as f32);
-                            let _ = backend.draw_status_bar_interactive(
+                            let _ = crate::render::draw_status_bar(
+                                backend,
                                 rect,
                                 &bar,
                                 &quadraui::InteractionState::new(),
@@ -867,7 +852,7 @@ impl App {
                 // Settings only ever shows as a centred modal overlay
                 // (the SettingsModal rung). The sidebar slot is always
                 // blank — just background fill.
-                backend.draw_solid_fill(q_sb, theme.tab_bar_bg);
+                render::fill_solid(backend, q_sb, theme.tab_bar_bg);
             }
             id if id
                 .strip_prefix("ext:")
@@ -875,7 +860,7 @@ impl App {
             {
                 // A `vimcode.ui.register_view` panel — the plugin declared
                 // a widget tree, so paint it as a `quadraui::Form` through the
-                // *same* shared `FormController` the `PANEL_SETTINGS` arm above
+                // *same* shared `ScrolledForm` the `PANEL_SETTINGS` arm above
                 // uses, rather than as `ExtPanelItem` tree rows. This is the
                 // whole per-surface cost of plugin UI: one arm in the shared
                 // shell, zero lines in `src/gtk/` or `src/tui_main/`.
@@ -934,7 +919,7 @@ impl App {
                                 engine
                                     .plugin_view_tree_controller
                                     .borrow()
-                                    .render(backend, body_rect);
+                                    .paint(backend, body_rect);
                             }
                         }
                         Some("table") => {
@@ -983,7 +968,7 @@ impl App {
                                 engine
                                     .plugin_view_form_controller
                                     .borrow_mut()
-                                    .render_and_cache(backend, body_rect);
+                                    .paint(backend, body_rect);
                                 render::paint_plugin_view_combo_box_dropdown(
                                     engine,
                                     &name,
@@ -998,7 +983,7 @@ impl App {
             }
             id if id.starts_with("ext:") => {
                 // A plugin-provided panel — paint its own sections + items via
-                // `render::ext_panel_to_tree_view` + `Backend::draw_tree`, the same
+                // `render::ext_panel_to_tree_view` + `DrawsPrimitives::draw_primitive`, the same
                 // adapter `tui_main::panels::render_ext_panel` uses.
                 // Composed through `SidebarPanelBody::render` with chrome, same as TUI.
                 if let Some(ref panel) = screen.ext_panel {
@@ -1053,7 +1038,7 @@ impl App {
                     });
 
                     if layout.body_rect.height > 0.0 {
-                        // Cache the exact `Backend::tree_layout` this
+                        // Cache the exact tree layout this
                         // frame painted with — the click router
                         // (`render::route_ext_panel_click`, shared with TUI's
                         // `mouse::handle_mouse`) reads this instead of
@@ -1061,7 +1046,12 @@ impl App {
                         // See `Engine::ext_panel_tree_layout`'s own doc for why
                         // that matters here: this backend pitches a tree's
                         // header rows shorter than its item rows.
-                        let tree_layout = backend.tree_layout(layout.body_rect, &body.0);
+                        let tree_layout = quadraui::DrawsPrimitives::layout_primitive(
+                            &*backend,
+                            layout.body_rect,
+                            &body.0,
+                        )
+                        .layout;
                         engine
                             .ext_panel_tree_layout
                             .replace(Some((layout.body_rect, tree_layout)));
@@ -1070,33 +1060,34 @@ impl App {
                     }
 
                     // The `?`-triggered keybindings help popup, drawn over the whole panel
-                    // content area via `Tooltip` + `Backend::draw_tooltip_with_chrome` — see
+                    // content area via a `Tooltip` widget painted with `draw_dyn` — see
                     // `render::ext_panel_help_tooltip_layout`'s own doc for why this is the
                     // real implementation and not a stand-in.
                     if panel.help_open {
-                        let (tooltip, tlayout, chrome) = render::ext_panel_help_tooltip_layout(
+                        let (mut tooltip, tlayout, chrome) = render::ext_panel_help_tooltip_layout(
                             &panel.name,
                             &panel.help_bindings,
                             q_sb,
                             cw as f32,
                             lh as f32,
                         );
-                        backend.draw_tooltip_with_chrome(&tooltip, &tlayout, &chrome);
+                        tooltip.chrome = chrome;
+                        let _ = render::draw_widget_plain(backend, tlayout.bounds, &tooltip);
                     }
                 } else {
                     engine.ext_panel_tree_layout.replace(None);
                 }
             }
             PANEL_AI => {
-                // Adopts quadraui's `ChatController` — one shared
+                // Adopts quadraui's `Chat` — one shared
                 // `render()` for both backends, like `explorer_tree` and
-                // `ext_sidebar_system` above, replacing the hand-painted
+                // `ext_sidebar` above, replacing the hand-painted
                 // `draw_ai_sidebar_panel`. `ai_chat_rect` is cached on
                 // `Engine` (not here) so `route_ai_chat_event` re-derives
                 // the identical layout `render()` painted.
                 render::populate_ai_chat_controller(engine, theme, backend);
                 // The pinned plan block gets a band carved off the
-                // top of the panel rect *before* `ChatController` ever sees
+                // top of the panel rect *before* `Chat` ever sees
                 // the remainder — `ai_chat_rect` (and therefore every
                 // `route_ai_chat_event` hit-test) is the shrunk rect, so a
                 // click inside the band never reaches the transcript below
@@ -1117,7 +1108,7 @@ impl App {
                 };
                 render::paint_ai_plan_band(backend, engine, theme, plan_rect);
                 engine.ai_chat_rect.set(chat_rect);
-                engine.ai_chat.borrow().render(backend, chat_rect);
+                render::paint_ai_chat(engine, backend, chat_rect);
                 // Slash-command completions, painted on top — no-op unless the input
                 // matches an agent-declared command. Pass `chat_rect` (not `q_sb`) so
                 // the popup anchors off the input box's actual position, unaffected by
@@ -1140,28 +1131,6 @@ impl App {
         // to ensure it stays visible when the sidebar is collapsed.
     }
 
-    /// Re-derive `ext_sidebar_system`'s backend metrics from what `backend`
-    /// is about to paint with.
-    ///
-    /// Without this, `ext_sidebar_system.handle_cached` returns `Ignored`
-    /// unconditionally and every content-row press on the plugin ext panel
-    /// is a silent no-op. Reads `backend.line_height()` directly rather than
-    /// accepting a cached parameter — a cached value can lag behind what
-    /// `backend` reports by the time `render()` actually reads it. Shared by
-    /// multiple sidebar panel arms that were previously verbatim copies of
-    /// the same code.
-    pub(crate) fn refresh_ext_sidebar_metrics(
-        backend: &mut dyn quadraui::Backend,
-        engine: &Engine,
-        units: render::UnitProfile,
-    ) {
-        let ext_lh = backend.line_height();
-        engine
-            .ext_sidebar_system
-            .borrow_mut()
-            .set_backend_info(ext_lh, (units.sidebar_system_metrics)(ext_lh));
-    }
-
     /// Compose the editor-anchored popups: completion menu, LSP hover, editor
     /// hover (rich markdown), diff peek and signature help.
     ///
@@ -1176,7 +1145,7 @@ impl App {
     /// scaling into GTK's native pixel units (`lh`/`cw`), and picking each
     /// popup's clip viewport.
     ///
-    /// `main` is `AppShellLayout::main_content_bounds` — the clip viewport
+    /// `main` is `ShellLayout::main_content_bounds` — the clip viewport
     /// every popup but the completion menu and editor-hover popup is placed
     /// inside; those two clamp to the active window's own rect instead.
     pub(crate) fn paint_editor_popups_rung(
@@ -1362,8 +1331,8 @@ impl App {
         // silently stayed pinned at the default size forever.
         sync_ui_font_size(&engine.settings, backend);
         // Push the UI_FONT() family+size onto the paint backend's `ui_font`,
-        // which `draw_status_bar`, `draw_tree`, `draw_tab_bar_icons`, and
-        // `draw_menu_bar` now all honour for both paint and measurement. Re-set
+        // which the status bar, tree, tab bar and menu bar widgets now all
+        // honour for both paint and measurement. Re-set
         // every frame (not just once) so a runtime `:set ui_font_size=N` takes
         // effect immediately.
         // Push `settings.font_family`/`font_size` onto the paint backend's editor
@@ -1397,14 +1366,14 @@ impl App {
         // just at startup).
         //
         // Review round 1: this override is deliberately global for the
-        // whole frame, not scoped to only the `Surface::Editor` paint call
+        // whole frame, not scoped to only the editor paint call
         // — everything downstream of it (tab bars, scrollbars, completion/
         // hover/dialog/picker popups) is anchored and hit-tested in the
         // *same* `lh` units (`App::painted_line_height`), so suspending the
         // override partway through the frame would desync paint from
         // click/hover for all of those, not just the editor. The one place
         // that must NOT see this value — sidebar panel content
-        // (`tree_layout`/`list_layout`/`form_layout`/`msv_layout` all read
+        // (the tree, list, form and multi-section layouts all read
         // `current_line_height` directly) — gets it suspended narrowly,
         // around that one call; see `render_content`'s `FrameOp::
         // SidebarPanel` arm.
@@ -1431,7 +1400,7 @@ impl App {
         self.status_segment_map.borrow_mut().clear();
     }
 
-    /// Compose the **editor band** and recover this frame's `FrameHitMap` from it.
+    /// Compose the **editor band** and record this frame's click surfaces from it.
     ///
     /// Walks `render::paint_editor_band_rungs`, the single loop both this
     /// method and TUI now call — see that function's own doc for which rungs
@@ -1452,7 +1421,6 @@ impl App {
         metrics: (f64, f64),
         tab_metrics: (f64, f64),
     ) {
-        use quadraui::{ScreenLayout as QSL, Surface};
         let (lh, cw) = metrics;
         let (tab_row_h, tab_bar_h) = tab_metrics;
 
@@ -1470,7 +1438,7 @@ impl App {
         self.tab_visible_counts.borrow_mut().clear();
 
         // `window_editors`/`hit_bars` stash what the `Windows`/`TabBars` rungs
-        // painted, past the walk, so the `FrameHitMap` references the SAME objects
+        // painted, past the walk, so the click surfaces reference the SAME objects
         // just painted rather than a second copy that could drift.
         // Both scrollbars ARE painted for the editor on GTK. quadraui#968 taught
         // `gtk::editor::draw_editor` to paint both scrollbars itself. Geometry comes
@@ -1480,7 +1448,7 @@ impl App {
         // pair (minus the rendered text) so the axis-parameterised geometry helpers
         // can never resolve a hover/drag rect paint didn't actually draw.
         // That agreement also depends on both sides reading the same `v_scrollbar_w`.
-        // Paint reads it from `backend.editor_v_scrollbar_width()`, so
+        // Paint reads it from `UnitProfile::editor_v_scrollbar_w`, so
         // `editor_scrollbar_layout`'s callers must pass that same value through.
         let mut window_editors = Vec::with_capacity(screen.windows.len());
         let mut hit_bars = Vec::new();
@@ -1507,39 +1475,22 @@ impl App {
             debug_assert!(false, "GTK {why}");
         }
 
-        // ── Recover a FrameHitMap for Editor/TabBar zone detection ─────────────
-        // Pure `.push()` accumulation into a *separate* `ScreenLayout`, built
-        // from the same `Editor` objects painted by the `Windows` rung above
-        // (`window_editors`, same order as `screen.windows` so
-        // `FrameZone::Editor { idx }` maps straight back to
-        // `cached_layout.windows[idx]`) plus the `TabBar` surfaces the
-        // `TabBars` rung recorded. `ScreenLayout::hit_map()`
-        // makes no `backend.draw_*()` calls, so accumulating into it can never
-        // reorder or repeat the real painting done above — see
-        // `click::pixel_to_click_target` for the consumer side.
-        //
-        // Editors are pushed first and the tab bars after, so the first tab
-        // bar's `FrameZone::TabBar { idx }` is `window_editors.len()`, not `0`
-        // — the *global* surface index `cached_tab_bar_zones` is keyed by.
-        let mut hit_frame = QSL::new();
+        // ── Record the editor band's hit surfaces ──────────────────────────────
+        // The same `Editor` rects painted by the `Windows` rung
+        // (`window_editors`, in `screen.windows` order, so a pane's index maps
+        // straight back to `cached_layout.windows`) plus the `TabBar` widgets the
+        // `TabBars` rung recorded, as `FrameTree` nodes. Recording makes no
+        // `backend.draw_*()` calls, so it can never reorder or repeat the real
+        // painting done above — see `click::pixel_to_click_target` for the
+        // consumer side.
+        let mut band_hits = crate::click::EditorBandHits::new();
         for editor in &window_editors {
-            hit_frame.push(Surface::Editor {
-                rect: editor.rect,
-                editor: editor.clone(),
-            });
+            band_hits.push_editor(editor.rect);
         }
-        let mut tab_bar_zones: HashMap<usize, (core::window::GroupId, quadraui::Rect)> =
-            HashMap::new();
-        for (surface_idx, (group_id, rect, bar)) in (window_editors.len()..).zip(hit_bars) {
-            hit_frame.push(Surface::TabBar {
-                rect,
-                bar: bar.clone(),
-                hovered_close: None,
-            });
-            tab_bar_zones.insert(surface_idx, (group_id, rect));
+        for (group_id, rect, bar) in hit_bars {
+            band_hits.push_tab_bar(group_id, rect, bar.clone());
         }
-        *self.cached_frame_hit_map.borrow_mut() = Some(hit_frame.hit_map());
-        *self.cached_tab_bar_zones.borrow_mut() = tab_bar_zones;
+        *self.cached_editor_band_hits.borrow_mut() = Some(band_hits);
 
         // Refresh the drop geometry the *drag hit-test* reads
         // (`handle_mouse_drag_msg` → `compute_tab_drop_zone`), unconditionally
@@ -1560,7 +1511,7 @@ impl App {
     ///
     /// One function because all three draw into the *same* strip and their
     /// order within it is fixed by a rasteriser detail rather than by taste:
-    /// `MenuSystem::render` calls `draw_menu_bar` across the whole band, so the
+    /// `AppMenu::render` paints the menu bar across the whole band, so the
     /// icon slot and the controls must follow it or get erased (the #552
     /// round-2/3 "buttons render blank" regression). Kept off
     /// [`render::FRAME_Z_ORDER`]'s overlay tail because TUI has neither an app icon nor
@@ -1579,13 +1530,13 @@ impl App {
     ) {
         {
             // `menu_items_rect`, not `menu_row_rect` — the app icon owns the
-            // leading slot. `MenuSystem::render` positions the open
+            // leading slot. `AppMenu::render` positions the open
             // dropdown from this same rect, so passing the narrowed one is
             // what keeps a dropdown under the label that opened it.
-            engine.menu_system.borrow().render(backend, menu_items_rect);
+            engine.app_menu.borrow().render(backend, menu_items_rect);
 
             // ── App icon, left of `File` ─────────────────────────────────
-            // `draw_menu_bar` above only filled `menu_items_rect`, so the
+            // The menu bar above only filled `menu_items_rect`, so the
             // reserved slot still shows the frame-clear colour
             // (`theme.background`) rather than the bar's own `tab_bar_bg`.
             // Painting an *item-less* `MenuBar` across the slot fills it
@@ -1599,7 +1550,8 @@ impl App {
                     open_item: None,
                     focused_item: None,
                 };
-                let _ = backend.draw_menu_bar(
+                let _ = render::draw_widget_plain(
+                    backend,
                     quadraui::Rect::new(
                         menu_row_rect.x,
                         menu_row_rect.y,
@@ -1611,12 +1563,13 @@ impl App {
                 // `app_icon_image_for_paint` (this file) — see its doc
                 // comment for why every backend can now share the same
                 // [`crate::render::app_icon_image`] builder here.
-                let _ = backend.draw_image(app_icon_rect, &app_icon_image_for_paint());
+                let _ =
+                    render::draw_widget_plain(backend, app_icon_rect, &app_icon_image_for_paint());
             }
         }
 
         // ── Inline window controls (min/max/close) — after the bar ───────────
-        // `menu_system.render()` above repaints `draw_menu_bar` across the full
+        // `app_menu.render()` above repaints the menu bar across the full
         // `menu_row_rect` band, so the controls must be painted *after* it or
         // they get erased. The controls sit in the title-bar band, to the right
         // of the menu labels; the dropdown body drops *below* the band, so painting
@@ -1634,16 +1587,11 @@ impl App {
                 .and_then(|w| w.is_maximized().ok())
                 .unwrap_or(false);
             let controls_bar = render::window_controls_status_bar(theme, maximized);
-            let interaction = self.title_bar_interaction.borrow();
-            let hits = backend.draw_status_bar_interactive(
-                controls_rect,
-                &controls_bar,
-                &quadraui::InteractionState::from_parts(
-                    interaction.hovered_id().cloned(),
-                    interaction.pressed_id().cloned(),
-                ),
-            );
-            interaction.set_layout(hits);
+            // Hover and press paint from the runner's ambient pointer state;
+            // `title_bar_interaction` keeps only the click-on-release logic.
+            let hits =
+                crate::render::draw_status_bar_ambient(backend, controls_rect, &controls_bar);
+            self.title_bar_interaction.borrow().set_layout(hits);
         }
     }
 }

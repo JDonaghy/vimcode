@@ -374,7 +374,7 @@ impl<A: AppLogic> Harness<A> {
     /// Geometry of the painted picker's result list: `(popup_x, list_w,
     /// rows_top, line_height)`. `None` before the picker has painted.
     ///
-    /// Mirrors the row layout `quadraui::gtk::draw_palette` paints with — a
+    /// Mirrors the row layout the GTK `Palette` paint uses — a
     /// title row and a query row (`show_query` is always `true` for vimcode's
     /// picker, see `render::picker_panel_to_palette`) then a 1px separator,
     /// after which each result row is exactly one line high. It is the same
@@ -404,7 +404,7 @@ impl<A: AppLogic> Harness<A> {
     /// Pixel-probe point for on-screen result row `row`: just inside the
     /// popup's left border, vertically centred in the row.
     ///
-    /// `draw_palette` fills the selected row's background across the whole
+    /// The `Palette` paint fills the selected row's background across the whole
     /// list column but starts its text at `x + 8`, so this point reads the
     /// row's *background* — selected vs not — with no glyph in the way.
     pub fn picker_row_probe(&self, row: usize) -> Option<(i32, i32)> {
@@ -1857,7 +1857,7 @@ mod tests {
     /// The regression guard at the dispatch layer is
     /// `gtk::click::single_group_tab_click_dispatch_tests::
     /// single_group_tab_click_activates_and_close_button_targets_that_tab`,
-    /// which passes `frame_hit_map: None` and synthetic offsets; the
+    /// which passes `band_hits: None` and synthetic offsets; the
     /// layout-level guards are in `render::tests`.
     #[test]
     fn single_group_tab_click_activates_that_tab() {
@@ -1887,9 +1887,74 @@ mod tests {
         );
     }
 
+    /// With two editor groups, clicking an inactive tab in the unfocused
+    /// group's bar must focus that group and activate that tab. Both bars
+    /// paint under the same widget id, so this pins that the click resolves
+    /// to the bar actually under the pointer.
+    #[test]
+    fn tab_click_in_the_unfocused_group_activates_that_groups_tab() {
+        let dir = std::env::temp_dir().join(format!(
+            "vimcode_test_split_tab_click_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths: Vec<_> = ["zgroupa", "zgroupb1", "zgroupb2"]
+            .iter()
+            .map(|name| {
+                let path = dir.join(format!("{name}.txt"));
+                std::fs::write(&path, "x\n").unwrap();
+                path
+            })
+            .collect();
+
+        let mut engine = Engine::new();
+        engine
+            .open_file_with_mode(&paths[0], crate::core::engine::OpenMode::Permanent)
+            .unwrap();
+        let group_a = engine.active_group;
+        engine.open_editor_group(SplitDirection::Vertical);
+        let group_b = engine.active_group;
+        assert_ne!(group_a, group_b, "`open_editor_group` must create a group");
+        for path in &paths[1..] {
+            engine.new_tab(Some(path));
+        }
+        let b_tabs = engine.editor_groups[&group_b].tabs.len();
+        assert!(b_tabs >= 2, "group B must hold both opened tabs");
+        let b1_idx = b_tabs - 2;
+        assert_eq!(
+            engine.editor_groups[&group_b].active_tab,
+            b_tabs - 1,
+            "the last file opened is group B's active tab"
+        );
+        engine.active_group = group_a;
+
+        let mut h = harness(engine, 1400, 900);
+        h.driver.render();
+        let b1 = h
+            .driver
+            .find_bounds("zgroupb1.txt ")
+            .expect("group B's inactive tab label must be painted");
+        h.driver
+            .click(b1.x + b1.width / 2.0, b1.y + b1.height / 2.0);
+
+        let engine = h.engine.borrow();
+        assert_eq!(
+            engine.active_group, group_b,
+            "clicking group B's tab bar must focus group B"
+        );
+        assert_eq!(
+            engine.editor_groups[&group_b].active_tab, b1_idx,
+            "the clicked tab must become group B's active tab"
+        );
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The quadraui#594 driver helpers resolve against vimcode's editor
     /// tab bar — verify that [`crate::render::EDITOR_TAB_BAR_WIDGET_ID`] is
-    /// really the id `GtkBackend::draw_tab_bar` cached the layout under, and
+    /// really the id the `TabBar` widget recorded its painted layout under, and
     /// the bar paints during a plain harness frame.
     ///
     /// Also pins the `None` contract: an index past the last visible tab
@@ -1942,52 +2007,13 @@ mod tests {
 
     /// With a single tab group, clicking a tab's × must close it.
     ///
-    /// # It found a real bug, fixed upstream by quadraui#615
-    ///
-    /// This test exposed a genuine GTK paint-vs-hit-test divergence in
-    /// quadraui. The upstream fix is what made it pass. **The assertion below
-    /// never changed** — it was correct all along.
-    ///
-    /// This test was green before #659 and went red after it, and **the code
-    /// under test did not change**. Only the source of the click coordinate
-    /// did, from this module's own `tab_close_center` to quadraui#594's
-    /// `GtkDriver::tab_close_center`. The two disagreed because they read
-    /// different things:
-    ///
-    /// * the deleted local helper read `App::cached_tab_close_abs`, derived
-    ///   from `Backend::tab_bar_layout()` — the *same* no-paint measurement
-    ///   `click::pixel_to_click_target` resolves against;
-    /// * `GtkDriver::tab_close_center` reads the `TabBarLayout` that
-    ///   `GtkBackend::draw_tab_bar` cached **while painting**.
-    ///
-    /// So the old assertion was a closed loop: it could only ever fail if
-    /// `tab_bar_layout()` disagreed with itself. Pointing it at the painted
-    /// geometry opened the loop, and the loop turned out to be open by a whole
-    /// tab's width.
-    ///
-    /// # Exact quadraui defect (confirmed by instrumenting `render_content`)
-    ///
-    /// `GtkBackend::tab_bar_layout` added `rect.x` to every hit range **twice**:
-    ///
-    /// 1. `crate::backend::shift_tab_bar_hits(&mut hits, rect.x as f64)`,
-    ///    added after `tab_bar_layout_to_hits` (whose own doc comment says its
-    ///    spans are bar-relative and the caller owes exactly one `shift_tab_bar_hits`);
-    /// 2. the older hand-rolled `let x_off = rect.x as f64; …` loop at the
-    ///    bottom, which was left in place — it walks `slot_positions`, `close_bounds`
-    ///    and `right_segment_bounds` and adds `x_off` a second time.
-    ///
-    /// Deleting either one fixes it, and quadraui#615 deleted the second.
-    /// `gtk::draw_tab_bar` (the paint path) always shifted exactly once, which is
-    /// why the painted glyphs and `GtkDriver::tab_close_center` agreed with each
-    /// other and only the no-paint query was wrong.
-    ///
-    /// The net effect on a user was that *whenever the tab bar did not start
-    /// at x == 0* — any time the sidebar/activity bar is open — every entry in
-    /// `App::cached_tab_pixel_hits` was one `rect.x` too far right, so
-    /// `click::resolve_pixel_tab_click` matched nothing and GTK silently fell
-    /// back to `resolve_charcell_tab_click`. That fallback kept *selecting* a tab
-    /// roughly right but never resolved the narrow × zone, so clicking a tab's
-    /// close button did nothing at all.
+    /// The click point comes from `GtkDriver::tab_close_center`, which reads
+    /// the `TabBarLayout` the `TabBar` widget resolved **while painting**,
+    /// while `click::pixel_to_click_target` resolves against vimcode's own
+    /// cached copy of that layout. The two must agree for every bar origin,
+    /// including one right of the sidebar/activity bar (`rect.x > 0`), where
+    /// an extra origin shift would push every hit range one `rect.x` too far
+    /// right and leave the narrow × zone unreachable.
     #[test]
     fn single_group_tab_close_button_closes_that_tab() {
         let mut h = harness(engine_with_three_tabs_one_group(), 1400, 900);
@@ -2219,11 +2245,11 @@ mod tests {
     /// With icons painted, a click on the painted × must still close the tab
     /// it sits on.
     ///
-    /// GTK caches click geometry from a *second*, no-paint measurement pass
-    /// (`App::cached_tab_pixel_hits`). quadraui's own doc is explicit that a
-    /// caller which paints with icons must measure with
-    /// `tab_bar_layout_icons`: the icon reservation widens every decorated
-    /// tab, so the icon-less twin reports every slot and close-button bound
+    /// GTK hit-tests clicks against cached tab geometry
+    /// (`App::cached_tab_pixel_hits`), which must be measured with the same
+    /// `TabBar::icons` the widget paints with: the icon reservation widens
+    /// every decorated tab, so an icon-less measurement reports every slot
+    /// and close-button bound
     /// shifted left of the painted glyphs, by a cumulative one icon width per
     /// preceding tab. The × zone is narrow (`tighten_close_bounds` trims it to
     /// the glyph box), so a drift moves it clean off every cached hit zone.
@@ -2254,7 +2280,7 @@ mod tests {
             tab_names(&h),
             vec!["alpha703.rs", "gamma703.md"],
             "clicking tab 1's painted × must close tab 1 — measuring with \
-             the icon-less `tab_bar_layout` while painting with icons closes \
+             an icon-less tab-bar layout while painting with icons closes \
              the tab to its left"
         );
     }
@@ -2664,7 +2690,7 @@ mod tests {
     /// Clicking a breadcrumb segment must open its dropdown (the scoped
     /// picker) and a selection inside that dropdown must dispatch.
     ///
-    /// The dropdown is a `quadraui::Palette`, and `GtkBackend::draw_palette`
+    /// The dropdown is a `quadraui::Palette`, and its GTK paint
     /// contributes nothing to the painted-text map. Pixel probes below are
     /// the stronger check — they prove the *painted* row the highlight moved
     /// to is the same row the click resolved to.
@@ -3037,8 +3063,8 @@ mod tests {
 
     /// Tab labels must also honour `Backend::set_ui_font` — the other
     /// non-dialog surface whose acceptance this test asserts (breadcrumb
-    /// already covered above). `draw_tab_bar_icons`'s paint call and its
-    /// no-paint measurement twin both use `ui_font`. Proving the *size* half
+    /// already covered above). The `TabBar` widget's paint and its layout
+    /// both measure in the chrome font `ui_font` sets. Proving the *size* half
     /// reaches the tab bar is proof the *family* half reaches it too: this is
     /// the practical form of "chrome glyph extents change when `UI_FONT_FAMILY`
     /// changes, on a surface that is not a dialog" that a hardcoded `const`
@@ -3099,7 +3125,7 @@ mod tests {
             h_plain
                 .engine
                 .borrow()
-                .menu_system
+                .app_menu
                 .borrow_mut()
                 .set_menus(defs);
         }
@@ -3125,7 +3151,7 @@ mod tests {
             h_marked
                 .engine
                 .borrow()
-                .menu_system
+                .app_menu
                 .borrow_mut()
                 .set_menus(defs);
         }
@@ -3319,7 +3345,7 @@ mod tests {
     /// **visible** activity-bar icon on the GTK `ShellApp` path.
     ///
     /// `build_shell_config` derives the runner's panel list from the engine's
-    /// `AppShell`, which only ever holds the seven built-ins — extension
+    /// `ShellView`, which only ever holds the seven built-ins — extension
     /// panels live in `engine.ext_panels` and were dropped entirely, so e.g.
     /// the Git Insights extension registered a display name and an icon and
     /// nothing rendered for it.
@@ -3334,7 +3360,7 @@ mod tests {
     /// rasteriser draws its glyphs straight to the Cairo context
     /// (`quadraui/src/gtk/activity_bar.rs`) rather than through the recorded
     /// `draw_text` path, so `painted_texts()` cannot see the icon strip at
-    /// all. Rather than hard-code the icon's row (fragile against `AppShell`'s
+    /// all. Rather than hard-code the icon's row (fragile against `ShellView`'s
     /// own layout constants), this renders the *same* app twice — once with
     /// the extension registered, once without — and requires the activity-bar
     /// column to differ. Only the extra icon can account for that: everything
@@ -3856,6 +3882,7 @@ mod tests {
         // it hidden.
         h.driver.dispatch(quadraui::UiEvent::DoubleClick {
             widget: None,
+            button: quadraui::MouseButton::Left,
             position: Point::new(ex, ey),
         });
         h.driver.render();
@@ -4291,7 +4318,7 @@ mod tests {
     /// above was never the defect — the engine always opened a second tab.
     /// The tab had nowhere to *paint*. `App::shell_config` left
     /// `ShellConfig::default_sidebar_width` at quadraui's generic `20.0`,
-    /// which `AppShell::compute_layout` multiplies by `line_height` on
+    /// which `ShellView::compute_layout` multiplies by `line_height` on
     /// *every* backend: 20 terminal rows on TUI, but ~460 device pixels on a
     /// GUI one. Beside the 48px activity bar that left ~290px of an 800px
     /// window for the editor and its tab bar — room for exactly one tab.
@@ -4383,6 +4410,7 @@ mod tests {
             .expect("the populated explorer row must paint main.rs's file name");
         h.driver.dispatch(quadraui::UiEvent::DoubleClick {
             widget: None,
+            button: quadraui::MouseButton::Left,
             position: quadraui::Point::new(x, y),
         });
         h.driver.render();
@@ -4595,7 +4623,7 @@ mod sidebar_panel_clicks {
     }
 
     /// Selecting Board renders a board sourced from a mock provider.
-    /// Asserts on the *rasterised* card title (`Backend::draw_board`'s Cairo/Pango
+    /// Asserts on the *rasterised* card title (`DrawsPrimitives::draw_primitive`'s Cairo/Pango
     /// output via `painted_text`), not on `Engine::board_model` being populated.
     #[test]
     fn board_panel_paints_mock_provider_board() {
@@ -4611,7 +4639,7 @@ mod sidebar_panel_clicks {
         assert!(
             h.driver.screen_contains("Improve board host"),
             "Board panel should paint the mock provider's card via \
-             Backend::draw_board; painted: {:?}",
+             DrawsPrimitives::draw_primitive; painted: {:?}",
             h.driver.painted_texts()
         );
         assert!(
@@ -4729,6 +4757,7 @@ mod sidebar_panel_clicks {
 
         h.driver.dispatch(quadraui::UiEvent::DoubleClick {
             widget: None,
+            button: quadraui::MouseButton::Left,
             position: Point::new(cx, cy),
         });
         h.driver.render();
@@ -4891,12 +4920,12 @@ mod sidebar_panel_clicks {
 
     /// The Settings sidebar panel's `SidebarPanelBody` must be given
     /// `background: Some(theme.tab_bar_bg)`, not `None` — before this fix,
-    /// nothing filled the panel rect before `FormController` painted over
+    /// nothing filled the panel rect before `ScrolledForm` painted over
     /// it, so the handful of pixels its scrollbar widget only *partially*
     /// covers (a semi-opaque overlay track at the sidebar's right edge)
     /// still showed whatever was behind them: GTK's own dark default clear
     /// colour with `background: None`, the themed sidebar fill with
-    /// `Some(theme.tab_bar_bg)`. Everywhere else in the panel `FormController`
+    /// `Some(theme.tab_bar_bg)`. Everywhere else in the panel `ScrolledForm`
     /// already paints an opaque per-row background regardless of this field
     /// (confirmed while writing this test — a plain row probe reads
     /// identically with either `background` value), so the scrollbar strip
@@ -4939,17 +4968,17 @@ mod sidebar_panel_clicks {
     }
 
     /// The sidebar header row (the `" EXPLORER "` strip above the tree,
-    /// painted by quadraui's `AppShell::render`) must come from vimcode's own
-    /// theme on GTK too. Before quadraui#1180, `AppShell::render` painted a
+    /// painted by quadraui's `ShellView::render`) must come from vimcode's own
+    /// theme on GTK too. Before quadraui#1180, `ShellView::render` painted a
     /// hard-coded `Color::rgb(37, 37, 38)` regardless of theme; under
     /// `light` that read as a dark band behind a light sidebar.
     /// `to_quadraui_theme_chrome` has mapped `header_bg`/`header_fg` from
     /// `theme.status_bg`/`theme.status_fg`, but the mapping had no effect
-    /// because `AppShell::render` never read those fields.
+    /// because `ShellView::render` never read those fields.
     ///
     /// The header's first frame still reads whatever `Backend::theme()` returned
     /// before any `set_theme` call landed, because `App::sync_per_frame_backend
-    /// _state` pushes the theme *after* `AppShell::render` paints the header.
+    /// _state` pushes the theme *after* `ShellView::render` paints the header.
     /// A second frame carries the now-set theme forward.
     #[test]
     fn sidebar_header_paints_vimcode_theme_not_quadraui_dark_literal() {
@@ -5146,10 +5175,10 @@ mod sidebar_panel_clicks {
     /// unambiguous visibility check.
     ///
     /// `paint_sidebar_panel_rung`'s `PANEL_SEARCH` arm calls
-    /// `search_sidebar_system.set_backend_info` — the exact mechanism already
-    /// fixed for `sc_sidebar_system` and `ext_sidebar_system`. `SidebarSystem::
-    /// handle_cached` returns `SidebarEvent::Ignored` unconditionally until
-    /// `set_backend_info` has been called at least once.
+    /// `search_sidebar.record_metrics` — the exact mechanism already
+    /// fixed for `sc_sidebar` and `ext_sidebar`. `Sidebar::
+    /// handle_cached` returns `SidebarAction::Ignored` unconditionally until
+    /// `record_metrics` has been called at least once.
     #[test]
     fn search_panel_scrolls_under_the_wheel() {
         let mut engine = Engine::new();
@@ -5219,7 +5248,7 @@ mod sidebar_panel_clicks {
     /// `render::apply_bottom_panel_route`.
     ///
     /// The click is aimed at the geometry the frame actually painted — the
-    /// `slot_positions` `draw_tab_bar` returned into
+    /// `slot_positions` the painted `TabBar` widget returned into
     /// `engine.bottom_tab_bar_hits`, and the tab-strip row from
     /// `engine.bottom_panel_geometry` — never a guessed offset, so a strip
     /// that paints somewhere else fails rather than passing by luck.
@@ -5584,7 +5613,7 @@ mod sidebar_panel_clicks {
             let layout = engine.sc_panel_layout.borrow();
             layout
                 .as_ref()
-                .and_then(|l| l.toolbar_layout.as_ref())
+                .and_then(crate::render::sidebar_panel_toolbar_layout)
                 .and_then(|t| t.visible_items.iter().find(|i| i.clickable).cloned())
         };
         let Some(button) = button else {
@@ -5614,6 +5643,70 @@ mod sidebar_panel_clicks {
         );
     }
 
+    /// A Source Control toolbar button left pressed by keyboard navigation
+    /// keeps painting pressed while the mouse rests on a different button of
+    /// the same toolbar.
+    #[test]
+    fn keyboard_pressed_sc_toolbar_button_paints_while_another_is_hovered() {
+        let mut h = panel_harness(PANEL_GIT);
+        h.driver.render();
+        match h.painted_sidebar_bounds.get() {
+            Some(_) if h.engine.borrow().sc_panel_layout.borrow().is_some() => {}
+            _ => return,
+        };
+        let buttons: Vec<_> = {
+            let engine = h.engine.borrow();
+            let layout = engine.sc_panel_layout.borrow();
+            layout
+                .as_ref()
+                .and_then(crate::render::sidebar_panel_toolbar_layout)
+                .map(|t| {
+                    t.visible_items
+                        .iter()
+                        .filter(|i| i.clickable)
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let [pressed_button, hovered_button, ..] = buttons.as_slice() else {
+            return; // fewer than two clickable toolbar buttons in this repo state
+        };
+        let by = pressed_button.bounds.y + pressed_button.bounds.height / 2.0;
+        let sample = |h: &mut Harness<_>| -> Vec<(u8, u8, u8)> {
+            let x0 = (pressed_button.bounds.x + 3.0) as i32;
+            let x1 = (pressed_button.bounds.x + pressed_button.bounds.width - 3.0) as i32;
+            (x0..x1).map(|x| h.driver.pixel(x, by as i32)).collect()
+        };
+        let baseline = sample(&mut h);
+
+        h.engine.borrow_mut().sc_has_focus = true;
+        h.engine.borrow_mut().sc_button_focused = Some(pressed_button.item_idx);
+        h.driver.render();
+        let pressed = sample(&mut h);
+        assert_ne!(
+            baseline, pressed,
+            "precondition: a keyboard-pressed button paints a pressed highlight"
+        );
+
+        h.driver.mouse_move(
+            hovered_button.bounds.x + hovered_button.bounds.width / 2.0,
+            hovered_button.bounds.y + hovered_button.bounds.height / 2.0,
+        );
+        h.driver.render();
+        assert_eq!(
+            h.engine.borrow().sc_button_focused,
+            Some(pressed_button.item_idx),
+            "precondition: hovering another button leaves the keyboard press set"
+        );
+        assert_eq!(
+            sample(&mut h),
+            pressed,
+            "the keyboard-pressed button must keep its pressed paint while the \
+             mouse hovers a different toolbar button"
+        );
+    }
+
     /// `Engine::clear_sidebar_focus` must call `Engine::sc_set_focus(false)`,
     /// not set `sc_has_focus = false` directly. The method's other effects
     /// include clearing `sc_button_focused`, which drives `draw_sc_sidebar_panel`'s
@@ -5638,7 +5731,7 @@ mod sidebar_panel_clicks {
             let layout = engine.sc_panel_layout.borrow();
             layout
                 .as_ref()
-                .and_then(|l| l.toolbar_layout.as_ref())
+                .and_then(crate::render::sidebar_panel_toolbar_layout)
                 .and_then(|t| t.visible_items.iter().find(|i| i.clickable).cloned())
         };
         let Some(button) = button else {
@@ -5696,7 +5789,7 @@ mod sidebar_panel_clicks {
     /// `true` after switching to an unrelated plugin panel.
     ///
     /// Drives a **real activity-bar click** through `GtkDriver`: the click
-    /// targets the exact row `quadraui::gtk::ACTIVITY_ROW_PX` puts the
+    /// targets the exact row `quadraui::primitives::activity_bar::PIXEL_ROW_HEIGHT` puts the
     /// newly-registered ext panel at.
     #[test]
     fn switching_to_a_plugin_panel_clears_stale_marketplace_focus() {
@@ -5727,7 +5820,7 @@ mod sidebar_panel_clicks {
 
         // Click the plugin panel's activity-bar icon (index 7 — see doc
         // comment above).
-        let y = ab_top + (7.0 + 0.5) * quadraui::gtk::ACTIVITY_ROW_PX as f32;
+        let y = ab_top + (7.0 + 0.5) * quadraui::primitives::activity_bar::PIXEL_ROW_HEIGHT as f32;
         h.driver.click(20.0, y);
 
         assert_eq!(
@@ -6091,7 +6184,7 @@ second line here
     }
 
     /// AI: selecting the panel must paint its content through the adopted
-    /// `quadraui::ChatController` — the `ChatController::render`'s status strip
+    /// `quadraui::Chat` — the `Chat::render`'s status strip
     /// is this panel's header row. Asserts on the *rendered* header text via
     /// `screen_contains`, never on engine state alone.
     #[test]
@@ -6104,7 +6197,7 @@ second line here
     }
 
     /// AI: a press anywhere in the panel body must focus it. The
-    /// `ChatController` input has no separate "not editing" mode — every
+    /// `Chat` input has no separate "not editing" mode — every
     /// keystroke lands in the input once focused — so this is a single
     /// always-focused body, not a click-focuses/click-in-input-edits split.
     #[test]
@@ -6120,7 +6213,7 @@ second line here
         );
     }
 
-    /// AI: typing after a click must land in the `ChatController` input box
+    /// AI: typing after a click must land in the `Chat` input box
     /// and grow across multiple visual lines on `Enter`. The pre-#819
     /// hand-rolled input never actually supported multi-line input: plain
     /// `Enter` used to *submit* instead of inserting a newline.
@@ -6262,7 +6355,7 @@ second line here
 
     /// AI: the transcript must scroll — messages painted while stuck to the
     /// tail must no longer include the earliest message once scrolled up, and
-    /// scrolling must reveal it. `ChatController` follows the tail by default,
+    /// scrolling must reveal it. `Chat` follows the tail by default,
     /// so a fresh long conversation shows only its most recent turns until the
     /// user scrolls.
     #[test]
@@ -6302,7 +6395,7 @@ second line here
         }
 
         assert_eq!(
-            h.engine.borrow().ai_chat.borrow().transcript_scroll_top(),
+            h.engine.borrow().ai_chat.borrow().transcript_scroll_top,
             0,
             "60 wheel notches (180 rows) must be enough to reach the very \
              top of a 60-message transcript"
@@ -6320,7 +6413,7 @@ second line here
     /// a future Board/remote-worker plan-preview command would hand the engine.
     ///
     /// The plan no longer scrolls with the transcript as a synthetic trailing
-    /// turn — it's a pinned block above `ChatController`, collapsed by default
+    /// turn — it's a pinned block above `Chat`, collapsed by default
     /// to just the in-progress entry, expanding to the full checklist on a
     /// header click.
     #[test]
@@ -7597,7 +7690,7 @@ second line here
     /// rebuilding the transcript from the agent's replayed history through the
     /// exact same chunk-mapping path a live turn uses.
     ///
-    /// Regression guard for collapsed-turn staleness: `ChatController` keys
+    /// Regression guard for collapsed-turn staleness: `Chat` keys
     /// collapsed/summary state by *transcript index* and `set_transcript` does
     /// not clear it, so a `populate_ai_chat_controller` that only ever sets the
     /// collapsed case leaves index 1's pre-`:AiClear` "Thinking…" collapse on the
@@ -7956,7 +8049,7 @@ second line here
     /// clicks. `ShellAdapter::handle` hit-tests the modal stack *before* any
     /// chrome dispatch, and this surface's entry covers the whole viewport, so a
     /// leftover entry routes every later mouse event straight into `App::handle`
-    /// instead of `AppShell`'s own handling — the activity bar stops switching
+    /// instead of `ShellView`'s own handling — the activity bar stops switching
     /// panels for the rest of the session.
     #[test]
     fn change_review_close_restores_chrome_clicks_via_gtk_driver() {
@@ -8002,7 +8095,7 @@ second line here
         );
 
         // The regression: with the surface closed, a click on the Search
-        // icon must still reach `AppShell`'s activity-bar dispatch.
+        // icon must still reach `ShellView`'s activity-bar dispatch.
         let (sx, sy) = h
             .driver
             .find(crate::icons::SEARCH.s())
@@ -8013,7 +8106,7 @@ second line here
             h.driver.screen_contains("Replace…"),
             "after the change-review surface closed, an activity-bar click \
              must still switch panels — a leftover full-viewport ModalStack \
-             entry routes it past AppShell's chrome dispatch entirely"
+             entry routes it past ShellView's chrome dispatch entirely"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -8445,7 +8538,7 @@ second line here
         use super::*;
 
         /// The send/stop/leave hint `render::populate_ai_chat_controller` pins to
-        /// `ChatController::set_hint` must reach the painted surface once the panel
+        /// `Chat::set_hint` must reach the painted surface once the panel
         /// has focus, and stay there once the user starts typing — unlike the
         /// `TextInput` placeholder above it, which vanishes the moment the input
         /// buffer is non-empty.
@@ -8600,7 +8693,7 @@ second line here
 
         /// The AI panel's status strip must show the live in-progress tool call's
         /// title plus an elapsed-time reading while busy, and the busy `Spinner`
-        /// icon (`ChatController::set_spinner_frame`, previously never called at
+        /// icon (`Chat::set_spinner_frame`, previously never called at
         /// all) must actually animate.
         ///
         /// `GtkDriver` has no `tick()` — draining is done directly via
@@ -8661,7 +8754,7 @@ second line here
             // The spinner glyph painted immediately before "execute: Run
             // the tests" must actually move on the *painted surface* —
             // not just `Engine::ai_spinner_frame` (an internal counter
-            // that can advance while `ChatController::render`/the GTK
+            // that can advance while `Chat::render`/the GTK
             // rasteriser stops repainting the glyph, e.g. a stale
             // `set_spinner_frame` call or a layout cache suppressing the
             // repaint). `painted_texts()` lists each distinct text run the
@@ -8938,7 +9031,7 @@ second line here
         /// cancels the busy turn and flips the queued turn to a plain, undimmed line
         /// — all read from the *painted* surface.
         ///
-        /// `queued (1` (no trailing paren): `ChatController::render` overlays a
+        /// `queued (1` (no trailing paren): `Chat::render` overlays a
         /// separate busy `Spinner` icon at a fixed position at the right end of the
         /// status strip, painted on top of whatever status text lands under it.
         #[cfg(unix)]
@@ -9782,10 +9875,20 @@ mod editor_popups {
                  vs {second_rect:?}"
             );
 
-            let line_bounds = h
+            // Each styled span paints as its own text run, so the line is
+            // the horizontal union of the two URLs' runs.
+            let first_run = h
                 .driver
                 .find_bounds(first_url)
                 .expect("the popup line containing both URLs must paint");
+            let second_run = h
+                .driver
+                .find_bounds(second_url)
+                .expect("the popup line containing both URLs must paint");
+            let left = first_run.x.min(second_run.x);
+            let right = (first_run.x + first_run.width).max(second_run.x + second_run.width);
+            let line_bounds =
+                quadraui::Rect::new(left, first_run.y, right - left, first_run.height);
             let theme = crate::render::Theme::from_name(&h.engine.borrow().settings.colorscheme);
             let md_link = (theme.md_link.r, theme.md_link.g, theme.md_link.b);
             let spans = link_colored_x_spans(&mut h, line_bounds, md_link);
@@ -9972,10 +10075,9 @@ mod panel_surfaces {
     fn bottom_terminal_panel_paints() {
         // Same `terminal_open` (so `el.terminal_h` — and therefore
         // `editor_area_h` — is identical either way); only the *active* tab
-        // and its content differ: the terminal grid (`Backend::draw_terminal`)
-        // vs. the debug-output text display (`Backend::draw_text_display`),
-        // plus which tab is highlighted in the strip `Backend::draw_tab_bar`
-        // paints above them.
+        // and its content differ: the terminal grid (the `Terminal` widget)
+        // vs. the debug-output text display (the `TextDisplay` widget),
+        // plus which tab is highlighted in the tab strip painted above them.
         let region = |kind: crate::render::BottomPanelKind| {
             bottom_region_pixels(1400, 900, move |e| {
                 e.terminal_open = true;
@@ -11370,7 +11472,7 @@ mod command_center {
 
     /// The Edit-menu dropdown must paint in `settings.ui_font_size` — the menu
     /// bar's font — not the editor font. Before the fix,
-    /// `GtkBackend::draw_context_menu` handed the shared Pango layout to the
+    /// the GTK context-menu paint handed the shared Pango layout to the
     /// rasteriser without swapping in `ui_font` first. Varies `ui_font_size` as
     /// the positive control (glyph extents must move) and `settings.font_size`
     /// alone as a regression guard (glyph extents must NOT move, since GTK's
@@ -11772,10 +11874,10 @@ mod command_center {
     }
 
     /// With no drawn menu row this frame, the title-bar band's background must
-    /// reach the canvas as a plain solid fill — `Backend::draw_solid_fill`, which
+    /// reach the canvas as a plain solid fill — `render::fill_solid`, which
     /// every backend records as a `chrome:solid-fill` zone — and never as an
-    /// item-less filler `MenuBar` handed to `Backend::draw_menu_bar`. On a
-    /// native-menu backend that call is the platform menu-bar *install* point, so
+    /// item-less filler `MenuBar` widget. On a
+    /// native-menu backend painting a `MenuBar` is the platform menu-bar *install* point, so
     /// an empty bar passed purely for its background wipes the real app menus.
     ///
     /// The two paint identical pixels (quadraui's menu-bar primitive fills its
@@ -11818,7 +11920,7 @@ mod command_center {
         });
         assert!(
             band_fill,
-            "the title-bar band must be filled with draw_solid_fill while the \
+            "the title-bar band must be filled with fill_solid while the \
              drawn menu row is hidden (a `chrome:solid-fill` zone spanning the \
              Command Center's painted bounds); zones were {:?}",
             h.driver
@@ -11841,6 +11943,92 @@ mod command_center {
             "the plain fill must paint the same theme.tab_bar_bg band the \
              filler MenuBar did; sampled {:?} at (2, {row_y})",
             (r, g, b)
+        );
+    }
+    /// With no menu open, hovering a menu-bar label highlights it, and moving
+    /// the pointer on to the Command Center clears that highlight: the File
+    /// label's painted background returns to its unhovered colour.
+    #[test]
+    fn menu_bar_hover_clears_when_the_pointer_moves_to_the_command_center() {
+        let mut h = harness(engine_with_tab_history(), 1400, 900);
+        h.driver.render();
+
+        let menu_row = h.menu_row_rect.get();
+        let (_app_icon, items_rect) = crate::render::split_menu_row_for_app_icon(menu_row, 0.0);
+        let menu_bar = h.engine.borrow().app_menu.borrow().build_menu_bar();
+        let file_idx = menu_bar
+            .items
+            .iter()
+            .position(|i| i.label.replace('&', "") == "File")
+            .expect("the menu bar must carry a File item");
+        let file = {
+            use quadraui::DrawsPrimitives as _;
+            h.driver
+                .backend()
+                .layout_primitive(items_rect, &menu_bar)
+                .layout
+                .visible_items
+                .iter()
+                .find(|vi| vi.item_idx == file_idx)
+                .expect("the File menu item must be visible")
+                .bounds
+        };
+        // A background pixel inside the File item, clear of its glyphs.
+        let probe = (file.x as i32 + 2, (file.y + file.height / 2.0) as i32);
+        let rest_bg = h.driver.pixel(probe.0, probe.1);
+
+        h.driver.dispatch(quadraui::UiEvent::MouseMoved {
+            position: quadraui::Point::new(file.x + file.width / 2.0, file.y + file.height / 2.0),
+            buttons: quadraui::ButtonMask::default(),
+        });
+        h.driver.render();
+        assert_eq!(
+            h.engine
+                .borrow()
+                .app_menu
+                .borrow()
+                .build_menu_bar()
+                .focused_item,
+            Some(file_idx),
+            "precondition: hovering File focuses it"
+        );
+        assert_ne!(
+            h.driver.pixel(probe.0, probe.1),
+            rest_bg,
+            "precondition: the hovered File label paints a highlight"
+        );
+
+        let centre = h
+            .engine
+            .borrow()
+            .command_center_layout
+            .borrow()
+            .clone()
+            .expect("the Command Center paints on GTK")
+            .back_bounds
+            .expect("the back arrow must have painted bounds");
+        h.driver.dispatch(quadraui::UiEvent::MouseMoved {
+            position: quadraui::Point::new(
+                centre.x + centre.width / 2.0,
+                centre.y + centre.height / 2.0,
+            ),
+            buttons: quadraui::ButtonMask::default(),
+        });
+        h.driver.render();
+        assert_eq!(
+            h.engine
+                .borrow()
+                .app_menu
+                .borrow()
+                .build_menu_bar()
+                .focused_item,
+            None,
+            "moving onto the Command Center must clear the menu-bar hover"
+        );
+        assert_eq!(
+            h.driver.pixel(probe.0, probe.1),
+            rest_bg,
+            "the File label must paint unhighlighted once the pointer leaves it"
         );
     }
 
@@ -11883,15 +12071,18 @@ mod command_center {
         // GTK's `titlebar_control_inset()` is the trait default (zero), so menu
         // items start after the app-icon slot.
         let (_app_icon, items_rect) = crate::render::split_menu_row_for_app_icon(menu_row, 0.0);
-        let menu_bar = h.engine.borrow().menu_system.borrow().menu_bar();
+        let menu_bar = h.engine.borrow().app_menu.borrow().build_menu_bar();
         let file_idx = menu_bar
             .items
             .iter()
             .position(|i| i.label.replace('&', "") == "File")
             .expect("the menu bar must carry a File item");
         let mb_layout = {
-            use quadraui::Backend as _;
-            h.driver.backend().menu_bar_layout(items_rect, &menu_bar)
+            use quadraui::DrawsPrimitives as _;
+            h.driver
+                .backend()
+                .layout_primitive(items_rect, &menu_bar)
+                .layout
         };
         let file = mb_layout
             .visible_items
@@ -11935,12 +12126,8 @@ mod command_center {
         );
         let theme = crate::render::Theme::from_name(&h.engine.borrow().settings.colorscheme);
         let controls_bar = crate::render::window_controls_status_bar(&theme, false);
-        let status_layout = {
-            use quadraui::Backend as _;
-            h.driver
-                .backend()
-                .status_bar_layout(controls_rect, &controls_bar)
-        };
+        let status_layout =
+            crate::render::status_bar_layout(h.driver.backend(), controls_rect, &controls_bar);
         let button_rect = |action: &str| -> quadraui::Rect {
             status_layout
                 .hit_regions
@@ -14350,7 +14537,7 @@ mod app_icon {
     }
 
     /// The fix lives in **shared**
-    /// `App::handle_dispatch` (the `MenuEvent::Ignored` arm just above the
+    /// `App::handle_dispatch` (the `AppMenuEvent::Ignored` arm just above the
     /// Command Center block), not TUI-side wiring, so a GTK user gets the
     /// identical dismiss-on-unrecognised-key behaviour. On GTK/macOS
     /// `menu_bar_visible` is always `true` (`ShellApp::setup`'s three-way
@@ -14363,12 +14550,12 @@ mod app_icon {
     /// `clicking_file_after_the_app_icon_still_opens_the_file_menu` above
     /// proves opens it), then send one plain, unrecognised `KeyPressed`
     /// (`'q'` — not Escape/an arrow/Enter/a matching Alt+<letter>, so it
-    /// falls through `MenuSystem::handle` to `MenuEvent::Ignored` exactly
+    /// falls through `AppMenu::handle` to `AppMenuEvent::Ignored` exactly
     /// like the TUI scenario's stray `0`/`w`/`d`/`w`), and asserts the
     /// dropdown's "New Tab" entry stops painting.
     ///
     /// RED-verified the same way the TUI test was: reverting the
-    /// `MenuEvent::Ignored` arm to `{}` leaves "New Tab" painted after the
+    /// `AppMenuEvent::Ignored` arm to `{}` leaves "New Tab" painted after the
     /// `'9'` keystroke on this exact path.
     #[test]
     fn unrecognised_key_closes_a_stale_open_dropdown_on_gtk_1763() {
@@ -14390,8 +14577,8 @@ mod app_icon {
         );
 
         // A plain, unrecognised key — not Escape/an arrow/Enter/a matching
-        // Alt+<letter> mnemonic — must fall through `MenuSystem::handle` to
-        // `MenuEvent::Ignored` and, via the shared `App::handle_dispatch`
+        // Alt+<letter> mnemonic — must fall through `AppMenu::handle` to
+        // `AppMenuEvent::Ignored` and, via the shared `App::handle_dispatch`
         // fix, close the stale dropdown. `'9'` (a digit — just starts a
         // harmless, inert Vim count-prefix accumulation underneath, unlike
         // a letter such as `'q'` which would start macro recording) is
@@ -14571,7 +14758,7 @@ mod clipboard_paste {
     /// The command palette's backdrop scrim must dim the editor band behind
     /// it without touching the status bar, on GTK's real Cairo alpha-blend
     /// compositing. `render::paint_picker_rung` is shared between both
-    /// backends, and `Backend::draw_solid_fill` alpha-blends on both — see
+    /// backends, and `render::fill_solid` alpha-blends on both — see
     /// `picker_open_leaves_status_bar_text_visible_via_shell_app` in
     /// `src/tui_main/app_on_tui_tests.rs` for the TUI half — but this
     /// backend needs its own black-box coverage of the same `scrim_rect`
@@ -15389,7 +15576,7 @@ mod scrollbar_paint {
     }
 
     /// A directory listing with far more rows than any plausible viewport,
-    /// so the Explorer's `TreeController` always needs a scrollbar.
+    /// so the Explorer's `TreeView` always needs a scrollbar.
     fn engine_with_overflowing_explorer() -> Engine {
         let mut engine = Engine::new_for_test();
         engine.session.explorer_visible = true;
@@ -15452,7 +15639,7 @@ mod scrollbar_paint {
     }
 
     /// The sidebar scrollbar double-paints an adjacent phantom band.
-    /// `TreeController::render` narrows `rect` into `(tree_rect, sb_rect)`
+    /// `TreeView::render` narrows `rect` into `(tree_rect, sb_rect)`
     /// and paints the real scrollbar explicitly into `sb_rect` (width =
     /// `backend.line_height()`) — but it also calls `backend.draw_tree(
     /// tree_rect, &tree)` first, and `tree` still carries every row,
@@ -15460,7 +15647,7 @@ mod scrollbar_paint {
     /// *unconditionally* re-derives and paints its OWN vertical scrollbar
     /// whenever the (untruncated) row count overflows the rect it was
     /// handed — even though that rect already excludes the column
-    /// `TreeController` itself reserved and is about to paint a second
+    /// `TreeView` itself reserved and is about to paint a second
     /// time. The two scrollbars use different width formulas, so they paint
     /// as two adjacent, differently-sized bands immediately next to each
     /// other. This is current upstream behaviour in the pinned `quadraui`
@@ -15479,7 +15666,7 @@ mod scrollbar_paint {
         // every synthetic row this fixture builds): `(line_height *
         // 1.4).round()`.
         let item_h = (lh * 1.4).round();
-        let outer_w = lh; // `TreeController::scrollbar_track_width`'s fallback
+        let outer_w = lh; // `TreeView::scrollbar_track_width`'s fallback
 
         assert!(
             body_rect.width as f64 > outer_w + item_h + 20.0,
@@ -15510,8 +15697,8 @@ mod scrollbar_paint {
             region_has_non_background_pixel(&mut h.driver, phantom, bg),
             "a second, phantom scrollbar-shaped band must paint immediately \
              left of the real one (#1695's 'two differently-lit segments') \
-             -- `TreeController::render`'s own `backend.draw_tree(tree_rect, \
-             &tree)` call re-paints a scrollbar `TreeController` already \
+             -- `TreeView::render`'s own `backend.draw_tree(tree_rect, \
+             &tree)` call re-paints a scrollbar `TreeView` already \
              owns explicitly, because `tree` still carries every \
              untruncated row and the shared rasteriser never checks for a \
              caller-owned column to suppress itself against"
@@ -17056,7 +17243,7 @@ mod modal_rung {
     }
 }
 
-/// Adopting `quadraui::FolderPickerController` on GTK, replacing the
+/// Adopting `quadraui::FolderPicker` on GTK, replacing the
 /// *native* `gtk4::FileDialog` `open_folder_dialog` used before.
 ///
 /// The GTK half of the cross-backend pair; the TUI half lives in
@@ -17307,7 +17494,7 @@ mod chrome_rung {
 /// **What's covered:** click-to-reposition-cursor, drag-to-select
 /// (`engine.cmd_sel`/`cmd_dragging`), `route_cmdline_selection_key`,
 /// and the visible selection highlight painted by
-/// `Backend::draw_command_line_selection`.
+/// the `CommandLine` widget.
 #[cfg(test)]
 mod command_line_selection {
     use super::*;
@@ -17618,7 +17805,7 @@ mod command_line_selection {
         // (`FT_Load_Glyph` segfaults on concurrent Pango/Cairo teardown).
     }
 
-    /// Adopts quadraui's `Backend::draw_command_line_selection`. GTK
+    /// Paints through quadraui's `CommandLine` widget. GTK
     /// previously painted `draw_command_line` unconditionally — a user who
     /// dragged a selection over the command line got working `cmd_sel` state
     /// and Ctrl+C copy but literally zero pixel change. Asserts on the actual
@@ -17800,7 +17987,7 @@ mod editor_mouse_rungs {
         engine.app_shell.hide_sidebar();
         let mut h = harness(engine, 2000, 700);
         h.driver.set_double_click_folding(false);
-        // `AppShell`'s `hide_sidebar()` flip takes a frame to reach the
+        // `ShellView`'s `hide_sidebar()` flip takes a frame to reach the
         // painted layout, same as the font-size settle frame below.
         h.driver.render();
         h.driver.render();
@@ -17932,6 +18119,7 @@ mod editor_mouse_rungs {
         assert_eq!(uri, "command:definition");
         h.driver.dispatch(quadraui::UiEvent::DoubleClick {
             widget: None,
+            button: quadraui::MouseButton::Left,
             position: quadraui::Point::new(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0),
         });
         h.driver.render();
@@ -18029,7 +18217,7 @@ mod editor_mouse_rungs {
     ///
     /// # Why this asserts on pixels
     ///
-    /// The palette is a `quadraui::Palette` and `GtkBackend::draw_palette`
+    /// The palette is a `quadraui::Palette` and its GTK paint
     /// records no painted text (see this module's header, and the longer
     /// note on `breadcrumb_segment_click_opens_the_dropdown_and_selection_
     /// dispatches`), so `find` / `screen_contains` cannot see its rows. The
@@ -18517,7 +18705,7 @@ mod alt_rung {
     /// Asserted through `painted_sidebar_bounds` — the rect `render_content`
     /// filled the active panel into on the last pass — rather than through any
     /// stored width: the GTK sidebar's authoritative width is the runner's own
-    /// `AppShell`, so reading `engine.app_shell` would pass against a fix that
+    /// `ShellView`, so reading `engine.app_shell` would pass against a fix that
     /// never reached the painted layout. **Verified RED:** with no Alt rung, the
     /// sidebar rect is byte-identical before and after and the assertion fires.
     #[test]
@@ -20055,7 +20243,7 @@ mod engine_key_from_ui_gtk_tests {
             crate::core::engine::sidebar::PANEL_GIT,
         ));
         engine.sc_has_focus = true;
-        // Staged, not unstaged: `SC_SECTION_STAGED` is the SidebarSystem's
+        // Staged, not unstaged: `SC_SECTION_STAGED` is the Sidebar's
         // default active section, and PageUp/PageDown navigate *within the
         // active section* — files with no staged entries would leave that
         // section's row list empty and any key navigate nothing, which is
@@ -20177,8 +20365,9 @@ mod engine_key_from_ui_gtk_tests {
 
         let mut h = harness(engine, 1400, 900);
         h.driver.render();
+        // A GUI backend marks the active section with the codicon chevron.
         assert!(
-            h.driver.screen_contains("▶ STAGED CHANGES"),
+            h.driver.screen_contains("\u{eab6} STAGED CHANGES"),
             "precondition: Staged must be the initially active section; \
              painted: {:?}",
             h.driver.painted_texts()
@@ -20187,7 +20376,8 @@ mod engine_key_from_ui_gtk_tests {
         press(&mut h, Key::Named(NamedKey::Tab), Modifiers::default());
         h.driver.render();
         assert!(
-            h.driver.screen_contains("▶ CHANGES") && !h.driver.screen_contains("▶ STAGED CHANGES"),
+            h.driver.screen_contains("\u{eab6} CHANGES")
+                && !h.driver.screen_contains("\u{eab6} STAGED CHANGES"),
             "Tab must cycle the SC sidebar's active section forward, from \
              Staged to Changes; painted: {:?}",
             h.driver.painted_texts()
@@ -20196,7 +20386,7 @@ mod engine_key_from_ui_gtk_tests {
         press(&mut h, Key::Named(NamedKey::BackTab), Modifiers::default());
         h.driver.render();
         assert!(
-            h.driver.screen_contains("▶ STAGED CHANGES"),
+            h.driver.screen_contains("\u{eab6} STAGED CHANGES"),
             "plain BackTab (Shift+Tab, no ctrl) decoded via the shared \
              `engine_key_from_ui` (\"ISO_Left_Tab\") must cycle the active \
              section back to Staged through `map_gtk_key_with_unicode`'s \
@@ -20253,7 +20443,7 @@ mod conformance_proof_slice {
     /// temporarily made an unconditional no-op (an early `return` before
     /// its body), this test fails on the `screen_has(other)` assertion
     /// right after `type_text` — the query never reaches
-    /// `FolderPickerController::handle`, so nothing gets filtered.
+    /// `FolderPicker::handle`, so nothing gets filtered.
     /// Reverted after confirming; see this issue's PR notes.
     #[test]
     fn folder_picker_filters_and_escape_dismisses() {
@@ -20333,7 +20523,7 @@ mod issue_969_text_metrics_backend_conformance {
 
 // ── Hit-band integrity sweep, the GTK half ────────────────────────
 //
-// The SC/ext-panel `set_backend_info` wiring and the `HeaderActivated`
+// The SC/ext-panel `record_metrics` wiring and the `HeaderActivated`
 // double-toggle fix have no backend gate, so they must hold on this
 // backend too. These two tests are the GTK twins of
 // `mac_driver_tests::sc_panel_header_click_hit_band_matches_the_painted_row`
@@ -20415,16 +20605,16 @@ mod hit_band_sweep_971 {
     /// *that* section — never the log row painted immediately below it. The
     /// GTK twin of `mac_driver_tests::sc_panel_header_click_hit_band_matches_the_painted_row`
     /// — see that test's own doc for the full rationale (the cached
-    /// `SidebarSystem` routing pattern this pins, and why
+    /// `Sidebar` routing pattern this pins, and why
     /// `sweep_hit_band_integrity_resetting` rather than
     /// `sweep_hit_band_integrity` is needed here: quadraui's
     /// `DoubleClickDetector` folds two same-spot `MouseDown`s in quick
     /// succession into a `DoubleClick` on **every** backend — GTK included,
-    /// not just `MacBackend` — and `SidebarSystem::double_click` has no
+    /// not just `MacBackend` — and `Sidebar::double_click` has no
     /// header case).
     ///
     /// **RED-verification:** reverting `App::paint_sidebar_panel_rung`'s
-    /// `PANEL_GIT` arm to drop its `set_backend_info` call (this issue's own
+    /// `PANEL_GIT` arm to drop its `record_metrics` call (this issue's own
     /// fix) takes this test red on GTK exactly as it does on macOS — the
     /// very first sanity click stops collapsing the section at all, so the
     /// "`!screen_contains(...)`" sanity assertion fires before the sweep is
@@ -20456,9 +20646,11 @@ mod hit_band_sweep_971 {
         );
         h.engine
             .borrow_mut()
-            .sc_sidebar_system
+            .sc_sidebar
             .borrow_mut()
-            .set_collapsed(crate::core::engine::SC_SECTION_LOG, false);
+            .sidebar
+            .sections[crate::core::engine::SC_SECTION_LOG]
+            .collapsed = false;
         h.driver.render();
         assert!(
             h.driver.screen_contains("ZQXW971SCLOG0"),
@@ -20476,11 +20668,9 @@ mod hit_band_sweep_971 {
                 // Break the `DoubleClickDetector`'s position match before
                 // every real probe — see this test's own doc.
                 d.click(W as f32 - 20.0, H as f32 - 20.0);
-                engine
-                    .borrow_mut()
-                    .sc_sidebar_system
-                    .borrow_mut()
-                    .set_collapsed(crate::core::engine::SC_SECTION_LOG, false);
+                engine.borrow_mut().sc_sidebar.borrow_mut().sidebar.sections
+                    [crate::core::engine::SC_SECTION_LOG]
+                    .collapsed = false;
                 d.render();
             },
             |d| ConformanceDriver::inventory(d).screen_has("ZQXW971SCLOG0"),
@@ -20654,7 +20844,7 @@ mod issue_991_merge_conflicts {
 /// The converged menu-action `EngineAction` applier must hold on GTK
 /// as well: reached the way a user would, through a real click on the
 /// "Terminal" menu-bar header, then a real click on "New Terminal"
-/// inside the dropdown — through `menu_system.handle()`, the same shared
+/// inside the dropdown — through `app_menu.handle()`, the same shared
 /// dispatch both mouse and key events route through.
 ///
 /// `EngineAction::OpenTerminal` is one of the variants the converged code
@@ -23675,5 +23865,125 @@ mod issue_2146_plugin_ui_row_sub_focus_gtk {
              the row's first (`cancel`); painted: {:?}",
             h.driver.painted_texts()
         );
+    }
+}
+
+#[cfg(test)]
+mod dialog_click_keyboard_parity {
+    //! A dialog button click and the keyboard confirm must reach the same
+    //! outcome on GTK too. The move-file dialog carries a text input, so it
+    //! always paints in-canvas (never as a native alert) and its buttons are
+    //! real click targets on this backend.
+    use super::*;
+
+    /// A scratch project directory holding `foo.txt` and an empty `sub/`
+    /// directory, unique to this test and thread.
+    fn scratch_project(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "vimcode_test_gtk_dialog_parity_{tag}_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("foo.txt"), "hello").unwrap();
+        dir
+    }
+
+    /// An engine showing the move-file dialog for `dir/foo.txt`, its
+    /// destination input already holding `sub`.
+    fn engine_moving_into_sub(dir: &std::path::Path) -> Engine {
+        let mut engine = Engine::new_for_test();
+        engine.settings.use_nerd_fonts = Some(false);
+        engine.cwd = dir.to_path_buf();
+        engine.start_move_file_dialog(&dir.join("foo.txt"), dir);
+        engine
+            .dialog
+            .as_mut()
+            .and_then(|d| d.input.as_mut())
+            .expect("the move dialog carries a destination input")
+            .value = "sub".to_string();
+        engine
+    }
+
+    /// Centre of dialog button `idx` where the frame actually painted it,
+    /// read from the painted-widget record.
+    fn painted_button_center(idx: u64) -> Option<(f32, f32)> {
+        quadraui::primitive::with_painted_widgets(|p| {
+            p.painted_sub_center(
+                &quadraui::WidgetId::new("dialog"),
+                quadraui::interactive::SubTarget(idx),
+            )
+        })
+    }
+
+    #[test]
+    fn move_dialog_click_on_move_moves_like_enter() {
+        for via_click in [true, false] {
+            let dir = scratch_project(if via_click {
+                "click_move"
+            } else {
+                "enter_move"
+            });
+            let mut h = harness(engine_moving_into_sub(&dir), 1400, 900);
+            h.driver.render();
+            assert!(
+                h.driver.screen_contains("Move 'foo.txt'"),
+                "precondition: the move dialog must paint in-canvas"
+            );
+
+            if via_click {
+                let (x, y) =
+                    painted_button_center(0).expect("the dialog must have painted its Move button");
+                h.driver.click(x, y);
+            } else {
+                h.driver.press_named(quadraui::NamedKey::Enter);
+            }
+            h.driver.render();
+
+            assert!(
+                !h.driver.screen_contains("Move 'foo.txt'"),
+                "confirming the move (click: {via_click}) must close the dialog"
+            );
+            assert!(
+                dir.join("sub").join("foo.txt").exists() && !dir.join("foo.txt").exists(),
+                "confirming the move (click: {via_click}) must move foo.txt into sub/"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn move_dialog_click_on_cancel_keeps_file_like_escape() {
+        for via_click in [true, false] {
+            let dir = scratch_project(if via_click {
+                "click_cancel"
+            } else {
+                "esc_cancel"
+            });
+            let mut h = harness(engine_moving_into_sub(&dir), 1400, 900);
+            h.driver.render();
+
+            if via_click {
+                let (x, y) = h
+                    .driver
+                    .find("Cancel")
+                    .expect("the dialog must paint a Cancel button");
+                h.driver.click(x, y);
+            } else {
+                h.driver.press_named(quadraui::NamedKey::Escape);
+            }
+            h.driver.render();
+
+            assert!(
+                !h.driver.screen_contains("Move 'foo.txt'"),
+                "cancelling (click: {via_click}) must close the dialog"
+            );
+            assert!(
+                dir.join("foo.txt").exists() && !dir.join("sub").join("foo.txt").exists(),
+                "cancelling (click: {via_click}) must leave foo.txt where it was"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

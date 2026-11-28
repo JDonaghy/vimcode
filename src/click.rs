@@ -3,13 +3,10 @@
 //! These functions touch only `quadraui::Backend`, `Engine` and pure
 //! geometry — never GTK-specific types. `src/gtk/click.rs` re-exports
 //! everything below so GTK tests and code keep resolving these names
-//! unchanged; the one function that genuinely needs GTK
-//! (`build_editor_click_context`, which builds a `pango::Context`)
-//! stays in `src/gtk/click.rs`.
+//! unchanged.
 //!
 //! Tab-bar hit-testing uses `quadraui::TabBarLayout::hit_test` — see
 //! [`GroupTabBarLayoutMap`].
-
 use crate::core::engine::EngineAction;
 use crate::core::window::GroupId;
 use crate::core::{Engine, WindowId};
@@ -87,11 +84,11 @@ pub(crate) fn tab_bar_available_cols(
 /// functions in render.rs so both backends use one source of truth.
 ///
 /// Tab bar inner hit-testing (which specific tab/button) stays here because
-/// it uses the pixel slot positions from `draw_tab_bar`.
+/// it uses the pixel slot positions in the `TabBarLayout` that
+/// `render::paint_tab_bars` gets back from `draw_dyn`.
 ///
-/// The text-area column is resolved via `backend.editor_col_at_x` (quadraui)
-/// — the same Pango layout + attributes `draw_editor` painted with — so
-/// paint and click never drift.
+/// The text-area column is resolved via `quadraui::EditorLayout::col_at_x`,
+/// the editor widget's own monospace column inverse.
 ///
 /// `mutate_focus` gates every side effect this function performs: flipping
 /// `active_group`/the active tab, and executing a gutter action (e.g.
@@ -102,28 +99,21 @@ pub(crate) fn tab_bar_available_cols(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pixel_to_click_target(
     engine: &mut Engine,
-    backend: &dyn quadraui::Backend,
     x: f64,
     y: f64,
     line_height: f64,
     char_width: f64,
     cached_layout: &render::ScreenLayout,
     // Pixel-accurate per-group tab-bar layout captured from the rasteriser
-    // during `render_content` (via `Backend::draw_tab_bar_icons_layout`).
+    // during `render_content` (the `TabBarLayout` `draw_dyn` returns from `render::paint_tab_bars`).
     // GTK draws tabs with proportional-font Pango widths, so the char-cell
     // `hit_regions` on `cached_layout` do NOT match the drawn geometry — clicks
     // must resolve against this actual painted geometry instead.
     group_tab_bar_layouts: &GroupTabBarLayoutMap,
-    // Cached `quadraui::FrameHitMap` covering the Editor/TabBar surfaces
-    // painted this frame, plus a `FrameZone::TabBar { idx } -> (GroupId,
-    // rect)` table keyed by the tab bar's *global* surface index (editors are
-    // pushed into the same `ScreenLayout` before any tab bar, so a tab bar's
-    // `idx` is offset by however many editor surfaces preceded it — a plain
-    // 0-based `Vec` here would look up the wrong entry, or none at all).
-    // `None` before the first paint. See `frame_zone_to_screen_zone` for how
-    // these replace `screen_zone_hit_test`'s manual Window/TabBar rect-walk.
-    frame_hit_map: Option<&quadraui::FrameHitMap>,
-    tab_bar_zones: &HashMap<usize, (GroupId, quadraui::Rect)>,
+    // The editor band's tab bars and panes as painted this frame (see
+    // [`EditorBandHits`]). `None` before the first paint, when
+    // `screen_zone_hit_test`'s manual Window/TabBar rect-walk answers instead.
+    band_hits: Option<&EditorBandHits>,
     mutate_focus: bool,
     // The shared `quadraui::DragState` a real press arms so a
     // following drag-move traverses the whole file instead of re-seeking
@@ -137,6 +127,10 @@ pub(crate) fn pixel_to_click_target(
     // Unused for the minimap (file-wide geometry is always used), but kept
     // in the signature for callers that thread it through to other rungs.
     _alt: bool,
+    // The backend's text-measuring surface (`Backend::paint_surface`), so an
+    // editor click resolves its column against the shaped glyphs the pixel
+    // backends painted. `None` on the cell grid, where columns count cells.
+    text: Option<&mut dyn quadraui::PaintSurface>,
 ) -> ClickTarget {
     // The separated status line and per-window status line are now walked by
     // `render::route_chrome_click`, which `App::handle_mouse_click_msg` runs
@@ -199,9 +193,9 @@ pub(crate) fn pixel_to_click_target(
     let tab_bar_height = render_mod::tab_bar_height_px(line_height, engine.settings.breadcrumbs);
     let single_tab_hidden = engine.is_tab_bar_hidden(engine.active_group);
 
-    let zone = frame_hit_map
-        .and_then(|hit_map| {
-            let z = frame_zone_to_screen_zone(hit_map, tab_bar_zones, cached_layout, x, y);
+    let zone = band_hits
+        .and_then(|hits| {
+            let z = hits.zone_at(cached_layout, x, y);
             (!matches!(z, ScreenZone::None)).then_some(z)
         })
         .unwrap_or_else(|| {
@@ -266,21 +260,15 @@ pub(crate) fn pixel_to_click_target(
                 WindowZone::TextArea {
                     view_row, buf_line, ..
                 } => {
-                    // Resolve the exact column via the shared
-                    // quadraui text-layout inverse instead of a
-                    // separately-built, attribute-less Pango layout —
-                    // `editor_col_at_x` re-runs `xy_to_index` against the
-                    // same per-span-attributed layout `draw_editor`
-                    // painted with (or the cached last-painted clone when
-                    // called outside a frame scope), so it can't drift
-                    // from the glyphs actually drawn on screen. `x`/`y`
+                    // Resolve the column through the editor widget's own
+                    // layout inverse. `x`/`y`
                     // are absolute surface coordinates, matching
                     // `editor.rect`'s coordinate space (`rw.rect` here),
                     // so the original click `x` is passed straight
                     // through — no gutter/scroll reconstruction needed.
                     let (editor, editor_layout) =
                         render_mod::editor_text_layout(rw, char_width, line_height);
-                    let col = backend.editor_col_at_x(&editor_layout, &editor, view_row, x as f32);
+                    let col = editor_layout.col_at_x(&editor, view_row, x as f32, text);
                     ClickTarget::BufferPos(window_id, buf_line, col)
                 }
                 _ => ClickTarget::None,
@@ -290,48 +278,84 @@ pub(crate) fn pixel_to_click_target(
     }
 }
 
-/// Resolve the top-level `ScreenZone` using the cached `quadraui::FrameHitMap`,
-/// which covers exactly the `Editor`/`TabBar` surfaces painted in
-/// `App::render_content` via `quadraui::ScreenLayout::hit_map()`
-/// — pushed from the SAME objects/rects already painted, so
-/// this can never drift from what's on screen. Returns `ScreenZone::None`
-/// when the point isn't in an Editor/TabBar zone (including breadcrumb/
-/// divider pixels, which have no `FrameZone` equivalent — the caller falls
-/// back to `render_mod::screen_zone_hit_test` for those).
-pub(crate) fn frame_zone_to_screen_zone(
-    hit_map: &quadraui::FrameHitMap,
-    // Keyed by `FrameZone::TabBar { idx }`'s global surface index, NOT a
-    // per-tab-bar position — see the doc comment on `pixel_to_click_target`'s
-    // `tab_bar_zones` parameter.
-    tab_bar_zones: &HashMap<usize, (GroupId, quadraui::Rect)>,
-    cached_layout: &render::ScreenLayout,
-    x: f64,
-    y: f64,
-) -> ScreenZone {
-    match hit_map.hit_test(x as f32, y as f32) {
-        quadraui::FrameZone::TabBar { idx } => {
-            if let Some((group_id, rect)) = tab_bar_zones.get(&idx) {
-                return ScreenZone::TabBar {
-                    group_id: *group_id,
-                    local_x: x - rect.x as f64,
-                    bar_width: rect.width as f64,
-                };
-            }
-        }
-        quadraui::FrameZone::Editor { idx } => {
-            if let Some(rw) = cached_layout.windows.get(idx) {
-                let r = &rw.rect;
-                return ScreenZone::Window {
-                    window_id: rw.window_id,
-                    window_idx: idx,
-                    rel_x: x - r.x,
-                    rel_y: y - r.y,
-                };
-            }
-        }
-        _ => {}
+/// The editor band's clickable surfaces as the last paint placed them.
+///
+/// Tab bars are on quadraui's widget contract, so they are `FrameTree`
+/// nodes and resolve through [`quadraui::FrameTree::hit_test`]. Editor panes
+/// are not widgets, so they keep their own painted rects, indexed the same
+/// as `ScreenLayout::windows`. Tab bars sit above the panes: a point both
+/// contain resolves to the tab bar.
+#[derive(Default)]
+pub(crate) struct EditorBandHits {
+    tab_bars: quadraui::FrameTree,
+    /// The group each `tab_bars` node belongs to, in node order. Every
+    /// editor tab bar paints under the same `WidgetId`, so the node's
+    /// position, not its id, names the group.
+    tab_bar_groups: Vec<GroupId>,
+    /// Each pane's painted rect, at its `ScreenLayout::windows` index.
+    editors: Vec<quadraui::Rect>,
+}
+
+impl EditorBandHits {
+    pub(crate) fn new() -> Self {
+        Self::default()
     }
-    ScreenZone::None
+
+    /// Record the next editor pane. Panes are pushed in
+    /// `ScreenLayout::windows` order.
+    pub(crate) fn push_editor(&mut self, rect: quadraui::Rect) {
+        self.editors.push(rect);
+    }
+
+    /// Record `group`'s tab bar, painted at `rect`.
+    pub(crate) fn push_tab_bar(
+        &mut self,
+        group: GroupId,
+        rect: quadraui::Rect,
+        bar: quadraui::TabBar,
+    ) {
+        self.tab_bars.push(bar.id, rect, Box::new(bar));
+        self.tab_bar_groups.push(group);
+    }
+
+    /// The top-level zone under `(x, y)`: a tab bar first, then the topmost
+    /// pane. `ScreenZone::None` for everything else, including breadcrumb
+    /// and divider pixels, which the caller resolves through
+    /// `render::screen_zone_hit_test`.
+    pub(crate) fn zone_at(
+        &self,
+        cached_layout: &render::ScreenLayout,
+        x: f64,
+        y: f64,
+    ) -> ScreenZone {
+        let point = quadraui::Point::new(x as f32, y as f32);
+        if let Some(node) = self.tab_bars.hit_test(point) {
+            let group = self
+                .tab_bars
+                .nodes()
+                .iter()
+                .position(|n| std::ptr::eq(n, node))
+                .and_then(|i| self.tab_bar_groups.get(i));
+            if let Some(&group_id) = group {
+                return ScreenZone::TabBar {
+                    group_id,
+                    local_x: x - node.rect.x as f64,
+                    bar_width: node.rect.width as f64,
+                };
+            }
+        }
+        let pane = self.editors.iter().rposition(|rect| rect.contains(point));
+        if let Some((idx, rw)) = pane.and_then(|idx| Some((idx, cached_layout.windows.get(idx)?))) {
+            let r = &rw.rect;
+            return ScreenZone::Window {
+                window_id: rw.window_id,
+                window_idx: idx,
+                rel_x: x - r.x,
+                rel_y: y - r.y,
+            };
+        }
+        ScreenZone::None
+    }
 }
 
 /// Tab bar inner hit-test: resolve which tab/button a click hit.
@@ -340,7 +364,7 @@ pub(crate) fn frame_zone_to_screen_zone(
 /// pixels for GTK, char cells for TUI. For GTK we resolve against the
 /// pixel-accurate `TabBarLayout` the rasteriser painted this frame
 /// (`group_tab_bar_layouts`, captured in `render_content` via
-/// `Backend::draw_tab_bar_icons_layout`). GTK tabs are laid out with
+/// `render::paint_tab_bars`, from the `TabBarLayout` `draw_dyn` returns). GTK tabs are laid out with
 /// proportional-font Pango widths + fixed pixel padding, so the char-cell
 /// `hit_regions` (correct for TUI) badly mis-measure them. Falls back to
 /// the char-cell path only if no pixel geometry was cached (e.g. a click
@@ -396,16 +420,15 @@ pub(crate) fn resolve_tab_right_click(
     char_width: f64,
     cached_layout: &render::ScreenLayout,
     group_tab_bar_layouts: &GroupTabBarLayoutMap,
-    frame_hit_map: Option<&quadraui::FrameHitMap>,
-    tab_bar_zones: &HashMap<usize, (GroupId, quadraui::Rect)>,
+    band_hits: Option<&EditorBandHits>,
 ) -> Option<(GroupId, usize)> {
     use crate::core::engine::TabBarClickTarget as T;
 
     let tab_bar_height = render_mod::tab_bar_height_px(line_height, engine.settings.breadcrumbs);
     let single_tab_hidden = engine.is_tab_bar_hidden(engine.active_group);
-    let zone = frame_hit_map
-        .and_then(|hit_map| {
-            let z = frame_zone_to_screen_zone(hit_map, tab_bar_zones, cached_layout, x, y);
+    let zone = band_hits
+        .and_then(|hits| {
+            let z = hits.zone_at(cached_layout, x, y);
             (!matches!(z, ScreenZone::None)).then_some(z)
         })
         .unwrap_or_else(|| {
@@ -490,7 +513,6 @@ fn execute_gutter_action(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_mouse_click(
     engine: &mut Engine,
-    backend: &dyn quadraui::Backend,
     x: f64,
     y: f64,
     alt: bool,
@@ -498,24 +520,23 @@ pub(crate) fn handle_mouse_click(
     char_width: f64,
     cached_layout: &render::ScreenLayout,
     group_tab_bar_layouts: &GroupTabBarLayoutMap,
-    frame_hit_map: Option<&quadraui::FrameHitMap>,
-    tab_bar_zones: &HashMap<usize, (GroupId, quadraui::Rect)>,
+    band_hits: Option<&EditorBandHits>,
     drag: &mut quadraui::DragState,
+    text: Option<&mut dyn quadraui::PaintSurface>,
 ) -> (Option<bool>, Option<EngineAction>) {
     match pixel_to_click_target(
         engine,
-        backend,
         x,
         y,
         line_height,
         char_width,
         cached_layout,
         group_tab_bar_layouts,
-        frame_hit_map,
-        tab_bar_zones,
+        band_hits,
         true, // real click: focus/tab/gutter side effects are intended
         drag,
         alt, // Alt-press arms the minimap's file-wide (old #1187) track; plain press now fine-seeks by default
+        text,
     ) {
         ClickTarget::BufferPos(wid, line, col) => {
             // Alt+Click in VSCode mode → add cursor at position
@@ -576,31 +597,29 @@ pub(crate) fn handle_mouse_click(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_mouse_double_click(
     engine: &mut Engine,
-    backend: &dyn quadraui::Backend,
     x: f64,
     y: f64,
     line_height: f64,
     char_width: f64,
     cached_layout: &render::ScreenLayout,
     group_tab_bar_layouts: &GroupTabBarLayoutMap,
-    frame_hit_map: Option<&quadraui::FrameHitMap>,
-    tab_bar_zones: &HashMap<usize, (GroupId, quadraui::Rect)>,
+    band_hits: Option<&EditorBandHits>,
     drag: &mut quadraui::DragState,
+    text: Option<&mut dyn quadraui::PaintSurface>,
 ) {
     if let ClickTarget::BufferPos(wid, line, col) = pixel_to_click_target(
         engine,
-        backend,
         x,
         y,
         line_height,
         char_width,
         cached_layout,
         group_tab_bar_layouts,
-        frame_hit_map,
-        tab_bar_zones,
+        band_hits,
         true, // real click: focus/tab/gutter side effects are intended
         drag,
         false, // double-click has no Alt-fine-seek concept
+        text,
     ) {
         engine.mouse_double_click(wid, line, col);
     }
@@ -616,31 +635,29 @@ pub(crate) fn handle_mouse_double_click(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_mouse_drag(
     engine: &mut Engine,
-    backend: &dyn quadraui::Backend,
     x: f64,
     y: f64,
     line_height: f64,
     char_width: f64,
     cached_layout: &render::ScreenLayout,
     group_tab_bar_layouts: &GroupTabBarLayoutMap,
-    frame_hit_map: Option<&quadraui::FrameHitMap>,
-    tab_bar_zones: &HashMap<usize, (GroupId, quadraui::Rect)>,
+    band_hits: Option<&EditorBandHits>,
     drag: &mut quadraui::DragState,
+    text: Option<&mut dyn quadraui::PaintSurface>,
 ) {
     if let ClickTarget::BufferPos(wid, line, col) = pixel_to_click_target(
         engine,
-        backend,
         x,
         y,
         line_height,
         char_width,
         cached_layout,
         group_tab_bar_layouts,
-        frame_hit_map,
-        tab_bar_zones,
+        band_hits,
         false, // drag continuation: pure query, no focus/tab/gutter side effects
         drag,
         false, // mutate_focus is false, so the minimap-press rung never runs
+        text,
     ) {
         engine.mouse_drag(wid, line, col);
     }

@@ -607,9 +607,11 @@ pub fn populate_plugin_view_form_controller(engine: &Engine) -> bool {
         engine.plugin_view_number_edit.as_ref(),
     );
     let mut fc = engine.plugin_view_form_controller.borrow_mut();
-    fc.set_form(form);
-    fc.set_scroll_offset(engine.ext_panel_scroll_top);
-    fc.set_has_focus(engine.ext_panel_has_focus);
+    fc.set_form(
+        form,
+        engine.ext_panel_scroll_top,
+        engine.ext_panel_has_focus,
+    );
     true
 }
 
@@ -642,9 +644,7 @@ pub fn populate_plugin_view_tab_form_controller(
         engine.plugin_view_number_edit.as_ref(),
     );
     let mut fc = engine.plugin_view_tab_form_controller.borrow_mut();
-    fc.set_form(form);
-    fc.set_scroll_offset(engine.plugin_view_tab_scroll_top);
-    fc.set_has_focus(has_focus);
+    fc.set_form(form, engine.plugin_view_tab_scroll_top, has_focus);
     true
 }
 
@@ -675,9 +675,7 @@ pub fn populate_plugin_view_dock_form_controller(
         engine.plugin_view_number_edit.as_ref(),
     );
     let mut fc = engine.plugin_view_dock_form_controller.borrow_mut();
-    fc.set_form(form);
-    fc.set_scroll_offset(engine.plugin_view_dock_scroll_top);
-    fc.set_has_focus(has_focus);
+    fc.set_form(form, engine.plugin_view_dock_scroll_top, has_focus);
     true
 }
 
@@ -704,15 +702,13 @@ pub fn populate_plugin_view_modal_form_controller(engine: &Engine, name: &str) -
         engine.plugin_view_number_edit.as_ref(),
     );
     let mut fc = engine.plugin_view_modal_form_controller.borrow_mut();
-    fc.set_form(form);
-    fc.set_scroll_offset(engine.plugin_view_modal_scroll_top);
-    fc.set_has_focus(true);
+    fc.set_form(form, engine.plugin_view_modal_scroll_top, true);
     true
 }
 
 /// Paint the open `combo_box` field's filtered dropdown as an overlay on
 /// top of whichever host just painted its compact row via
-/// `FormController::render_and_cache` — see EXTENSIONS.md's `combo_box`
+/// `FormHost::paint` — see EXTENSIONS.md's `combo_box`
 /// section for what this is the visible half of. A no-op unless
 /// `Engine::plugin_view_combo_edit` names a field in `view_name` with
 /// `open == true` and at least one filtered option, matching
@@ -720,13 +716,20 @@ pub fn populate_plugin_view_modal_form_controller(engine: &Engine, name: &str) -
 /// contract — in every other case the compact row `Form`'s own paint path
 /// (quadraui's `draw_field_combo_box`) already drew is left untouched.
 ///
-/// Anchors via `FormController::field_rect`, so the popup always lines up
+/// Anchors via `ScrolledForm::field_rect`, so the popup always lines up
 /// with whatever rect the field's compact row actually painted into. `fc`
-/// must be the *same*, already-populated `FormController` `rect`'s
-/// `render_and_cache` call just rendered through — same contract
+/// must be the *same*, already-populated `ScrolledForm` `rect`'s
+/// `paint` call just rendered through — same contract
 /// `field_rect`'s own doc states.
 ///
-/// Caches the resolved `quadraui::ComboBoxLayout` onto
+/// The dropdown is the popup `quadraui::ComboBox`'s own
+/// `Interactive::popups` describes, painted here, in the host's paint
+/// order, rather than queued for the runner's end-of-frame popup layer:
+/// that layer paints nothing while any `ModalStack` entry is open, and
+/// vimcode keeps entries there for overlays (editor hover, floats) that
+/// must not hide a sidebar form's dropdown.
+///
+/// Caches the resolved [`crate::core::plugin_ui::ComboDropdownLayout`] onto
 /// `Engine::plugin_view_combo_dropdown_layout`, keyed by `(view_name,
 /// field.id)`, so the click router
 /// (`route_plugin_view_combo_box_dropdown_click`) can hit-test it without a
@@ -741,11 +744,12 @@ pub fn populate_plugin_view_modal_form_controller(engine: &Engine, name: &str) -
 pub(crate) fn paint_plugin_view_combo_box_dropdown(
     engine: &Engine,
     view_name: &str,
-    fc: &quadraui::FormController,
+    fc: &crate::render::FormHost,
     rect: quadraui::Rect,
     backend: &mut dyn quadraui::Backend,
 ) {
     use crate::core::plugin_ui::{namespaced_widget_id, ViewFieldKind};
+    use quadraui::DrawsPrimitives;
 
     let clear_layout = || {
         let mut cache = engine.plugin_view_combo_dropdown_layout.borrow_mut();
@@ -779,7 +783,11 @@ pub(crate) fn paint_plugin_view_combo_box_dropdown(
     };
 
     let wid = quadraui::WidgetId::new(namespaced_widget_id(view_name, &field.id));
-    let Some(field_bounds) = fc.field_rect(wid, backend, rect) else {
+    let Some(field_bounds) = fc
+        .form
+        .layout_at(&fc.state, &*backend, rect)
+        .field_rect(&wid)
+    else {
         clear_layout();
         return;
     };
@@ -790,38 +798,38 @@ pub(crate) fn paint_plugin_view_combo_box_dropdown(
     combo.highlighted = edit.highlighted;
     combo.focused = true;
 
-    let filtered_count = combo.filtered_indices().len();
-    if filtered_count == 0 {
+    if combo.filtered_indices().is_empty() {
         clear_layout();
         return;
     }
 
-    let lh = backend.line_height();
-    // An upper bound comfortably above every filtered option's total
-    // height, clamped to the host's own rect — `ComboBox::layout` clamps
-    // the actual popup height to the filtered item count itself, same as
-    // `paint_editor_popups`'s completion-menu sizing.
-    let max_popup_height = (lh * (filtered_count as f32 + 0.5)).min(rect.height.max(lh));
-    let layout = combo.layout(
+    // The field row itself was already painted by
+    // `FormHost::paint` just before this call, so only the
+    // box's own dropdown popup paints here. It is anchored under the whole
+    // form row rather than the box's one-line field, and placed inside the
+    // host's rect rather than the whole viewport, so it never spills over
+    // neighbouring chrome whose clicks the form host does not receive.
+    // TODO(#2177): route presses through the box's `Interactive::handle`
+    // (`RoutedEvent::PopupEvent`) once plugin-view forms are `FrameTree`
+    // nodes, and queue the popup for the runner's popup layer once that
+    // layer paints popups while a `ModalStack` entry is open.
+    let combo_layout = backend.layout_primitive(field_bounds, &combo);
+    let state = quadraui::primitives::combo_box::ComboBoxState::default();
+    let Some(mut popup) = quadraui::Interactive::popups(&combo, &state, &combo_layout)
+        .into_iter()
+        .next()
+    else {
+        clear_layout();
+        return;
+    };
+    popup.anchor = quadraui::Rect::new(0.0, 0.0, field_bounds.width, field_bounds.height);
+    let popup_rect = popup.resolve(field_bounds, rect);
+    let _ = backend.draw_dyn(popup_rect, popup.content.as_ref(), &());
+    let layout = crate::core::plugin_ui::ComboDropdownLayout {
         field_bounds,
-        rect,
-        field_bounds.width,
-        max_popup_height,
-        |_| quadraui::CompletionItemMeasure::new(lh),
-    );
-    // `draw_combo_box` paints the field row itself before the dropdown
-    // (`tui::combo_box::draw_combo_box` /
-    // `primitives::combo_box::native_surface_paint::paint`, both gated on
-    // `field.width > 0.0 && field.height > 0.0`), but the field row was
-    // already painted by `FormController::render_and_cache` just before this
-    // call — repainting it here would overwrite that row's label with the
-    // field-only rendering. Hand the rasteriser a zero-sized `field_bounds`
-    // so it skips the field and paints only the dropdown, while caching the
-    // real `layout` (with the real `field_bounds`) for anchoring and for
-    // `route_plugin_view_combo_box_dropdown_click`'s hit-testing.
-    let mut paint_layout = layout.clone();
-    paint_layout.field_bounds = quadraui::Rect::new(field_bounds.x, field_bounds.y, 0.0, 0.0);
-    backend.draw_combo_box(&combo, &paint_layout);
+        popup_rect,
+        dropdown_id: combo.dropdown_id(),
+    };
     engine.plugin_view_combo_dropdown_layout.replace(Some((
         view_name.to_string(),
         field.id.clone(),
@@ -840,7 +848,7 @@ pub(crate) fn paint_plugin_view_combo_box_dropdown(
 /// (`quadraui::FormEvent::ComboBoxCancelled`'s own
 /// `apply_combo_box_form_action` arm). Returns `false` when nothing is
 /// cached (no dropdown is open), so the caller falls through to its own
-/// ordinary `FormController` click routing — including a press on the
+/// ordinary `ScrolledForm` click routing — including a press on the
 /// field's own row, which this function deliberately leaves unconsumed so
 /// that routing still runs (matching `quadraui::ComboBox::click`'s own
 /// "a hit on the field itself produces no event, focusing it is the
@@ -882,7 +890,7 @@ pub(crate) fn route_plugin_view_combo_box_dropdown_click(
         return false;
     };
     match layout.hit_test(position) {
-        quadraui::ComboBoxHit::DropdownItem(idx) => {
+        crate::core::plugin_ui::ComboDropdownHit::DropdownItem(idx) => {
             let edit = engine
                 .plugin_view_combo_edit
                 .clone()
@@ -898,15 +906,13 @@ pub(crate) fn route_plugin_view_combo_box_dropdown_click(
                 return false;
             };
             // Resolve the filtered-list `idx` back to a committed value
-            // through the real primitive's own `click` rather than
+            // through the real primitive's own `pick` rather than
             // re-deriving `filtered_indices` by hand here — the same
             // "call into the primitive" contract
             // `paint_plugin_view_combo_box_dropdown` follows for `layout`.
             let mut combo = quadraui::ComboBox::new(quadraui::WidgetId::new(""), options.clone());
             combo.text = edit.text.clone();
-            let Some(quadraui::ComboBoxEvent::Committed { value, .. }) =
-                combo.click(quadraui::ComboBoxHit::DropdownItem(idx))
-            else {
+            let Some(quadraui::ComboBoxEvent::Committed { value, .. }) = combo.pick(idx) else {
                 return false;
             };
             engine.plugin_view_combo_edit = None;
@@ -918,8 +924,8 @@ pub(crate) fn route_plugin_view_combo_box_dropdown_click(
             });
             true
         }
-        quadraui::ComboBoxHit::Field => false,
-        quadraui::ComboBoxHit::Outside => {
+        crate::core::plugin_ui::ComboDropdownHit::Field => false,
+        crate::core::plugin_ui::ComboDropdownHit::Outside => {
             engine.plugin_view_combo_edit = None;
             engine.plugin_view_combo_dropdown_layout.replace(None);
             true
@@ -928,11 +934,11 @@ pub(crate) fn route_plugin_view_combo_box_dropdown_click(
 }
 
 /// Route a pointer event over a plugin view through the shared
-/// `quadraui::FormController` and dispatch whatever widget event it resolves to
+/// `quadraui::ScrolledForm` and dispatch whatever widget event it resolves to
 /// the plugin's `on_event` callback.
 ///
 /// `rect` must be the *same* rect the last frame passed to
-/// `FormController::render_and_cache` (cached in
+/// `FormHost::paint` (cached in
 /// `Engine::plugin_view_form_rect`) — `handle_cached` re-derives its row layout
 /// from it. Same contract, and the same reason, as
 /// [`handle_settings_form_ui_event`].
@@ -948,12 +954,16 @@ pub fn handle_plugin_view_ui_event(
     if !populate_plugin_view_form_controller(engine) {
         return false;
     }
-    // `FormController` has no `DoubleClick` arm — probe with the equivalent
+    // `ScrolledForm` has no `DoubleClick` arm — probe with the equivalent
     // press (mirrors `handle_settings_form_ui_event`).
     let probe = match event {
-        quadraui::UiEvent::DoubleClick { widget, position } => quadraui::UiEvent::MouseDown {
+        quadraui::UiEvent::DoubleClick {
+            widget,
+            button,
+            position,
+        } => quadraui::UiEvent::MouseDown {
             widget: *widget,
-            button: quadraui::MouseButton::Left,
+            button: *button,
             position: *position,
             modifiers: quadraui::Modifiers::default(),
         },
@@ -961,7 +971,7 @@ pub fn handle_plugin_view_ui_event(
     };
     // An open `combo_box` dropdown paints on top of the rest of the
     // form, so a press anywhere inside it must be resolved before
-    // `FormController`'s own row-based routing runs — see
+    // `ScrolledForm`'s own row-based routing runs — see
     // `route_plugin_view_combo_box_dropdown_click`'s own doc.
     if let quadraui::UiEvent::MouseDown {
         button: quadraui::MouseButton::Left,
@@ -976,7 +986,7 @@ pub fn handle_plugin_view_ui_event(
     let result = engine
         .plugin_view_form_controller
         .borrow_mut()
-        .handle_cached_event(&probe, rect);
+        .handle_cached(&probe, rect);
 
     let sync_scroll = |engine: &mut Engine| {
         let offset = engine.plugin_view_form_controller.borrow().scroll_offset();
@@ -985,12 +995,11 @@ pub fn handle_plugin_view_ui_event(
 
     let action = match result {
         quadraui::Handled::Ignored => return false,
-        quadraui::Handled::Event(quadraui::FormControllerAction::ScrollChanged)
-        | quadraui::Handled::Consumed => {
+        quadraui::Handled::Consumed => {
             sync_scroll(engine);
             return true;
         }
-        quadraui::Handled::Event(quadraui::FormControllerAction::FormAction(action)) => action,
+        quadraui::Handled::Event(action) => action,
     };
     sync_scroll(engine);
     apply_combo_box_form_action(engine, &action);
@@ -1051,9 +1060,13 @@ pub fn handle_plugin_view_tab_ui_event(
         return false;
     }
     let probe = match event {
-        quadraui::UiEvent::DoubleClick { widget, position } => quadraui::UiEvent::MouseDown {
+        quadraui::UiEvent::DoubleClick {
+            widget,
+            button,
+            position,
+        } => quadraui::UiEvent::MouseDown {
             widget: *widget,
-            button: quadraui::MouseButton::Left,
+            button: *button,
             position: *position,
             modifiers: quadraui::Modifiers::default(),
         },
@@ -1074,7 +1087,7 @@ pub fn handle_plugin_view_tab_ui_event(
     let result = engine
         .plugin_view_tab_form_controller
         .borrow_mut()
-        .handle_cached_event(&probe, rect);
+        .handle_cached(&probe, rect);
 
     let sync_scroll = |engine: &mut Engine| {
         let offset = engine
@@ -1086,12 +1099,11 @@ pub fn handle_plugin_view_tab_ui_event(
 
     let action = match result {
         quadraui::Handled::Ignored => return false,
-        quadraui::Handled::Event(quadraui::FormControllerAction::ScrollChanged)
-        | quadraui::Handled::Consumed => {
+        quadraui::Handled::Consumed => {
             sync_scroll(engine);
             return true;
         }
-        quadraui::Handled::Event(quadraui::FormControllerAction::FormAction(action)) => action,
+        quadraui::Handled::Event(action) => action,
     };
     sync_scroll(engine);
     apply_combo_box_form_action(engine, &action);
@@ -1148,9 +1160,13 @@ pub fn handle_plugin_view_dock_ui_event(
         return false;
     }
     let probe = match event {
-        quadraui::UiEvent::DoubleClick { widget, position } => quadraui::UiEvent::MouseDown {
+        quadraui::UiEvent::DoubleClick {
+            widget,
+            button,
+            position,
+        } => quadraui::UiEvent::MouseDown {
             widget: *widget,
-            button: quadraui::MouseButton::Left,
+            button: *button,
             position: *position,
             modifiers: quadraui::Modifiers::default(),
         },
@@ -1171,7 +1187,7 @@ pub fn handle_plugin_view_dock_ui_event(
     let result = engine
         .plugin_view_dock_form_controller
         .borrow_mut()
-        .handle_cached_event(&probe, rect);
+        .handle_cached(&probe, rect);
 
     let sync_scroll = |engine: &mut Engine| {
         let offset = engine
@@ -1183,12 +1199,11 @@ pub fn handle_plugin_view_dock_ui_event(
 
     let action = match result {
         quadraui::Handled::Ignored => return false,
-        quadraui::Handled::Event(quadraui::FormControllerAction::ScrollChanged)
-        | quadraui::Handled::Consumed => {
+        quadraui::Handled::Consumed => {
             sync_scroll(engine);
             return true;
         }
-        quadraui::Handled::Event(quadraui::FormControllerAction::FormAction(action)) => action,
+        quadraui::Handled::Event(action) => action,
     };
     sync_scroll(engine);
     apply_combo_box_form_action(engine, &action);
@@ -1280,7 +1295,7 @@ pub fn paint_plugin_view_modal(
                     engine
                         .plugin_view_modal_form_controller
                         .borrow_mut()
-                        .render_and_cache(backend, body);
+                        .paint(backend, body);
                     paint_plugin_view_combo_box_dropdown(
                         engine,
                         name,
@@ -1308,7 +1323,7 @@ pub fn paint_plugin_view_modal(
 // floats may be open at once, so every function below is driven by a
 // `name`, not a single `Engine` field.
 
-/// The `quadraui::ModalStack`/`Backend::draw_float` id for the float named
+/// The `quadraui::ModalStack`/`Float` widget id for the float named
 /// `name` — distinct per view name (unlike the dock/modal's one shared id)
 /// so two simultaneously-open floats get independently poppable stack
 /// entries. [`plugin_view_float_name_from_widget_id`] is the inverse.
@@ -1440,15 +1455,13 @@ fn populate_plugin_view_float_form_controller(engine: &Engine, name: &str) -> bo
         engine.plugin_view_number_edit.as_ref(),
     );
     let mut fc = engine.plugin_view_float_form_controller.borrow_mut();
-    fc.set_form(form);
-    fc.set_scroll_offset(0);
-    fc.set_has_focus(false);
+    fc.set_form(form, 0, false);
     true
 }
 
 /// Paint `name`'s own content into `content_bounds` —
 /// [`quadraui::FloatLayout::content_bounds`], after the caller has already
-/// painted the float's chrome via `Backend::draw_float`. Only the
+/// painted the float's chrome via the `Float` widget. Only the
 /// field-stack `Form` default and the `TextView` body kind paint anything;
 /// every other body kind has no float-hosted layout cache yet, the same
 /// "accepted, not yet wired" precedent `paint_plugin_view_modal` follows
@@ -1470,7 +1483,7 @@ fn paint_plugin_view_float_content(
                 engine
                     .plugin_view_float_form_controller
                     .borrow_mut()
-                    .render_and_cache(backend, content_bounds);
+                    .paint(backend, content_bounds);
             }
         }
         Some("text_view") => {
@@ -1571,7 +1584,7 @@ pub fn paint_plugin_view_floats(
         let measure = plugin_view_float_measure(engine, name, geometry.cw, geometry.lh);
         let layout = float.layout(viewport, measure);
         stack_rc.borrow_mut().push_float(&float, layout.bounds);
-        backend.draw_float(&float, &layout);
+        let _ = crate::render::draw_widget_plain(backend, layout.bounds, &float);
         paint_plugin_view_float_content(engine, name, layout.content_bounds, backend);
     }
 }
@@ -1657,9 +1670,13 @@ pub fn handle_plugin_view_modal_ui_event(
         return false;
     }
     let probe = match event {
-        quadraui::UiEvent::DoubleClick { widget, position } => quadraui::UiEvent::MouseDown {
+        quadraui::UiEvent::DoubleClick {
+            widget,
+            button,
+            position,
+        } => quadraui::UiEvent::MouseDown {
             widget: *widget,
-            button: quadraui::MouseButton::Left,
+            button: *button,
             position: *position,
             modifiers: quadraui::Modifiers::default(),
         },
@@ -1680,7 +1697,7 @@ pub fn handle_plugin_view_modal_ui_event(
     let result = engine
         .plugin_view_modal_form_controller
         .borrow_mut()
-        .handle_cached_event(&probe, rect);
+        .handle_cached(&probe, rect);
 
     let sync_scroll = |engine: &mut Engine| {
         let offset = engine
@@ -1692,12 +1709,11 @@ pub fn handle_plugin_view_modal_ui_event(
 
     let action = match result {
         quadraui::Handled::Ignored => return false,
-        quadraui::Handled::Event(quadraui::FormControllerAction::ScrollChanged)
-        | quadraui::Handled::Consumed => {
+        quadraui::Handled::Consumed => {
             sync_scroll(engine);
             return true;
         }
-        quadraui::Handled::Event(quadraui::FormControllerAction::FormAction(action)) => action,
+        quadraui::Handled::Event(action) => action,
     };
     sync_scroll(engine);
     apply_combo_box_form_action(engine, &action);
@@ -1727,9 +1743,9 @@ pub fn handle_plugin_view_modal_ui_event(
 
 /// Route a `UiEvent` over a body-kind (`List`/`Tree`/`Table`/`TextView`/
 /// `Chart`/`MessageList`/`Image`) plugin view at `host`, through the
-/// matching primitive's click/scroll resolution instead of `FormController`.
+/// matching primitive's click/scroll resolution instead of `ScrolledForm`.
 /// `rect` is the rect the view was last painted into for this host — only
-/// the `Tree` arm needs it live (a `TreeController` needs a real rect +
+/// the `Tree` arm needs it live (a `TreeView` needs a real rect +
 /// backend to `handle` against); `List`/`Table`/`Chart`/`MessageList`
 /// resolve through their own cached layouts/rects
 /// (`route_plugin_view_list_click`/`route_plugin_view_table_click`/
@@ -1954,7 +1970,7 @@ fn declared_combo_box_value(engine: &Engine, view: &str, field: &str) -> String 
 /// `Engine::plugin_view_combo_edit` — the vimcode-owned shadow state
 /// `plugin_view_to_form_with_combo_edit`'s `ComboBox` arm feeds back into
 /// the embedded `quadraui::ComboBox` every render, since quadraui's own
-/// `FormController` keeps no such cache itself (see
+/// `ScrolledForm` keeps no such cache itself (see
 /// [`crate::core::plugin_ui::PluginViewComboBoxEditState`]'s doc). A no-op
 /// for any other `FormEvent` variant, or for a `ComboBox*` event whose id
 /// isn't in the plugin namespace.
@@ -2049,7 +2065,7 @@ fn apply_combo_box_form_action(engine: &mut Engine, action: &quadraui::FormEvent
 
 /// Apply a `quadraui::FormEvent::Number*` action to
 /// `Engine::plugin_view_number_edit` — the `number_input` twin of
-/// [`apply_combo_box_form_action`], same "quadraui's `FormController` keeps
+/// [`apply_combo_box_form_action`], same "quadraui's `ScrolledForm` keeps
 /// no shadow cache of its own" reasoning (see that function's doc).
 ///
 /// Called by every `handle_plugin_view_*_ui_event` before
@@ -2112,7 +2128,7 @@ fn apply_number_input_form_action(engine: &mut Engine, action: &quadraui::FormEv
 /// namespace (a Settings field, say) or carries no plugin meaning.
 ///
 /// Kept separate from [`handle_plugin_view_ui_event`] so the mapping is unit
-/// testable without a `FormController`.
+/// testable without a `ScrolledForm`.
 pub(crate) fn plugin_view_event_from_form_event(
     action: &quadraui::FormEvent,
 ) -> Option<(String, String, crate::core::plugin_ui::ViewEventKind)> {
@@ -2712,7 +2728,6 @@ mod button_style_translation_tests {
     use super::*;
     use crate::core::plugin_ui::{PluginView, ViewButtonVariant, ViewField, ViewFieldKind};
     use ratatui::buffer::Buffer;
-    use ratatui::layout::Rect;
 
     fn button_field(id: &str, label: &str, kind: ViewFieldKind) -> ViewField {
         ViewField {
@@ -2788,8 +2803,7 @@ mod button_style_translation_tests {
         let theme = quadraui::Theme::default();
 
         let width = 40u16;
-        let mut buf = Buffer::empty(Rect::new(0, 0, width, 2));
-        quadraui::tui::draw_form(&mut buf, Rect::new(0, 0, width, 2), &form, &theme);
+        let buf = crate::render::paint_widget_cells(&form, &theme, width, 2);
 
         let danger_row = row_string(&buf, 0, width);
         let danger_bracket = danger_row
@@ -2846,9 +2860,8 @@ mod button_style_translation_tests {
         assert_eq!(form.fields[0].kind, quadraui::FieldKind::Button);
 
         let width = 40u16;
-        let mut buf = Buffer::empty(Rect::new(0, 0, width, 1));
         let theme = quadraui::Theme::default();
-        quadraui::tui::draw_form(&mut buf, Rect::new(0, 0, width, 1), &form, &theme);
+        let buf = crate::render::paint_widget_cells(&form, &theme, width, 1);
         let row = row_string(&buf, 0, width);
         assert!(
             row.contains("< Go >"),
@@ -2883,9 +2896,8 @@ mod button_style_translation_tests {
         assert_eq!(form.fields[0].kind, quadraui::FieldKind::Button);
 
         let width = 40u16;
-        let mut buf = Buffer::empty(Rect::new(0, 0, width, 1));
         let theme = quadraui::Theme::default();
-        quadraui::tui::draw_form(&mut buf, Rect::new(0, 0, width, 1), &form, &theme);
+        let buf = crate::render::paint_widget_cells(&form, &theme, width, 1);
         let row = row_string(&buf, 0, width);
         assert!(
             row.contains("< Go >"),
@@ -2907,7 +2919,6 @@ mod layout_knob_translation_tests {
         PluginView, ViewControlWidth, ViewField, ViewFieldKind, ViewLabelAlign, ViewLabelPosition,
     };
     use ratatui::buffer::Buffer;
-    use ratatui::layout::Rect;
 
     fn cell_char(buf: &Buffer, x: u16, y: u16) -> char {
         buf[(x, y)].symbol().chars().next().unwrap_or(' ')
@@ -2934,10 +2945,7 @@ mod layout_knob_translation_tests {
 
     fn paint(view: &PluginView, width: u16, height: u16) -> Buffer {
         let form = plugin_view_to_form("myview", view, 0, 0, false, None);
-        let area = Rect::new(0, 0, width, height);
-        let mut buf = Buffer::empty(area);
-        quadraui::tui::draw_form(&mut buf, area, &form, &quadraui::Theme::default());
-        buf
+        crate::render::paint_widget_cells(&form, &quadraui::Theme::default(), width, height)
     }
 
     /// Distance between the opening and closing bracket of row `y`'s
@@ -3528,7 +3536,6 @@ mod layout_container_painted_tests {
     use super::*;
     use crate::core::plugin_ui::{spacer_row, PluginView, ViewButton, ViewField, ViewFieldKind};
     use ratatui::buffer::Buffer;
-    use ratatui::layout::Rect;
 
     fn cell_char(buf: &Buffer, x: u16, y: u16) -> char {
         buf[(x, y)].symbol().chars().next().unwrap_or(' ')
@@ -3569,10 +3576,7 @@ mod layout_container_painted_tests {
 
     fn paint(view: &PluginView, width: u16, height: u16) -> Buffer {
         let form = plugin_view_to_form("myview", view, 0, 0, false, None);
-        let area = Rect::new(0, 0, width, height);
-        let mut buf = Buffer::empty(area);
-        quadraui::tui::draw_form(&mut buf, area, &form, &quadraui::Theme::default());
-        buf
+        crate::render::paint_widget_cells(&form, &quadraui::Theme::default(), width, height)
     }
 
     /// A column's `padding` — realised as a blank spacer row before the

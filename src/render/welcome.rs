@@ -79,8 +79,9 @@ pub(crate) fn paint_welcome_panel(
         has_focus: false,
         title: None,
         show_scrollbar: false,
+        items_window: None,
     };
-    backend.draw_text_display(heading_rect, &heading);
+    let _ = crate::render::draw_widget_plain(backend, heading_rect, &heading);
 
     let button_width = (rect.width - pad * 2.0).clamp(0.0, unit_h * 16.0);
     let button_rect = quadraui::Rect::new(
@@ -95,8 +96,7 @@ pub(crate) fn paint_welcome_panel(
     // Code uses — the recent-folders rows below get the link color instead.
     let mut button = Button::new(WidgetId::new("welcome.open_folder"), "Open Folder");
     button.focused = engine.welcome_focus == crate::core::engine::WelcomeFocus::OpenFolderButton;
-    backend.draw_button(button_rect, &button);
-    let button_layout = backend.button_layout(button_rect, &button);
+    let button_layout = crate::render::draw_widget_plain(backend, button_rect, &button);
     engine
         .welcome_button_layout
         .replace(Some((button_rect, button_layout)));
@@ -145,12 +145,14 @@ pub(crate) fn paint_welcome_panel(
         h_scroll: 0,
         max_content_width: None,
         show_v_scrollbar: true,
+        items_window: None,
+        scroll_px: None,
+        striped: false,
     };
-    backend.draw_list(list_rect, &list);
-    let list_layout = backend.list_layout(list_rect, &list);
+    let painted = crate::render::draw_widget_plain(backend, list_rect, &list).layout;
     engine
         .welcome_list_layout
-        .replace(Some((list_rect, list_layout)));
+        .replace(Some((list_rect, painted)));
 }
 
 /// Resolve `pos` (absolute, same units the last frame painted the panel
@@ -175,9 +177,9 @@ pub(crate) fn welcome_panel_click_target(
         }
     }
 
-    if let Some((list_rect, list_layout)) = engine.welcome_list_layout.borrow().as_ref() {
+    if let Some((list_rect, painted)) = engine.welcome_list_layout.borrow().as_ref() {
         if let quadraui::ListViewHit::Item(idx) =
-            list_layout.hit_test(pos.x - list_rect.x, pos.y - list_rect.y)
+            painted.hit_test(pos.x - list_rect.x, pos.y - list_rect.y)
         {
             // Most-recently-opened first, mirroring the `.rev()` the paint
             // side above built the list items from.

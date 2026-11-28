@@ -81,7 +81,7 @@ pub struct PickerSizing {
     /// viewports or result lists.
     pub max_visible_cap: usize,
     /// Smallest popup height the backend will actually paint into. Below
-    /// this, the backend's own `draw_palette` silently no-ops (it still
+    /// this, the backend's `Palette` paint silently no-ops (it still
     /// gets a rect, but nothing lands on screen), so a short result list
     /// must never shrink the popup past this floor.
     pub min_popup_h: f32,
@@ -103,7 +103,7 @@ pub fn gtk_picker_sizing(line_height: f32) -> PickerSizing {
         width_clamp: (500.0, 2400.0),
         left_pane_ratio: 0.40,
         header_h: 2.0 * line_height + 6.0,
-        line_h: line_height,
+        line_h: palette_item_pitch(line_height),
         top_margin: line_height,
         // `viewport` is the editor pane (every tab group combined, not the
         // full window), so 0.9 of it tracks `compute`'s ~90 % width target;
@@ -112,6 +112,30 @@ pub fn gtk_picker_sizing(line_height: f32) -> PickerSizing {
         max_visible_cap: 60,
         min_popup_h: line_height * 4.0,
     }
+}
+
+/// The pitch a pixel backend's palette paints one result row at, for a
+/// chrome `line_height` — read from the `Palette` widget's own layout so
+/// popup sizing and row hit-testing use the same pitch the painter does.
+/// On a cell grid (`line_height <= 1.0`) this is one cell.
+///
+/// The probe ctx is resolved the way `draw_dyn` resolves the painted one:
+/// `line_height` floored at the style's row-height token, with that style
+/// attached. vimcode installs no style of its own, so every backend paints
+/// with `Style::default()`.
+pub fn palette_item_pitch(line_height: f32) -> f32 {
+    let probe = quadraui::Palette::default();
+    let style = quadraui::Style::default();
+    let ctx = quadraui::LayoutCtx::new(
+        quadraui::LayoutCtx::resolve_row_height(line_height, &style),
+        1.0,
+        false,
+    )
+    .with_style(&style);
+    let area = quadraui::Rect::new(0.0, 0.0, 400.0, (line_height * 40.0).max(40.0));
+    quadraui::Primitive::layout(&probe, &ctx, area)
+        .row_height
+        .max(line_height)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -239,6 +263,9 @@ pub fn tab_switcher_to_quadraui_list_view(
         h_scroll: 0,
         max_content_width: None,
         show_v_scrollbar: false,
+        items_window: None,
+        scroll_px: None,
+        striped: false,
     }
 }
 
@@ -364,7 +391,7 @@ impl TabSwitcherGeometry {
 // never a freshly recomputed one.
 //
 // **Not a rung, deliberately:** the folder/workspace picker
-// (`quadraui::FolderPickerController`). It swallows every mouse event while
+// (`quadraui::FolderPicker`). It swallows every mouse event while
 // open, the same way a modal dialog does, so it is checked directly by both
 // backends ([`route_folder_picker_click`]) ahead of this router rather than
 // competing for z-order through [`MOUSE_ARBITRATION_ORDER`].
@@ -586,6 +613,25 @@ impl<'a> FindReplaceHitGeometry<'a> {
             hit_regions: &panel.hit_regions,
         }
     }
+
+    /// The geometry a pixel backend paints `panel` at: rows at the resolved
+    /// control height and the content corner inset by the style's padding,
+    /// through the same [`quadraui::FindReplaceMetrics`] the painter uses.
+    pub fn from_pixel_metrics(panel: &'a quadraui::FindReplacePanel, cell: (f32, f32)) -> Self {
+        let cw = cell.0.max(1.0);
+        let metrics = quadraui::FindReplaceMetrics::resolve(
+            panel,
+            &quadraui::Style::default(),
+            cw,
+            cell.1.max(1.0),
+        );
+        FindReplaceHitGeometry {
+            bounds: metrics.popup_rect,
+            content_origin: metrics.content_origin,
+            cell: (cw, metrics.row_height),
+            hit_regions: &panel.hit_regions,
+        }
+    }
 }
 
 /// How a backend's palette rasteriser lays result rows out inside the popup.
@@ -639,7 +685,8 @@ pub struct PickerHitGeometry {
     pub list_width: f32,
     /// Top edge of the first result row.
     pub rows_top: f32,
-    /// Height of one result row (`1.0` on TUI, the painted line height on GTK).
+    /// Height of one result row (`1.0` on TUI, the palette's painted row pitch on
+    /// pixel backends).
     pub row_height: f32,
     /// Width of the scrollbar gutter, measured back from the list pane's right
     /// edge.
@@ -684,7 +731,7 @@ impl PickerHitGeometry {
 
     /// The scroll offset the picker was actually *drawn* at.
     ///
-    /// `draw_palette` clamps its offset to keep `selected` on screen, so the
+    /// The `Palette` paint clamps its offset to keep `selected` on screen, so the
     /// raw `scroll_top` is not what the user is looking at. Both backends
     /// carried a verbatim copy of this eight-line clamp.
     pub fn effective_offset(&self) -> usize {

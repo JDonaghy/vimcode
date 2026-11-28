@@ -10,14 +10,14 @@ impl App {
     /// mirroring `compute_editor_layout`'s `unit_h = line_height` convention.
     /// Extracted out of `render_content` so that function reads as the
     /// frame's *order* and nothing else. `main` is
-    /// `AppShellLayout::main_content_bounds`.
+    /// `ShellLayout::main_content_bounds`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn compose_bottom_band_rungs(
         &self,
         backend: &mut dyn quadraui::Backend,
         engine: &Engine,
         screen: &render::ScreenLayout,
-        layout: &quadraui::AppShellLayout,
+        layout: &quadraui::ShellLayout,
         theme: &Theme,
         main: quadraui::Rect,
         el: &render::EditorLayout,
@@ -308,18 +308,17 @@ impl App {
         let drag_rc = backend.drag_state_handle();
         let target = pixel_to_click_target(
             &mut engine,
-            backend,
             x,
             y,
             self.cached_line_height,
-            self.cached_char_width,
+            self.painted_char_width(),
             layout,
             &self.cached_group_tab_bar_layouts.borrow(),
-            self.cached_frame_hit_map.borrow().as_ref(),
-            &self.cached_tab_bar_zones.borrow(),
+            self.cached_editor_band_hits.borrow().as_ref(),
             true, // resolving the original tab-bar mouse-down; switching tabs is intended
             &mut drag_rc.borrow_mut(),
             false, // re-resolving a tab-bar press; the minimap rung cannot match here
+            None,  // only a tab hit matters here, never a text column
         );
         if !matches!(target, ClickTarget::TabBar) {
             return None;
@@ -367,7 +366,7 @@ impl App {
         let picker = self.picker_popup_rect.get().map(|rect| {
             render::PickerHitGeometry::new(
                 rect,
-                lh,
+                (self.units.picker)(lh).line_h,
                 engine_ref.picker_preview.is_some(),
                 &(self.units.picker_rows)(lh),
                 &engine_ref,
@@ -378,11 +377,16 @@ impl App {
             .as_ref()
             .and_then(|s| s.find_replace.as_ref())
             .map(|panel| {
-                render::FindReplaceHitGeometry::from_panel(
-                    panel,
-                    (self.painted_char_width() as f32, lh),
-                    &(self.units.find_replace_anchor),
-                )
+                let cell = (self.painted_char_width() as f32, lh);
+                if self.units.find_replace_anchor.snap_to_cells {
+                    render::FindReplaceHitGeometry::from_panel(
+                        panel,
+                        cell,
+                        &(self.units.find_replace_anchor),
+                    )
+                } else {
+                    render::FindReplaceHitGeometry::from_pixel_metrics(panel, cell)
+                }
             });
 
         render::route_modal_overlay_click(
@@ -431,7 +435,7 @@ impl App {
             let engine = self.engine.borrow();
             render::PickerHitGeometry::new(
                 rect,
-                lh,
+                (self.units.picker)(lh).line_h,
                 engine.picker_preview.is_some(),
                 &(self.units.picker_rows)(lh),
                 &engine,
@@ -534,7 +538,7 @@ impl App {
     /// recompute from the drawing area's raw `width`/`height`, which always
     /// assumes the editor area starts at `x = 0`. That only holds with the
     /// activity bar/sidebar at zero width; with either painted, the real
-    /// left edge is `AppShellLayout::main_content_bounds.x`.
+    /// left edge is `ShellLayout::main_content_bounds.x`.
     pub(crate) fn editor_scrollbar_press(
         &mut self,
         backend: &dyn quadraui::Backend,
@@ -547,10 +551,9 @@ impl App {
         };
         let lh = self.cached_line_height;
         let cw = self.cached_char_width;
-        // Hit-testing must use the backend's own scrollbar-width override
-        // (GTK/macOS/Win's 14px, `None` on TUI) so it agrees with whatever
-        // width paint actually drew.
-        let v_scrollbar_w = backend.editor_v_scrollbar_width();
+        // Hit-testing must use the scrollbar width the painted editors
+        // carry (`None` on TUI) so it agrees with whatever width paint drew.
+        let v_scrollbar_w = self.units.editor_v_scrollbar_w;
         let engine = self.engine.borrow();
         let (rects, _dividers) = engine.calculate_group_window_rects(content_bounds, tab_bar_h);
         let Some((win_id, scroll_at_click)) =
@@ -642,7 +645,7 @@ impl App {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn handle_mouse_click_msg(
         &mut self,
-        backend: &dyn quadraui::Backend,
+        backend: &mut dyn quadraui::Backend,
         x: f64,
         y: f64,
         width: f64,
@@ -675,7 +678,7 @@ impl App {
 
         // ── Settings modal overlay ───────────────────────────────────────
         // When the settings panel is shown as a centred modal, clicks
-        // inside the painted form rect route to the FormController; clicks
+        // inside the painted form rect route to the ScrolledForm; clicks
         // outside dismiss the modal.  Checked before the general modal
         // ladder because the scrim covers the editor band.
         if self.engine.borrow().settings_modal_open {
@@ -689,6 +692,7 @@ impl App {
             if inside {
                 let event = quadraui::UiEvent::DoubleClick {
                     widget: None,
+                    button: quadraui::MouseButton::Left,
                     position: quadraui::Point::new(fx, fy),
                 };
                 render::handle_settings_form_ui_event(
@@ -1141,17 +1145,16 @@ impl App {
                             let mut drag = drag_rc.borrow_mut();
                             handle_mouse_click(
                                 &mut engine,
-                                backend,
                                 x,
                                 y,
                                 alt,
                                 self.cached_line_height,
-                                self.cached_char_width,
+                                self.painted_char_width(),
                                 layout,
                                 &self.cached_group_tab_bar_layouts.borrow(),
-                                self.cached_frame_hit_map.borrow().as_ref(),
-                                &self.cached_tab_bar_zones.borrow(),
+                                self.cached_editor_band_hits.borrow().as_ref(),
                                 &mut drag,
+                                backend.paint_surface(),
                             )
                         } else {
                             (None, None)
@@ -1251,7 +1254,7 @@ impl App {
     ///
     /// Every rect fed in here is a *painted* one — `status_segment_map` and
     /// `separated_status_bar_rect` are filled by `render_content` from the
-    /// same `Surface::StatusBar` rects it draws, `global_status_rect` likewise,
+    /// same status-bar rects it paints through `render::draw_status_bar`, `global_status_rect` likewise,
     /// and the breadcrumb bars carry their own draw-time layout. Never hit-test
     /// against freshly recomputed geometry.
     ///
@@ -1470,7 +1473,7 @@ impl App {
     // `handle_mouse`. See the rung's banner in `render.rs`.
     pub(crate) fn handle_mouse_drag_msg(
         &mut self,
-        backend: &dyn quadraui::Backend,
+        backend: &mut dyn quadraui::Backend,
         x: f64,
         y: f64,
         viewport: quadraui::Rect,
@@ -1730,7 +1733,6 @@ impl App {
                     let drag_rc = backend.drag_state_handle();
                     handle_mouse_drag(
                         &mut engine,
-                        backend,
                         x,
                         y,
                         // Use the real painted metrics: `painted_line_height()` and
@@ -1740,9 +1742,9 @@ impl App {
                         self.painted_char_width(),
                         layout,
                         &self.cached_group_tab_bar_layouts.borrow(),
-                        self.cached_frame_hit_map.borrow().as_ref(),
-                        &self.cached_tab_bar_zones.borrow(),
+                        self.cached_editor_band_hits.borrow().as_ref(),
                         &mut drag_rc.borrow_mut(),
+                        backend.paint_surface(),
                     );
                 }
             }

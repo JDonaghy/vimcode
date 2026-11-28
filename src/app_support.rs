@@ -209,15 +209,13 @@ fn scrollbar_probe_editor(engine: &Engine, window_id: core::WindowId) -> Option<
 
 /// This window's [`quadraui::Editor`] + [`quadraui::EditorLayout`], laid
 /// out against `rect` at `char_width`/`line_height` — the same
-/// [`quadraui::Editor::layout_with_options_and_v_scrollbar_w`] call paint
-/// makes (via `backend.set_editor_v_scrollbar_width`/
-/// `backend.editor_v_scrollbar_width`), so `.h_scrollbar_bounds`/
-/// `.v_scrollbar_bounds` are never independently re-derived.
+/// layout paint resolves from the editor's `paint_options`, so
+/// `.h_scrollbar_bounds`/`.v_scrollbar_bounds` are never independently
+/// re-derived.
 ///
-/// `v_scrollbar_w` must be the same value the backend painted with.
-/// Callers with a `&dyn quadraui::Backend` in scope pass
-/// `backend.editor_v_scrollbar_width()` through unchanged. Passing `None`
-/// when the real backend has an override set would reintroduce paint↔hit-test
+/// `v_scrollbar_w` must be the same value the editor painted with:
+/// `UnitProfile::editor_v_scrollbar_w`. Passing `None`
+/// when paint used a wider strip would reintroduce paint↔hit-test
 /// divergence: quadraui defaults an unset `v_scrollbar_w` to `cell_width`
 /// (~7-9px), narrower than the 14px column paint actually draws on GTK/
 /// macOS/Win, so hit-testing would miss clicks on the outer pixels. The
@@ -436,3 +434,30 @@ pub(crate) static ICON_FONT_BYTES: &[u8] = include_bytes!("../data/fonts/vimcode
 )]
 pub(crate) static APP_ICON_PNG: &[u8] =
     include_bytes!("../data/icons/io.github.jdonaghy.VimCode.png");
+
+/// Map a shell runner's outcome onto the process exit status: success, the
+/// runner's own exit code, or a printed error and a failure status.
+#[cfg(any(all(feature = "macos", target_os = "macos"), feature = "win"))]
+pub(crate) fn run_outcome_exit_code(
+    outcome: Result<(), quadraui::RunError>,
+) -> std::process::ExitCode {
+    match outcome {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => std::process::Termination::report(e),
+    }
+}
+
+/// For an entry point with no exit status of its own: end the process with
+/// the runner's failure status when it reports one, after printing it.
+pub(crate) fn exit_on_run_error(outcome: Result<(), quadraui::RunError>) {
+    if let Err(e) = outcome {
+        let code = match e {
+            quadraui::RunError::Code(code) => i32::from(code),
+            other => {
+                eprintln!("error: {other}");
+                1
+            }
+        };
+        std::process::exit(code);
+    }
+}
