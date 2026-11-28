@@ -2728,8 +2728,9 @@ checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
 name = "quadraui"
-version = "0.11.0"
-source = "git+https://github.com/JDonaghy/quadraui?rev=d3592a5dcf1ef19b15f6acc9459c96db2c47ed64#d3592a5dcf1ef19b15f6acc9459c96db2c47ed64"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "644fd11f2d86b8906107a526bb5f401c76eb4340298ed71e0287d9b19dd07d30"
 dependencies = [
  "arboard",
  "block2",
