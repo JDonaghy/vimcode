@@ -20,6 +20,10 @@ no matching section fails the release job before anything is published (see
   scrub the focused day live; `Enter` confirms it as a `DateChanged`
   event to the plugin's `on_event` handler.
 
+### Changed
+- quadraui bumped from 0.11 to 0.12.0. vimcode now renders and hit-tests
+  through quadraui's widget contract (`Surface::Widget` + `FrameTree`).
+
 ### Fixed
 - With more than one editor group open, focusing a pane by clicking inside
   its body (gutter, text area, status row, minimap, or scrollbar — not just
