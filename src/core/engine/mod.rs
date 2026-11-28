@@ -474,6 +474,12 @@ pub struct SwapRecovery {
     pub swap_path: PathBuf,
     pub recovered_content: String,
     pub buffer_id: BufferId,
+    /// `true` when the swap is orphaned — its original file is absent
+    /// from disk, so `swap_path` is the *only* remaining copy of the
+    /// content. Abort/cancel must leave the swap file in place for this
+    /// case instead of deleting it, unlike the ordinary stale-swap dialog
+    /// where the still-present file is the authoritative copy.
+    pub orphan: bool,
 }
 
 /// A button in a modal dialog.
@@ -1920,6 +1926,16 @@ pub enum PendingPlatformAction {
     /// A file/save/folder picker dialog requested through the plugin API,
     /// resolved by `callback_id` once the user picks or cancels.
     PluginDialog(PluginDialogRequest),
+    /// Move a file or folder to the platform trash/recycle bin
+    /// (`PlatformServices::move_to_trash`) rather than hard-deleting it.
+    /// Queued by the Explorer delete confirm flow once the user confirms —
+    /// any buffers open under the path are already closed by the time this
+    /// is queued, so the runner only needs to carry out the filesystem move
+    /// and report success/failure back through `Engine::message`. `is_dir`
+    /// is captured at confirm time (before the move) so the runner doesn't
+    /// need to stat a path whose existence is about to change once this
+    /// queue drains.
+    MoveToTrash { path: PathBuf, is_dir: bool },
 }
 
 /// Which `quadraui::PlatformServices` dialog method a [`PluginDialogRequest`]
