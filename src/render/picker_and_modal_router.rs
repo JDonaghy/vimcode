@@ -26,6 +26,8 @@ pub struct PickerPanel {
     pub title: String,
     /// Current query typed by the user.
     pub query: String,
+    /// Byte offset of the insertion cursor within `query`.
+    pub query_cursor: usize,
     /// Filtered items to display.
     pub items: Vec<PickerPanelItem>,
     /// Index of the currently highlighted item.
@@ -51,7 +53,11 @@ pub struct PickerPanel {
 
 #[derive(Debug, Clone, Copy)]
 pub struct PickerSizing {
-    /// `(min, max)` clamp applied to the computed popup width.
+    /// `(min, max)` clamp applied to the computed popup width. The max is a
+    /// sanity ceiling, not the intended governor of the popup's size: with
+    /// `viewport` spanning every tab group, `compute`'s own `width_ratio`
+    /// (≈90 % of `viewport`) is what the popup is meant to track, and the
+    /// `.min(viewport.width)` guard in `compute` already keeps it on-screen.
     pub width_clamp: (f32, f32),
     /// Share of the popup width given to the results list when a preview
     /// pane is shown.
@@ -64,44 +70,72 @@ pub struct PickerSizing {
     /// popup floats near the top of the pane it is given instead of
     /// covering it end to end.
     pub top_margin: f32,
-    /// Fraction of the viewport height available for result rows.
+    /// Fraction of the viewport height available for result rows. Together
+    /// with `max_visible_cap` this is the real governor of popup height —
+    /// with a result list long enough to fill it, the popup reaches this
+    /// share of `viewport`'s height.
     pub max_visible_ratio: f32,
-    /// Hard cap on visible rows regardless of viewport size.
+    /// Hard cap on visible rows regardless of viewport size. Set high
+    /// enough that `max_visible_ratio` binds first on any viewport a user
+    /// would actually hit — this only guards against pathologically tall
+    /// viewports or result lists.
     pub max_visible_cap: usize,
     /// Smallest popup height the backend will actually paint into. Below
-    /// this, the backend's own `draw_palette` silently no-ops (it still
+    /// this, the backend's `Palette` paint silently no-ops (it still
     /// gets a rect, but nothing lands on screen), so a short result list
     /// must never shrink the popup past this floor.
     pub min_popup_h: f32,
 }
 
 pub const TUI_PICKER_SIZING: PickerSizing = PickerSizing {
-    width_clamp: (55.0, 110.0),
+    width_clamp: (55.0, 220.0),
     left_pane_ratio: 0.35,
     header_h: 4.0,
     line_h: 1.0,
     top_margin: 2.0,
-    max_visible_ratio: 0.6,
-    max_visible_cap: 20,
+    max_visible_ratio: 0.9,
+    max_visible_cap: 60,
     min_popup_h: 4.0,
 };
 
 pub fn gtk_picker_sizing(line_height: f32) -> PickerSizing {
     PickerSizing {
-        width_clamp: (500.0, 900.0),
+        width_clamp: (500.0, 2400.0),
         left_pane_ratio: 0.40,
         header_h: 2.0 * line_height + 6.0,
-        line_h: line_height,
+        line_h: palette_item_pitch(line_height),
         top_margin: line_height,
-        // The viewport is the editor pane (not the full window), so 0.6
-        // was too tight — it left only ~15 rows on macOS and fewer on
-        // Linux headless.  0.85 of the editor pane ≈ 55-60 % of the
-        // full window, matching the old full-window 60 % behaviour;
-        // max_visible_cap (20) is the binding limit in practice.
-        max_visible_ratio: 0.85,
-        max_visible_cap: 20,
+        // `viewport` is the editor pane (every tab group combined, not the
+        // full window), so 0.9 of it tracks `compute`'s ~90 % width target;
+        // `max_visible_cap` (60) only binds on implausibly tall panes.
+        max_visible_ratio: 0.9,
+        max_visible_cap: 60,
         min_popup_h: line_height * 4.0,
     }
+}
+
+/// The pitch a pixel backend's palette paints one result row at, for a
+/// chrome `line_height` — read from the `Palette` widget's own layout so
+/// popup sizing and row hit-testing use the same pitch the painter does.
+/// On a cell grid (`line_height <= 1.0`) this is one cell.
+///
+/// The probe ctx is resolved the way `draw_dyn` resolves the painted one:
+/// `line_height` floored at the style's row-height token, with that style
+/// attached. vimcode installs no style of its own, so every backend paints
+/// with `Style::default()`.
+pub fn palette_item_pitch(line_height: f32) -> f32 {
+    let probe = quadraui::Palette::default();
+    let style = quadraui::Style::default();
+    let ctx = quadraui::LayoutCtx::new(
+        quadraui::LayoutCtx::resolve_row_height(line_height, &style),
+        1.0,
+        false,
+    )
+    .with_style(&style);
+    let area = quadraui::Rect::new(0.0, 0.0, 400.0, (line_height * 40.0).max(40.0));
+    quadraui::Primitive::layout(&probe, &ctx, area)
+        .row_height
+        .max(line_height)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -116,18 +150,22 @@ pub struct PickerGeometry {
 
 impl PickerGeometry {
     /// Resolve the popup rect inside `viewport` (the pane the picker floats
-    /// over, e.g. the editor area — never the whole window). Anchored
-    /// horizontally centred and near the top of `viewport`, with its height
-    /// driven by `item_count` rather than a fixed share of the viewport, so
-    /// a short result list gets a short popup instead of stretching to fill
-    /// the pane.
+    /// over — the combined editor area spanning every tab group, never a
+    /// single group or the whole window). Anchored horizontally centred and
+    /// near the top of `viewport`, targeting ~90 % of `viewport` in both
+    /// width and height. Height still tracks `item_count` rather than
+    /// unconditionally filling that 90 %, so a short result list gets a
+    /// short popup instead of stretching to fill the pane.
     pub fn compute(
         viewport: quadraui::Rect,
         item_count: usize,
         has_preview: bool,
         sizing: &PickerSizing,
     ) -> Self {
-        let width_ratio = if has_preview { 0.8 } else { 0.55 };
+        // ~90 % of `viewport`'s width regardless of preview state — the
+        // preview pane shares that width via `left_pane_ratio` below rather
+        // than widening the popup further.
+        let width_ratio = 0.9;
         let popup_w = (viewport.width * width_ratio)
             .clamp(sizing.width_clamp.0, sizing.width_clamp.1)
             .min(viewport.width);
@@ -225,6 +263,9 @@ pub fn tab_switcher_to_quadraui_list_view(
         h_scroll: 0,
         max_content_width: None,
         show_v_scrollbar: false,
+        items_window: None,
+        scroll_px: None,
+        striped: false,
     }
 }
 
@@ -350,7 +391,7 @@ impl TabSwitcherGeometry {
 // never a freshly recomputed one.
 //
 // **Not a rung, deliberately:** the folder/workspace picker
-// (`quadraui::FolderPickerController`). It swallows every mouse event while
+// (`quadraui::FolderPicker`). It swallows every mouse event while
 // open, the same way a modal dialog does, so it is checked directly by both
 // backends ([`route_folder_picker_click`]) ahead of this router rather than
 // competing for z-order through [`MOUSE_ARBITRATION_ORDER`].
@@ -572,6 +613,25 @@ impl<'a> FindReplaceHitGeometry<'a> {
             hit_regions: &panel.hit_regions,
         }
     }
+
+    /// The geometry a pixel backend paints `panel` at: rows at the resolved
+    /// control height and the content corner inset by the style's padding,
+    /// through the same [`quadraui::FindReplaceMetrics`] the painter uses.
+    pub fn from_pixel_metrics(panel: &'a quadraui::FindReplacePanel, cell: (f32, f32)) -> Self {
+        let cw = cell.0.max(1.0);
+        let metrics = quadraui::FindReplaceMetrics::resolve(
+            panel,
+            &quadraui::Style::default(),
+            cw,
+            cell.1.max(1.0),
+        );
+        FindReplaceHitGeometry {
+            bounds: metrics.popup_rect,
+            content_origin: metrics.content_origin,
+            cell: (cw, metrics.row_height),
+            hit_regions: &panel.hit_regions,
+        }
+    }
 }
 
 /// How a backend's palette rasteriser lays result rows out inside the popup.
@@ -625,7 +685,8 @@ pub struct PickerHitGeometry {
     pub list_width: f32,
     /// Top edge of the first result row.
     pub rows_top: f32,
-    /// Height of one result row (`1.0` on TUI, the painted line height on GTK).
+    /// Height of one result row (`1.0` on TUI, the palette's painted row pitch on
+    /// pixel backends).
     pub row_height: f32,
     /// Width of the scrollbar gutter, measured back from the list pane's right
     /// edge.
@@ -670,7 +731,7 @@ impl PickerHitGeometry {
 
     /// The scroll offset the picker was actually *drawn* at.
     ///
-    /// `draw_palette` clamps its offset to keep `selected` on screen, so the
+    /// The `Palette` paint clamps its offset to keep `selected` on screen, so the
     /// raw `scroll_top` is not what the user is looking at. Both backends
     /// carried a verbatim copy of this eight-line clamp.
     pub fn effective_offset(&self) -> usize {
@@ -1054,6 +1115,82 @@ pub fn apply_picker_row_click(engine: &mut Engine, idx: usize) {
     }
 }
 
+// ─── Plugin-view float click rung ───────────────────────────────────────────
+//
+// `vimcode.ui.open_view(name, {location = "float"})` overlays are, unlike
+// every other rung in this file, keyed by name rather than a single
+// engine-state flag: any number of distinctly named floats may be open at
+// once (`Engine::plugin_views_float`), each registered as its own
+// `quadraui::ModalStack` entry. Arbitration below walks the stack itself
+// instead of comparing against one painted rect.
+
+/// Widget-id prefix a plugin-view float's `quadraui::ModalStack` entry is
+/// registered under, keyed by its `vimcode.ui.register_view` name.
+pub(crate) const PLUGIN_VIEW_FLOAT_ID_PREFIX: &str = "plugin_view_float:";
+
+/// Recover the view name a plugin-view float's widget id was built from, or
+/// `None` when `id` isn't one (a dialog, palette, the editor-hover popup, or
+/// any other kind of `ModalStack` entry).
+pub(crate) fn plugin_view_float_name_from_widget_id(
+    id: &quadraui::WidgetId,
+) -> Option<&'static str> {
+    id.as_str().strip_prefix(PLUGIN_VIEW_FLOAT_ID_PREFIX)
+}
+
+/// Build `name`'s `quadraui::ModalStack` widget id — the inverse of
+/// [`plugin_view_float_name_from_widget_id`].
+pub(crate) fn plugin_view_float_widget_id(name: &str) -> quadraui::WidgetId {
+    quadraui::WidgetId::new(format!("{PLUGIN_VIEW_FLOAT_ID_PREFIX}{name}"))
+}
+
+/// What a left-press means for every currently open plugin-view float.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PluginViewFloatRoute {
+    /// The press landed inside this open float — forward it to the view's
+    /// own click handler, against the bounds it was actually painted at.
+    Hit {
+        name: String,
+        bounds: quadraui::Rect,
+    },
+    /// The press landed inside no open float: close every one of them, but
+    /// — mirroring [`EditorHoverPopupRoute::DismissAndFallThrough`] — let
+    /// the press fall through to whatever is painted underneath rather than
+    /// costing the user a second click.
+    DismissAndFallThrough,
+    /// No float is open — nothing to arbitrate.
+    None,
+}
+
+/// Arbitrate a left-press against every open plugin-view float, by walking
+/// `stack`'s entries topmost-first and testing the bounds each was actually
+/// pushed with — never a fresh recomputation, the same "trust what was
+/// painted" contract every other rung in this file follows.
+pub(crate) fn route_plugin_view_float_click(
+    stack: &quadraui::ModalStack,
+    x: f32,
+    y: f32,
+) -> PluginViewFloatRoute {
+    let point = quadraui::Point { x, y };
+    let mut any_open = false;
+    for entry in stack.iter_top_down() {
+        let Some(name) = plugin_view_float_name_from_widget_id(&entry.id) else {
+            continue;
+        };
+        any_open = true;
+        if entry.bounds.contains(point) {
+            return PluginViewFloatRoute::Hit {
+                name: name.to_string(),
+                bounds: entry.bounds,
+            };
+        }
+    }
+    if any_open {
+        PluginViewFloatRoute::DismissAndFallThrough
+    } else {
+        PluginViewFloatRoute::None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1103,6 +1240,28 @@ mod tests {
             &TUI_TAB_SWITCHER_SIZING,
         )
         .is_none());
+    }
+
+    /// The popup tracks ~90% of `viewport` — the combined editor area
+    /// spanning every tab group — in both width and height.
+    #[test]
+    fn picker_geometry_targets_90_percent_of_viewport_in_both_dimensions() {
+        let viewport = quadraui::Rect::new(0.0, 0.0, 200.0, 50.0);
+        // A result list long enough to saturate the row budget, so height
+        // is governed by `max_visible_ratio` rather than `item_count`.
+        let geo = PickerGeometry::compute(viewport, 1000, false, &TUI_PICKER_SIZING);
+        assert_eq!(geo.popup_w, 180.0, "width must be exactly 90% of 200.0");
+        assert_eq!(geo.popup_h, 45.0, "height must be exactly 90% of 50.0");
+        // Centred horizontally, anchored at `top_margin` from the top.
+        assert_eq!(geo.popup_x, (200.0 - 180.0) / 2.0);
+        assert_eq!(geo.popup_y, TUI_PICKER_SIZING.top_margin);
+
+        // Below `width_clamp.1` (220), the 90% ratio wins outright; above
+        // it, the clamp still caps the width rather than letting it grow
+        // unbounded on an implausibly wide terminal.
+        let wide = quadraui::Rect::new(0.0, 0.0, 400.0, 50.0);
+        let geo_wide = PickerGeometry::compute(wide, 1000, false, &TUI_PICKER_SIZING);
+        assert_eq!(geo_wide.popup_w, TUI_PICKER_SIZING.width_clamp.1);
     }
 
     #[test]
@@ -1881,5 +2040,93 @@ mod tests {
                 "glyph and fallback must differ so backend selection is observable"
             );
         }
+    }
+
+    // ─── Plugin-view float click rung ──────────────────────────────────
+
+    #[test]
+    fn plugin_view_float_name_from_widget_id_strips_the_prefix() {
+        let id = plugin_view_float_widget_id("hint");
+        assert_eq!(plugin_view_float_name_from_widget_id(&id), Some("hint"));
+        // A non-float entry (a dialog, a picker, ...) never matches.
+        assert_eq!(
+            plugin_view_float_name_from_widget_id(&quadraui::WidgetId::new("dialog")),
+            None
+        );
+    }
+
+    #[test]
+    fn route_plugin_view_float_click_reports_none_when_no_float_is_open() {
+        let stack = quadraui::ModalStack::new();
+        assert_eq!(
+            route_plugin_view_float_click(&stack, 5.0, 5.0),
+            PluginViewFloatRoute::None
+        );
+    }
+
+    #[test]
+    fn route_plugin_view_float_click_hits_the_float_whose_bounds_contain_the_point() {
+        let mut stack = quadraui::ModalStack::new();
+        stack.push(
+            plugin_view_float_widget_id("hint"),
+            quadraui::Rect::new(0.0, 0.0, 10.0, 10.0),
+        );
+        assert_eq!(
+            route_plugin_view_float_click(&stack, 5.0, 5.0),
+            PluginViewFloatRoute::Hit {
+                name: "hint".to_string(),
+                bounds: quadraui::Rect::new(0.0, 0.0, 10.0, 10.0),
+            }
+        );
+    }
+
+    #[test]
+    fn route_plugin_view_float_click_prefers_the_topmost_float_when_they_overlap() {
+        let mut stack = quadraui::ModalStack::new();
+        stack.push(
+            plugin_view_float_widget_id("menu"),
+            quadraui::Rect::new(0.0, 0.0, 10.0, 10.0),
+        );
+        stack.push(
+            plugin_view_float_widget_id("hint"),
+            quadraui::Rect::new(0.0, 0.0, 10.0, 10.0),
+        );
+        assert_eq!(
+            route_plugin_view_float_click(&stack, 1.0, 1.0),
+            PluginViewFloatRoute::Hit {
+                name: "hint".to_string(),
+                bounds: quadraui::Rect::new(0.0, 0.0, 10.0, 10.0),
+            }
+        );
+    }
+
+    #[test]
+    fn route_plugin_view_float_click_dismisses_and_falls_through_on_an_outside_click() {
+        let mut stack = quadraui::ModalStack::new();
+        stack.push(
+            plugin_view_float_widget_id("hint"),
+            quadraui::Rect::new(0.0, 0.0, 10.0, 10.0),
+        );
+        assert_eq!(
+            route_plugin_view_float_click(&stack, 50.0, 50.0),
+            PluginViewFloatRoute::DismissAndFallThrough
+        );
+    }
+
+    #[test]
+    fn route_plugin_view_float_click_ignores_non_float_modal_stack_entries() {
+        // A dialog/picker/etc. pushed onto the same stack must never be
+        // mistaken for a float, in either direction: it can't be hit, and
+        // its mere presence doesn't count as "a float is open" for the
+        // outside-click dismiss-all case.
+        let mut stack = quadraui::ModalStack::new();
+        stack.push(
+            quadraui::WidgetId::new("dialog"),
+            quadraui::Rect::new(0.0, 0.0, 10.0, 10.0),
+        );
+        assert_eq!(
+            route_plugin_view_float_click(&stack, 5.0, 5.0),
+            PluginViewFloatRoute::None
+        );
     }
 }

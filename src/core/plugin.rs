@@ -65,8 +65,10 @@ use std::path::{Path, PathBuf};
 
 use super::buffer::{DecorOpts, HlGroupDef, VirtTextChunk, VirtTextPos};
 use super::engine::{
-    expand_leader_tokens, parse_key_sequence, Engine, UserKeymap, UserKeymapAction,
+    expand_leader_tokens, parse_key_sequence, Engine, PluginDialogKind, UserKeymap,
+    UserKeymapAction,
 };
+use super::window::SplitDirection;
 
 /// A request from Lua to open a scratch buffer with content.
 pub struct ScratchBufferRequest {
@@ -206,6 +208,254 @@ fn live_engine<R>(what: &str, f: impl FnOnce(&mut Engine) -> R) -> LuaResult<R> 
 
 // ─── Lua → plugin_ui vocabulary ──────────────────────────────────────────────
 
+/// Parse a `variant = "primary"|"secondary"|"icon"|"danger"|"warning"` Lua
+/// key into a [`crate::core::plugin_ui::ViewButtonVariant`]. `None` when the
+/// key is absent. An unrecognised string is a loud Lua error naming the key,
+/// the same convention `vimcode.ui.toast`'s `severity` string uses.
+fn lua_button_variant(
+    row: &LuaTable,
+    key: &str,
+    context: &str,
+) -> LuaResult<Option<crate::core::plugin_ui::ViewButtonVariant>> {
+    use crate::core::plugin_ui::ViewButtonVariant;
+    let Some(raw) = row.get::<_, Option<String>>(key)? else {
+        return Ok(None);
+    };
+    match raw.as_str() {
+        "primary" => Ok(Some(ViewButtonVariant::Primary)),
+        "secondary" => Ok(Some(ViewButtonVariant::Secondary)),
+        "icon" => Ok(Some(ViewButtonVariant::Icon)),
+        "danger" => Ok(Some(ViewButtonVariant::Danger)),
+        "warning" => Ok(Some(ViewButtonVariant::Warning)),
+        other => Err(LuaError::RuntimeError(format!(
+            "{context}: unsupported `{key}` {other:?} (expected \"primary\", \"secondary\", \
+             \"icon\", \"danger\" or \"warning\")"
+        ))),
+    }
+}
+
+/// Parse an `icon = "<codicon-name>"` Lua key, validating it against
+/// quadraui's bundled codicon table via `quadraui::Icon::codicon` (see that
+/// constructor's own doc for the full name list — the same table every
+/// other icon-bearing `vimcode.ui` API would reuse). `None` when the key is
+/// absent or empty; an unrecognised name is a loud Lua error naming the key,
+/// stored as the bare name — `render::plugin_view_to_form` re-resolves it to
+/// a real `quadraui::Icon` at translation time rather than this module
+/// carrying a quadraui type across the plugin ABI boundary.
+fn lua_codicon_name(row: &LuaTable, key: &str, context: &str) -> LuaResult<Option<String>> {
+    let Some(raw) = row
+        .get::<_, Option<String>>(key)?
+        .filter(|s: &String| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    // A single Unicode scalar (e.g. `"⟳"`, `"+"`) is the legacy literal-glyph
+    // shape `toolbar.buttons[].icon` accepted before this vocabulary existed
+    // (see `vimcode.panel.register`'s own toolbar docs) — `resolve_view_icon`
+    // already paints an unresolved name verbatim via `Icon::new(name, name)`,
+    // so accept it unvalidated rather than breaking an existing plugin's
+    // toolbar. Only a multi-character name is held to the codicon table:
+    // that shape is reachable only by asking for a *named* icon, so an
+    // unrecognised one is almost certainly a typo worth a loud error.
+    if raw.chars().count() == 1 {
+        return Ok(Some(raw));
+    }
+    if quadraui::Icon::codicon(&raw, "").is_none() {
+        return Err(LuaError::RuntimeError(format!(
+            "{context}: unknown codicon name {raw:?} for `{key}`"
+        )));
+    }
+    Ok(Some(raw))
+}
+
+/// Parse a `label_position = "left"|"top"|"inline"|"hidden"` Lua key into a
+/// [`crate::core::plugin_ui::ViewLabelPosition`]. `None` when the key is
+/// absent. An unrecognised string is a loud Lua error naming the key, the
+/// same convention [`lua_button_variant`] uses.
+fn lua_label_position(
+    row: &LuaTable,
+    key: &str,
+    context: &str,
+) -> LuaResult<Option<crate::core::plugin_ui::ViewLabelPosition>> {
+    use crate::core::plugin_ui::ViewLabelPosition;
+    let Some(raw) = row.get::<_, Option<String>>(key)? else {
+        return Ok(None);
+    };
+    match raw.as_str() {
+        "left" => Ok(Some(ViewLabelPosition::Left)),
+        "top" => Ok(Some(ViewLabelPosition::Top)),
+        "inline" => Ok(Some(ViewLabelPosition::Inline)),
+        "hidden" => Ok(Some(ViewLabelPosition::Hidden)),
+        other => Err(LuaError::RuntimeError(format!(
+            "{context}: unsupported `{key}` {other:?} (expected \"left\", \"top\", \
+             \"inline\" or \"hidden\")"
+        ))),
+    }
+}
+
+/// Parse a `label_align = "start"|"center"|"end"` Lua key into a
+/// [`crate::core::plugin_ui::ViewLabelAlign`]. `None` when the key is
+/// absent. An unrecognised string is a loud Lua error naming the key.
+fn lua_label_align(
+    row: &LuaTable,
+    key: &str,
+    context: &str,
+) -> LuaResult<Option<crate::core::plugin_ui::ViewLabelAlign>> {
+    use crate::core::plugin_ui::ViewLabelAlign;
+    let Some(raw) = row.get::<_, Option<String>>(key)? else {
+        return Ok(None);
+    };
+    match raw.as_str() {
+        "start" => Ok(Some(ViewLabelAlign::Start)),
+        "center" => Ok(Some(ViewLabelAlign::Center)),
+        "end" => Ok(Some(ViewLabelAlign::End)),
+        other => Err(LuaError::RuntimeError(format!(
+            "{context}: unsupported `{key}` {other:?} (expected \"start\", \"center\" or \"end\")"
+        ))),
+    }
+}
+
+/// Parse a `control_width = "fill"|"content"|{ fixed = n }` Lua key into a
+/// [`crate::core::plugin_ui::ViewControlWidth`]. `None` when the key is
+/// absent. An unrecognised string, or a table missing a numeric `fixed`
+/// key, is a loud Lua error naming the key.
+fn lua_control_width(
+    row: &LuaTable,
+    key: &str,
+    context: &str,
+) -> LuaResult<Option<crate::core::plugin_ui::ViewControlWidth>> {
+    use crate::core::plugin_ui::ViewControlWidth;
+    let value: LuaValue = match row.get(key) {
+        Ok(v) => v,
+        Err(_) => return Ok(None),
+    };
+    match value {
+        LuaValue::Nil => Ok(None),
+        LuaValue::String(s) => match s.to_str()? {
+            "fill" => Ok(Some(ViewControlWidth::Fill)),
+            "content" => Ok(Some(ViewControlWidth::Content)),
+            other => Err(LuaError::RuntimeError(format!(
+                "{context}: unsupported `{key}` {other:?} (expected \"fill\", \"content\" \
+                 or {{ fixed = n }})"
+            ))),
+        },
+        LuaValue::Table(t) => {
+            let fixed: f64 = t.get("fixed").map_err(|_| {
+                LuaError::RuntimeError(format!(
+                    "{context}: `{key}` table requires a numeric `fixed` key"
+                ))
+            })?;
+            Ok(Some(ViewControlWidth::Fixed(fixed as f32)))
+        }
+        other => Err(LuaError::RuntimeError(format!(
+            "{context}: unsupported `{key}` value {other:?} (expected \"fill\", \"content\" \
+             or {{ fixed = n }})"
+        ))),
+    }
+}
+
+/// Parse a `location = "float"` call's required `anchor` key into a
+/// [`crate::core::plugin_ui::PluginViewFloatAnchor`]. `anchor` is itself a
+/// table: `{type = "cursor", dx = n, dy = n}` (both default `0`), `{type =
+/// "cell", row = n, col = n}`, or `{type = "window_edge", edge = "top" |
+/// "bottom" | "left" | "right"}`. A missing `anchor`, a missing/unrecognised
+/// `type`, or a type missing its own required keys, is a loud Lua error
+/// naming the key, matching `register_view`'s "fail loudly at the Lua/Rust
+/// boundary" convention.
+fn lua_float_anchor(
+    opts: &LuaTable,
+    context: &str,
+) -> LuaResult<crate::core::plugin_ui::PluginViewFloatAnchor> {
+    use crate::core::plugin_ui::{PluginViewFloatAnchor, PluginViewFloatEdge};
+    let anchor: LuaTable = opts.get("anchor").map_err(|_| {
+        LuaError::RuntimeError(format!(
+            "{context}: `anchor` is required for location \"float\" (a table with a \
+             `type` of \"cursor\", \"cell\" or \"window_edge\")"
+        ))
+    })?;
+    let kind: String = anchor.get("type").map_err(|_| {
+        LuaError::RuntimeError(format!(
+            "{context}: `anchor` table requires a string `type` key (\"cursor\", \
+             \"cell\" or \"window_edge\")"
+        ))
+    })?;
+    match kind.as_str() {
+        "cursor" => {
+            let dx: i64 = anchor.get("dx").unwrap_or(0);
+            let dy: i64 = anchor.get("dy").unwrap_or(0);
+            Ok(PluginViewFloatAnchor::Cursor {
+                dx: dx as i32,
+                dy: dy as i32,
+            })
+        }
+        "cell" => {
+            let row: i64 = anchor.get("row").map_err(|_| {
+                LuaError::RuntimeError(format!(
+                    "{context}: anchor type \"cell\" requires numeric `row` and `col` keys"
+                ))
+            })?;
+            let col: i64 = anchor.get("col").map_err(|_| {
+                LuaError::RuntimeError(format!(
+                    "{context}: anchor type \"cell\" requires numeric `row` and `col` keys"
+                ))
+            })?;
+            Ok(PluginViewFloatAnchor::Cell {
+                row: row.max(0) as u32,
+                col: col.max(0) as u32,
+            })
+        }
+        "window_edge" => {
+            let edge: String = anchor.get("edge").map_err(|_| {
+                LuaError::RuntimeError(format!(
+                    "{context}: anchor type \"window_edge\" requires an `edge` key \
+                     (\"top\", \"bottom\", \"left\" or \"right\")"
+                ))
+            })?;
+            let edge = match edge.as_str() {
+                "top" => PluginViewFloatEdge::Top,
+                "bottom" => PluginViewFloatEdge::Bottom,
+                "left" => PluginViewFloatEdge::Left,
+                "right" => PluginViewFloatEdge::Right,
+                other => {
+                    return Err(LuaError::RuntimeError(format!(
+                        "{context}: unsupported anchor `edge` {other:?} (expected \"top\", \
+                         \"bottom\", \"left\" or \"right\")"
+                    )));
+                }
+            };
+            Ok(PluginViewFloatAnchor::WindowEdge { edge })
+        }
+        other => Err(LuaError::RuntimeError(format!(
+            "{context}: unsupported anchor `type` {other:?} (expected \"cursor\", \"cell\" \
+             or \"window_edge\")"
+        ))),
+    }
+}
+
+/// Parse a `location = "float"` call's full `opts` table into a
+/// [`crate::core::plugin_ui::PluginViewFloatSpec`]: the required `anchor`
+/// (see [`lua_float_anchor`]) plus optional `focusable`/`border`/`bg`
+/// booleans, defaulting to
+/// [`crate::core::plugin_ui::PluginViewFloatSpec::new`]'s own defaults when
+/// omitted.
+fn lua_float_spec(
+    opts: &LuaTable,
+    context: &str,
+) -> LuaResult<crate::core::plugin_ui::PluginViewFloatSpec> {
+    let anchor = lua_float_anchor(opts, context)?;
+    let mut spec = crate::core::plugin_ui::PluginViewFloatSpec::new(anchor);
+    if let Some(focusable) = opts.get::<_, Option<bool>>("focusable")? {
+        spec.focusable = focusable;
+    }
+    if let Some(border) = opts.get::<_, Option<bool>>("border")? {
+        spec.border = border;
+    }
+    if let Some(bg) = opts.get::<_, Option<bool>>("bg")? {
+        spec.bg = bg;
+    }
+    Ok(spec)
+}
+
 /// Parse the table a view's `render()` returned into a
 /// [`crate::core::plugin_ui::PluginView`].
 ///
@@ -215,9 +465,7 @@ fn live_engine<R>(what: &str, f: impl FnOnce(&mut Engine) -> R) -> LuaResult<R> 
 /// The accepted vocabulary is still pinned to the serde tags — every `type`
 /// string below is a [`crate::core::plugin_ui::ViewFieldKind::type_name`].
 fn lua_table_to_view(tbl: &LuaTable) -> LuaResult<crate::core::plugin_ui::PluginView> {
-    use crate::core::plugin_ui::{
-        PluginView, ViewButton, ViewField, ViewFieldKind, ViewToggle, VIEW_SCHEMA_VERSION,
-    };
+    use crate::core::plugin_ui::{PluginView, VIEW_SCHEMA_VERSION};
 
     let schema_version: u32 = tbl.get("schema_version").unwrap_or(VIEW_SCHEMA_VERSION);
     if schema_version > VIEW_SCHEMA_VERSION {
@@ -228,8 +476,43 @@ fn lua_table_to_view(tbl: &LuaTable) -> LuaResult<crate::core::plugin_ui::Plugin
     }
     let id: String = tbl.get("id").unwrap_or_default();
 
-    // A `kind = "list"/"tree"/"table"/"text_view"` table is a single
-    // `ViewBody` widget, not a field stack — parse it and return early,
+    // Form-wide layout knobs, parsed on the render's top-level table.
+    // `None` for every one of these leaves `plugin_view_to_form` building a
+    // `quadraui::Form` with its own defaults — byte-for-byte today's
+    // behaviour for a view that declares none of them.
+    let label_position = lua_label_position(tbl, "label_position", "view")?;
+    let label_align = lua_label_align(tbl, "label_align", "view")?;
+    let label_width: Option<f32> = tbl.get::<_, Option<f64>>("label_width")?.map(|w| w as f32);
+    let control_width = lua_control_width(tbl, "control_width", "view")?;
+    let min_control_width: Option<f32> = tbl
+        .get::<_, Option<f64>>("min_control_width")?
+        .map(|w| w as f32);
+
+    // A `kind = "row"/"column"` table is a layout container, not a
+    // `ViewBody` widget — flatten it into the same flat `fields` shape a
+    // plain `fields` list would have produced (see `plugin_ui`'s
+    // "Layout containers" doc) and return early, before the `ViewBody`
+    // branch below gets a look at `kind` at all.
+    if let Ok(kind) = tbl.get::<_, String>("kind") {
+        if kind == "row" || kind == "column" {
+            let fields = lua_table_to_view_container(tbl, &kind, "view")?;
+            return Ok(PluginView {
+                id,
+                schema_version,
+                fields,
+                body: None,
+                label_position,
+                label_align,
+                label_width,
+                control_width,
+                min_control_width,
+            });
+        }
+    }
+
+    // A `kind = "list"/"tree"/"table"/"text_view"/"chart"/"message_list"/
+    // "image"` table is a single `ViewBody` widget, not a field stack —
+    // parse it and return early,
     // exactly the "one sibling translation per kind" the issue asks for,
     // kept out of the `fields` loop below rather than interleaved with it.
     if let Ok(kind) = tbl.get::<_, String>("kind") {
@@ -239,6 +522,11 @@ fn lua_table_to_view(tbl: &LuaTable) -> LuaResult<crate::core::plugin_ui::Plugin
             schema_version,
             fields: Vec::new(),
             body: Some(body),
+            label_position,
+            label_align,
+            label_width,
+            control_width,
+            min_control_width,
         });
     }
 
@@ -246,100 +534,7 @@ fn lua_table_to_view(tbl: &LuaTable) -> LuaResult<crate::core::plugin_ui::Plugin
     if let Ok(fields_tbl) = tbl.get::<_, LuaTable>("fields") {
         for (idx, row) in fields_tbl.sequence_values::<LuaTable>().enumerate() {
             let row = row?;
-            let type_name: String = row.get("type").unwrap_or_else(|_| "label".to_string());
-            let field_id: String = row.get("id").unwrap_or_default();
-            let label: String = row.get("label").unwrap_or_default();
-            let hint: String = row.get("hint").unwrap_or_default();
-            let disabled: bool = row.get("disabled").unwrap_or(false);
-            let error: Option<String> =
-                row.get::<_, String>("error").ok().filter(|s| !s.is_empty());
-            let warning: Option<String> = row
-                .get::<_, String>("warning")
-                .ok()
-                .filter(|s| !s.is_empty());
-            let value_str = |key: &str| -> String { row.get::<_, String>(key).unwrap_or_default() };
-            let options = |key: &str| -> Vec<String> {
-                row.get::<_, LuaTable>(key)
-                    .map(|t| t.sequence_values::<String>().flatten().collect())
-                    .unwrap_or_default()
-            };
-            // `selected` is 0-based, matching the Rust/JSON shape. Lua's
-            // 1-based array convention applies to the `options` table itself,
-            // not to an index the plugin stores as data.
-            let selected: usize = row.get("selected").unwrap_or(0);
-
-            let kind = match type_name.as_str() {
-                "label" => ViewFieldKind::Label,
-                "text" => ViewFieldKind::Text {
-                    value: value_str("value"),
-                    placeholder: value_str("placeholder"),
-                },
-                "password" => ViewFieldKind::Password {
-                    value: value_str("value"),
-                    placeholder: value_str("placeholder"),
-                },
-                "text_area" => ViewFieldKind::TextArea {
-                    value: value_str("value"),
-                    placeholder: value_str("placeholder"),
-                    rows: row.get("rows").unwrap_or(3),
-                },
-                "toggle" => ViewFieldKind::Toggle {
-                    value: row.get("value").unwrap_or(false),
-                },
-                "button" => ViewFieldKind::Button,
-                "read_only" => ViewFieldKind::ReadOnly {
-                    value: value_str("value"),
-                },
-                "dropdown" => ViewFieldKind::Dropdown {
-                    options: options("options"),
-                    selected,
-                },
-                "segmented" => ViewFieldKind::Segmented {
-                    options: options("options"),
-                    selected,
-                },
-                "buttons" => {
-                    let mut buttons = Vec::new();
-                    if let Ok(t) = row.get::<_, LuaTable>("buttons") {
-                        for b in t.sequence_values::<LuaTable>().flatten() {
-                            buttons.push(ViewButton {
-                                id: b.get("id").unwrap_or_default(),
-                                label: b.get("label").unwrap_or_default(),
-                                disabled: b.get("disabled").unwrap_or(false),
-                            });
-                        }
-                    }
-                    ViewFieldKind::Buttons { buttons }
-                }
-                "toggles" => {
-                    let mut toggles = Vec::new();
-                    if let Ok(t) = row.get::<_, LuaTable>("toggles") {
-                        for b in t.sequence_values::<LuaTable>().flatten() {
-                            toggles.push(ViewToggle {
-                                id: b.get("id").unwrap_or_default(),
-                                label: b.get("label").unwrap_or_default(),
-                                value: b.get("value").unwrap_or(false),
-                            });
-                        }
-                    }
-                    ViewFieldKind::Toggles { toggles }
-                }
-                other => {
-                    return Err(LuaError::RuntimeError(format!(
-                        "view field {} (id {field_id:?}): unknown type {other:?}",
-                        idx + 1
-                    )));
-                }
-            };
-            fields.push(ViewField {
-                id: field_id,
-                label,
-                hint,
-                disabled,
-                error,
-                warning,
-                kind,
-            });
+            fields.push(lua_table_to_view_field(&row, idx)?);
         }
     }
 
@@ -348,7 +543,455 @@ fn lua_table_to_view(tbl: &LuaTable) -> LuaResult<crate::core::plugin_ui::Plugin
         schema_version,
         fields,
         body: None,
+        label_position,
+        label_align,
+        label_width,
+        control_width,
+        min_control_width,
     })
+}
+
+/// Parse one `fields[i]` row table — the same table shape whether it comes
+/// from a flat `fields` list or from a `{ kind = "row"/"column", children =
+/// {...} }` container's `children[i]` — into a [`ViewField`]. `idx` is the
+/// row's position within whichever list it came from, used only for error
+/// messages ("view field 3 (id ...): ...").
+///
+/// Sibling of [`lua_table_to_view_container`] (container children recurse
+/// through this same function for their leaf rows) and of
+/// [`lua_table_to_view_body`] (a sibling translation for the unrelated
+/// single-widget `ViewBody` shape) — extracted out of [`lua_table_to_view`]'s
+/// own loop so both call sites share one parse, not two that could drift.
+fn lua_table_to_view_field(
+    row: &LuaTable,
+    idx: usize,
+) -> LuaResult<crate::core::plugin_ui::ViewField> {
+    use crate::core::plugin_ui::{ViewButton, ViewField, ViewFieldKind, ViewToggle};
+
+    let type_name: String = row.get("type").unwrap_or_else(|_| "label".to_string());
+    let field_id: String = row.get("id").unwrap_or_default();
+    let label: String = row.get("label").unwrap_or_default();
+    let hint: String = row.get("hint").unwrap_or_default();
+    let disabled: bool = row.get("disabled").unwrap_or(false);
+    // Per-field layout knob overrides — see the form-wide parse
+    // above for what each one means. `None` defers to the
+    // form-wide default (or quadraui's own, if that is also
+    // unset), exactly as before these keys existed.
+    let field_ctx = format!("view field {} (id {field_id:?})", idx + 1);
+    let field_label_position = lua_label_position(row, "label_position", &field_ctx)?;
+    let field_label_align = lua_label_align(row, "label_align", &field_ctx)?;
+    let field_label_width: Option<f32> =
+        row.get::<_, Option<f64>>("label_width")?.map(|w| w as f32);
+    let field_control_width = lua_control_width(row, "control_width", &field_ctx)?;
+    let field_min_control_width: Option<f32> = row
+        .get::<_, Option<f64>>("min_control_width")?
+        .map(|w| w as f32);
+    let error: Option<String> = row.get::<_, String>("error").ok().filter(|s| !s.is_empty());
+    let warning: Option<String> = row
+        .get::<_, String>("warning")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let value_str = |key: &str| -> String { row.get::<_, String>(key).unwrap_or_default() };
+    let options = |key: &str| -> Vec<String> {
+        row.get::<_, LuaTable>(key)
+            .map(|t| t.sequence_values::<String>().flatten().collect())
+            .unwrap_or_default()
+    };
+    // `selected` is 0-based, matching the Rust/JSON shape. Lua's
+    // 1-based array convention applies to the `options` table itself,
+    // not to an index the plugin stores as data.
+    let selected: usize = row.get("selected").unwrap_or(0);
+
+    let kind = match type_name.as_str() {
+        "label" => ViewFieldKind::Label,
+        "text" => ViewFieldKind::Text {
+            value: value_str("value"),
+            placeholder: value_str("placeholder"),
+        },
+        "password" => ViewFieldKind::Password {
+            value: value_str("value"),
+            placeholder: value_str("placeholder"),
+        },
+        "text_area" => ViewFieldKind::TextArea {
+            value: value_str("value"),
+            placeholder: value_str("placeholder"),
+            rows: row.get("rows").unwrap_or(3),
+        },
+        "toggle" => ViewFieldKind::Toggle {
+            value: row.get("value").unwrap_or(false),
+        },
+        "button" => {
+            let ctx = format!("view field {} (id {field_id:?})", idx + 1);
+            ViewFieldKind::Button {
+                variant: lua_button_variant(row, "variant", &ctx)?,
+                icon: lua_codicon_name(row, "icon", &ctx)?,
+                tooltip: row
+                    .get::<_, Option<String>>("tooltip")?
+                    .filter(|s| !s.is_empty()),
+            }
+        }
+        "read_only" => ViewFieldKind::ReadOnly {
+            value: value_str("value"),
+        },
+        "dropdown" => ViewFieldKind::Dropdown {
+            options: options("options"),
+            selected,
+        },
+        "combo_box" => ViewFieldKind::ComboBox {
+            options: options("options"),
+            value: value_str("value"),
+            placeholder: value_str("placeholder"),
+        },
+        "segmented" => ViewFieldKind::Segmented {
+            options: options("options"),
+            selected,
+        },
+        "radio_group" => ViewFieldKind::RadioGroup {
+            options: options("options"),
+            selected,
+        },
+        "buttons" => {
+            let mut buttons = Vec::new();
+            if let Ok(t) = row.get::<_, LuaTable>("buttons") {
+                for (bidx, b) in t.sequence_values::<LuaTable>().flatten().enumerate() {
+                    let ctx = format!(
+                        "view field {} (id {field_id:?}): buttons[{}]",
+                        idx + 1,
+                        bidx + 1
+                    );
+                    buttons.push(ViewButton {
+                        id: b.get("id").unwrap_or_default(),
+                        label: b.get("label").unwrap_or_default(),
+                        disabled: b.get("disabled").unwrap_or(false),
+                        variant: lua_button_variant(&b, "variant", &ctx)?,
+                        icon: lua_codicon_name(&b, "icon", &ctx)?,
+                        tooltip: b
+                            .get::<_, Option<String>>("tooltip")?
+                            .filter(|s| !s.is_empty()),
+                    });
+                }
+            }
+            ViewFieldKind::Buttons { buttons }
+        }
+        "toggles" => {
+            let mut toggles = Vec::new();
+            if let Ok(t) = row.get::<_, LuaTable>("toggles") {
+                for b in t.sequence_values::<LuaTable>().flatten() {
+                    toggles.push(ViewToggle {
+                        id: b.get("id").unwrap_or_default(),
+                        label: b.get("label").unwrap_or_default(),
+                        value: b.get("value").unwrap_or(false),
+                    });
+                }
+            }
+            ViewFieldKind::Toggles { toggles }
+        }
+        "date" => ViewFieldKind::Date {
+            value: value_str("value"),
+        },
+        "slider" => {
+            // `value`/`min`/`max` are required on the `ViewFieldKind::Slider`
+            // wire shape (only `step` carries a serde default) — reject a
+            // missing one here the same way an unknown `type` is rejected
+            // below, rather than silently snapping it to some default that
+            // then disagrees with the field's own declared range.
+            let require_f32 = |key: &str| -> LuaResult<f32> {
+                row.get::<_, f64>(key).map(|v| v as f32).map_err(|_| {
+                    LuaError::RuntimeError(format!(
+                        "view field {} (id {field_id:?}): slider requires a numeric `{key}`",
+                        idx + 1
+                    ))
+                })
+            };
+            ViewFieldKind::Slider {
+                value: require_f32("value")?,
+                min: require_f32("min")?,
+                max: require_f32("max")?,
+                step: row.get::<_, f64>("step").unwrap_or(1.0) as f32,
+            }
+        }
+        "number_input" => {
+            // `value`/`min`/`max` are required on the
+            // `ViewFieldKind::NumberInput` wire shape (only `step` carries
+            // a serde default) — reject a missing one here, the same
+            // reason the `slider` arm above does.
+            let require_f64 = |key: &str| -> LuaResult<f64> {
+                row.get::<_, f64>(key).map_err(|_| {
+                    LuaError::RuntimeError(format!(
+                        "view field {} (id {field_id:?}): number_input requires a numeric `{key}`",
+                        idx + 1
+                    ))
+                })
+            };
+            ViewFieldKind::NumberInput {
+                value: require_f64("value")?,
+                min: require_f64("min")?,
+                max: require_f64("max")?,
+                step: row.get::<_, f64>("step").unwrap_or(1.0),
+            }
+        }
+        "color" => ViewFieldKind::Color {
+            value: value_str("value"),
+        },
+        "toolbar" => {
+            let mut buttons = Vec::new();
+            if let Ok(t) = row.get::<_, LuaTable>("buttons") {
+                for (bidx, b) in t.sequence_values::<LuaTable>().flatten().enumerate() {
+                    let ctx = format!(
+                        "view field {} (id {field_id:?}): toolbar buttons[{}]",
+                        idx + 1,
+                        bidx + 1
+                    );
+                    buttons.push(crate::core::plugin_ui::ViewToolbarButton {
+                        id: b.get("id").unwrap_or_default(),
+                        label: b.get("label").unwrap_or_default(),
+                        icon: lua_codicon_name(&b, "icon", &ctx)?,
+                        key_hint: b
+                            .get::<_, String>("key_hint")
+                            .ok()
+                            .filter(|s| !s.is_empty()),
+                        disabled: b.get("disabled").unwrap_or(false),
+                        variant: lua_button_variant(&b, "variant", &ctx)?,
+                        tooltip: b
+                            .get::<_, Option<String>>("tooltip")?
+                            .filter(|s| !s.is_empty()),
+                    });
+                }
+            }
+            ViewFieldKind::Toolbar { buttons }
+        }
+        "section" => ViewFieldKind::Section {
+            // `row.get::<_, bool>` converts a missing key's `Nil` to
+            // `false` (Lua's own falsy convention) rather than
+            // erroring, so `.unwrap_or(default)` never fires — go
+            // through `Option<bool>` to tell "absent" apart from an
+            // explicit `false`.
+            collapsible: row.get::<_, Option<bool>>("collapsible")?.unwrap_or(true),
+            collapsed: row.get::<_, Option<bool>>("collapsed")?.unwrap_or(false),
+        },
+        other => {
+            return Err(LuaError::RuntimeError(format!(
+                "view field {} (id {field_id:?}): unknown type {other:?}",
+                idx + 1
+            )));
+        }
+    };
+    Ok(ViewField {
+        id: field_id,
+        label,
+        hint,
+        disabled,
+        error,
+        warning,
+        kind,
+        label_position: field_label_position,
+        label_align: field_label_align,
+        label_width: field_label_width,
+        control_width: field_control_width,
+        min_control_width: field_min_control_width,
+    })
+}
+
+/// Parse a `padding`/`margin` Lua key: either a bare number (uniform on all
+/// four sides) or a `{top=, right=, bottom=, left=}` table (each side
+/// optional, defaulting to 0). Returns `(top, right, bottom, left)`.
+/// Absent is `(0, 0, 0, 0)` — a container that declares neither key keeps
+/// today's zero-spacing behaviour.
+fn lua_edge_insets(tbl: &LuaTable, key: &str, context: &str) -> LuaResult<(f32, f32, f32, f32)> {
+    let value: LuaValue = match tbl.get(key) {
+        Ok(v) => v,
+        Err(_) => return Ok((0.0, 0.0, 0.0, 0.0)),
+    };
+    match value {
+        LuaValue::Nil => Ok((0.0, 0.0, 0.0, 0.0)),
+        LuaValue::Integer(_) | LuaValue::Number(_) => {
+            let n: f64 = tbl.get(key)?;
+            let n = n as f32;
+            Ok((n, n, n, n))
+        }
+        LuaValue::Table(t) => {
+            let side = |k: &str| -> LuaResult<f32> {
+                Ok(t.get::<_, Option<f64>>(k)?.unwrap_or(0.0) as f32)
+            };
+            Ok((side("top")?, side("right")?, side("bottom")?, side("left")?))
+        }
+        other => Err(LuaError::RuntimeError(format!(
+            "{context}: `{key}` must be a number or a {{top=,right=,bottom=,left=}} table, got {other:?}"
+        ))),
+    }
+}
+
+/// Parse a container's `align = "start"|"center"|"end"|"stretch"` Lua key.
+/// Defaults to `"start"` (today's only packing behaviour — see
+/// `plugin_ui`'s "Layout containers" doc for why every variant besides the
+/// default has no visual effect yet). An unrecognised string is a loud Lua
+/// error naming the key, the same convention [`lua_label_align`] uses —
+/// kept for forward compatibility and so a typo is caught now rather than
+/// silently ignored until the day it does something.
+fn lua_container_align(tbl: &LuaTable, context: &str) -> LuaResult<()> {
+    let Some(raw) = tbl.get::<_, Option<String>>("align")? else {
+        return Ok(());
+    };
+    match raw.as_str() {
+        "start" | "center" | "end" | "stretch" => Ok(()),
+        other => Err(LuaError::RuntimeError(format!(
+            "{context}: unsupported `align` {other:?} (expected \"start\", \"center\", \"end\" \
+             or \"stretch\")"
+        ))),
+    }
+}
+
+/// Parse one `children[i]` entry of a layout container: a nested
+/// `{ kind = "row"/"column", ... }` container (recurses, contributing every
+/// leaf field it flattens to) or a plain leaf field table (contributing
+/// exactly one). Mirrors the disambiguation `lua_table_to_view` itself uses
+/// at the top level: a `kind` key means container, a `type` key (or no key
+/// at all) means leaf field.
+fn lua_table_to_view_child(
+    child: &LuaTable,
+    idx: usize,
+    context: &str,
+) -> LuaResult<Vec<crate::core::plugin_ui::ViewField>> {
+    if let Ok(kind) = child.get::<_, String>("kind") {
+        return match kind.as_str() {
+            "row" | "column" => {
+                lua_table_to_view_container(child, &kind, &format!("{context} > child {}", idx + 1))
+            }
+            other => Err(LuaError::RuntimeError(format!(
+                "{context}: child {} has unknown kind {other:?} (expected \"row\" or \"column\")",
+                idx + 1
+            ))),
+        };
+    }
+    Ok(vec![lua_table_to_view_field(child, idx)?])
+}
+
+/// Parse a `{ kind = "row"/"column", padding=, margin=, gap=, align=,
+/// children= }` layout container into the flat `Vec<ViewField>` it
+/// expands to — see `plugin_ui`'s "Layout containers" doc for the full
+/// design. `kind` has already been read by the caller (both call sites —
+/// [`lua_table_to_view`] at the top level and [`lua_table_to_view_child`]
+/// for a nested one — need it before deciding to call this function at
+/// all), so it is passed in rather than re-read here.
+///
+/// A `column`'s children stack vertically, exactly like a flat `fields`
+/// list, with blank spacer rows realising `padding`'s top/bottom and
+/// `gap` between successive children (quantized by
+/// [`crate::core::plugin_ui::quantize_rows_ceil`]/
+/// [`crate::core::plugin_ui::quantize_rows_floor`] — see that module's
+/// doc for the px-to-row convention and why horizontal padding/margin are
+/// parsed-and-validated but not realised).
+///
+/// A `row`'s children must *all* be `type = "button"` leaf fields —
+/// `quadraui::Form` has exactly one horizontal-packing primitive that
+/// isn't single-purpose chrome (`FieldKind::ButtonRow`), so that is the
+/// only shape a `row` can become today; anything else is a loud Lua error
+/// naming what was found instead, rather than silently stacking the
+/// children vertically (which would defeat the point of asking for a row).
+fn lua_table_to_view_container(
+    tbl: &LuaTable,
+    kind: &str,
+    context: &str,
+) -> LuaResult<Vec<crate::core::plugin_ui::ViewField>> {
+    use crate::core::plugin_ui::{
+        quantize_rows_ceil, quantize_rows_floor, spacer_row, ViewButton, ViewField, ViewFieldKind,
+    };
+
+    let (padding_top, _padding_right, padding_bottom, _padding_left) =
+        lua_edge_insets(tbl, "padding", context)?;
+    let (margin_top, _margin_right, margin_bottom, _margin_left) =
+        lua_edge_insets(tbl, "margin", context)?;
+    let gap: f32 = tbl.get::<_, Option<f64>>("gap")?.unwrap_or(0.0) as f32;
+    lua_container_align(tbl, context)?;
+
+    let children_tbl: Option<LuaTable> = tbl.get("children").ok();
+    let children: Vec<LuaTable> = children_tbl
+        .map(|t| t.sequence_values::<LuaTable>().collect::<LuaResult<_>>())
+        .transpose()?
+        .unwrap_or_default();
+
+    match kind {
+        "column" => {
+            let mut out = Vec::new();
+            for _ in 0..quantize_rows_floor(margin_top) {
+                out.push(spacer_row());
+            }
+            for _ in 0..quantize_rows_ceil(padding_top) {
+                out.push(spacer_row());
+            }
+            for (idx, child) in children.iter().enumerate() {
+                if idx > 0 {
+                    for _ in 0..quantize_rows_ceil(gap) {
+                        out.push(spacer_row());
+                    }
+                }
+                out.extend(lua_table_to_view_child(child, idx, context)?);
+            }
+            for _ in 0..quantize_rows_ceil(padding_bottom) {
+                out.push(spacer_row());
+            }
+            for _ in 0..quantize_rows_floor(margin_bottom) {
+                out.push(spacer_row());
+            }
+            Ok(out)
+        }
+        "row" => {
+            let mut buttons = Vec::new();
+            for (idx, child) in children.iter().enumerate() {
+                if child.get::<_, String>("kind").is_ok() {
+                    return Err(LuaError::RuntimeError(format!(
+                        "{context}: a row's children must be `type = \"button\"` fields — \
+                         child {} is a nested container, which quadraui's Form has no \
+                         horizontal primitive for",
+                        idx + 1
+                    )));
+                }
+                let field = lua_table_to_view_field(child, idx)?;
+                let ViewFieldKind::Button {
+                    variant,
+                    icon,
+                    tooltip,
+                } = field.kind
+                else {
+                    return Err(LuaError::RuntimeError(format!(
+                        "{context}: a row's children must be `type = \"button\"` fields — \
+                         child {} has type {:?}",
+                        idx + 1,
+                        field.kind.type_name()
+                    )));
+                };
+                buttons.push(ViewButton {
+                    id: field.id,
+                    label: field.label,
+                    disabled: field.disabled,
+                    variant,
+                    icon,
+                    tooltip,
+                });
+            }
+            let mut out = Vec::new();
+            for _ in 0..quantize_rows_floor(margin_top) {
+                out.push(spacer_row());
+            }
+            for _ in 0..quantize_rows_ceil(padding_top) {
+                out.push(spacer_row());
+            }
+            out.push(ViewField {
+                kind: ViewFieldKind::Buttons { buttons },
+                ..Default::default()
+            });
+            for _ in 0..quantize_rows_ceil(padding_bottom) {
+                out.push(spacer_row());
+            }
+            for _ in 0..quantize_rows_floor(margin_bottom) {
+                out.push(spacer_row());
+            }
+            Ok(out)
+        }
+        other => Err(LuaError::RuntimeError(format!(
+            "{context}: unknown container kind {other:?} (expected \"row\" or \"column\")"
+        ))),
+    }
 }
 
 /// Parse a `kind = "..."` table into a [`crate::core::plugin_ui::ViewBody`].
@@ -358,7 +1001,9 @@ fn lua_table_to_view_body(
     kind: &str,
     tbl: &LuaTable,
 ) -> LuaResult<crate::core::plugin_ui::ViewBody> {
-    use crate::core::plugin_ui::{ViewBody, ViewListItem, ViewTableColumn, ViewTableRow};
+    use crate::core::plugin_ui::{
+        ViewBody, ViewChartKind, ViewChartSeries, ViewListItem, ViewTableColumn, ViewTableRow,
+    };
 
     match kind {
         "list" => {
@@ -371,6 +1016,7 @@ fn lua_table_to_view_body(
                     let id: String = row.get("id").map_err(|_| {
                         LuaError::RuntimeError(format!("list item {}: missing id", idx + 1))
                     })?;
+                    let ctx = format!("list item {}", idx + 1);
                     items.push(ViewListItem {
                         id,
                         text: row.get("text").unwrap_or_default(),
@@ -378,6 +1024,7 @@ fn lua_table_to_view_body(
                             .get::<_, String>("detail")
                             .ok()
                             .filter(|s| !s.is_empty()),
+                        icon: lua_codicon_name(&row, "icon", &ctx)?,
                     });
                 }
             }
@@ -392,6 +1039,8 @@ fn lua_table_to_view_body(
             })
         }
         "table" => {
+            use crate::core::plugin_ui::TableColumnAlign;
+
             let mut columns = Vec::new();
             if let Ok(cols_tbl) = tbl.get::<_, LuaTable>("columns") {
                 for (idx, row) in cols_tbl.sequence_values::<LuaTable>().enumerate() {
@@ -399,9 +1048,17 @@ fn lua_table_to_view_body(
                     let title: String = row.get("title").map_err(|_| {
                         LuaError::RuntimeError(format!("table column {}: missing title", idx + 1))
                     })?;
+                    let align = match row.get::<_, String>("align").ok().as_deref() {
+                        Some("center") => TableColumnAlign::Center,
+                        Some("right") => TableColumnAlign::Right,
+                        _ => TableColumnAlign::Left,
+                    };
                     columns.push(ViewTableColumn {
                         title,
                         editable: row.get("editable").unwrap_or(false),
+                        width: row.get::<_, f32>("width").ok(),
+                        min_width: row.get::<_, f32>("min_width").ok(),
+                        align,
                     });
                 }
             }
@@ -425,7 +1082,24 @@ fn lua_table_to_view_body(
                     });
                 }
             }
-            Ok(ViewBody::Table { columns, rows })
+            let multi_select: bool = tbl.get("multi_select").unwrap_or(false);
+            let footer: Option<Vec<String>> = tbl
+                .get::<_, LuaTable>("footer")
+                .ok()
+                .map(|footer_tbl| {
+                    footer_tbl
+                        .sequence_values::<String>()
+                        .collect::<LuaResult<_>>()
+                })
+                .transpose()?;
+            let bordered: bool = tbl.get("bordered").unwrap_or(false);
+            Ok(ViewBody::Table {
+                columns,
+                rows,
+                multi_select,
+                footer,
+                bordered,
+            })
         }
         "text_view" => Ok(ViewBody::TextView {
             text: tbl.get("text").unwrap_or_default(),
@@ -434,8 +1108,117 @@ fn lua_table_to_view_body(
                 .ok()
                 .filter(|s| !s.is_empty()),
         }),
+        "chart" => {
+            let chart_kind = match tbl.get::<_, String>("chart_kind").ok().as_deref() {
+                Some("sparkline") => ViewChartKind::Sparkline,
+                Some("line") | None => ViewChartKind::Line,
+                Some("bar") => ViewChartKind::Bar,
+                Some("bar_grouped") => ViewChartKind::BarGrouped,
+                Some(other) => {
+                    return Err(LuaError::RuntimeError(format!(
+                        "chart: unknown chart_kind {other:?} (expected \"sparkline\", \"line\", \"bar\", or \"bar_grouped\")"
+                    )));
+                }
+            };
+            let mut series = Vec::new();
+            if let Ok(series_tbl) = tbl.get::<_, LuaTable>("series") {
+                for (idx, row) in series_tbl.sequence_values::<LuaTable>().enumerate() {
+                    let row = row?;
+                    let data: Vec<f64> = row
+                        .get::<_, LuaTable>("data")
+                        .map_err(|_| {
+                            LuaError::RuntimeError(format!(
+                                "chart series {}: missing \"data\" table",
+                                idx + 1
+                            ))
+                        })?
+                        .sequence_values::<f64>()
+                        .collect::<LuaResult<_>>()?;
+                    series.push(ViewChartSeries {
+                        label: row.get("label").unwrap_or_default(),
+                        data,
+                        color: row.get::<_, String>("color").ok().filter(|s| !s.is_empty()),
+                        fill: row.get("fill").unwrap_or(false),
+                    });
+                }
+            }
+            Ok(ViewBody::Chart {
+                chart_kind,
+                series,
+                x_label: tbl
+                    .get::<_, String>("x_label")
+                    .ok()
+                    .filter(|s| !s.is_empty()),
+                y_label: tbl
+                    .get::<_, String>("y_label")
+                    .ok()
+                    .filter(|s| !s.is_empty()),
+                show_legend: tbl.get("show_legend").unwrap_or(false),
+            })
+        }
+        "message_list" => {
+            use crate::core::plugin_ui::ViewMessageRow;
+
+            let mut rows = Vec::new();
+            if let Ok(rows_tbl) = tbl.get::<_, LuaTable>("rows") {
+                for row in rows_tbl.sequence_values::<LuaTable>() {
+                    let row = row?;
+                    rows.push(ViewMessageRow {
+                        text: row.get("text").unwrap_or_default(),
+                        fg: row.get::<_, String>("fg").ok().filter(|s| !s.is_empty()),
+                        indent: row.get::<_, f64>("indent").unwrap_or(0.0) as f32,
+                    });
+                }
+            }
+            Ok(ViewBody::MessageList { rows })
+        }
+        "image" => {
+            use crate::core::plugin_ui::{ViewImageFit, ViewImageSource};
+
+            // `data` (base64 bytes) wins over `path` when both are given — a
+            // self-contained source needs no filesystem round trip. Neither
+            // given is a plugin-author error, not a silent fallback: unlike
+            // every other field here, there is no sensible "declared but
+            // unset" image source.
+            let data: Option<String> = tbl.get::<_, String>("data").ok().filter(|s| !s.is_empty());
+            let path: Option<String> = tbl.get::<_, String>("path").ok().filter(|s| !s.is_empty());
+            let source = match (data, path) {
+                (Some(data), _) => ViewImageSource::Bytes { data },
+                (None, Some(path)) => ViewImageSource::Path { path },
+                (None, None) => {
+                    return Err(LuaError::RuntimeError(
+                        "image view: requires \"path\" or \"data\"".to_string(),
+                    ));
+                }
+            };
+            let intrinsic_size = match (
+                tbl.get::<_, u32>("width").ok(),
+                tbl.get::<_, u32>("height").ok(),
+            ) {
+                (Some(w), Some(h)) => Some((w, h)),
+                _ => None,
+            };
+            let fit = match tbl.get::<_, String>("fit").ok().as_deref() {
+                Some("cover") => ViewImageFit::Cover,
+                Some("fill") => ViewImageFit::Fill,
+                Some("none") => ViewImageFit::None,
+                Some("contain") | None => ViewImageFit::Contain,
+                Some(other) => {
+                    return Err(LuaError::RuntimeError(format!(
+                        "image: unknown fit {other:?} (expected \"contain\", \"cover\", \"fill\", or \"none\")"
+                    )));
+                }
+            };
+            Ok(ViewBody::Image {
+                source,
+                intrinsic_size,
+                fit,
+                fallback_text: tbl.get("fallback_text").unwrap_or_default(),
+            })
+        }
         other => Err(LuaError::RuntimeError(format!(
-            "view: unknown kind {other:?} (expected \"list\", \"tree\", \"table\", or \"text_view\")"
+            "view: unknown kind {other:?} (expected \"list\", \"tree\", \"table\", \"text_view\", \
+             \"chart\", \"message_list\", or \"image\")"
         ))),
     }
 }
@@ -454,11 +1237,14 @@ fn lua_table_to_tree_nodes(tbl: LuaTable) -> LuaResult<Vec<crate::core::plugin_u
             Ok(children_tbl) => lua_table_to_tree_nodes(children_tbl)?,
             Err(_) => Vec::new(),
         };
+        let ctx = format!("tree node {}", idx + 1);
         nodes.push(ViewTreeNode {
             id,
             label: row.get("label").unwrap_or_default(),
             expanded: row.get("expanded").unwrap_or(false),
             children,
+            icon: lua_codicon_name(&row, "icon", &ctx)?,
+            badge: row.get::<_, String>("badge").ok().filter(|s| !s.is_empty()),
         });
     }
     Ok(nodes)
@@ -476,6 +1262,23 @@ pub struct PanelRegistration {
     /// If `None` and nerd fonts are off, the first letter of `title` is used.
     pub fallback_icon: Option<char>,
     pub sections: Vec<String>,
+    /// Button row painted below the panel title, above the tree body.
+    /// Empty when the plugin didn't register a `toolbar` option.
+    pub toolbar: Vec<PanelToolbarButton>,
+}
+
+/// A single button in a plugin panel's toolbar (`vimcode.panel.register`'s
+/// `toolbar` option). Clicking it fires the `panel_toolbar` plugin event
+/// with arg `"<panel_name>|<id>"`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PanelToolbarButton {
+    /// Plugin-chosen stable identifier, echoed back in the `panel_toolbar`
+    /// event argument.
+    pub id: String,
+    /// Display label.
+    pub label: String,
+    /// Optional single-character icon shown before the label.
+    pub icon: Option<char>,
 }
 
 impl PanelRegistration {
@@ -537,6 +1340,21 @@ pub struct ExtPanelBadge {
     pub color: String,
 }
 
+/// A single entry declared via `vimcode.panel.set_context_menu(panel, items)`,
+/// one `{id, label, disabled?}` Lua table per row.
+#[derive(Debug, Clone)]
+pub struct PanelContextMenuEntry {
+    /// Plugin-chosen stable identifier, echoed back as the `key` field of
+    /// the `panel_action` event fired on confirm. `|` characters are
+    /// stripped by the Lua binding before this struct is built, since the
+    /// event arg is `|`-delimited.
+    pub id: String,
+    /// Display label.
+    pub label: String,
+    /// Greyed out and unselectable when true.
+    pub disabled: bool,
+}
+
 impl Default for ExtPanelItem {
     fn default() -> Self {
         Self {
@@ -580,6 +1398,12 @@ struct ViewRegistration {
     panel: PanelRegistration,
     render: LuaRegistryKey,
     on_event: Option<LuaRegistryKey>,
+    /// Whether this view also gets an activity-bar panel. `false` for a
+    /// `register_view(name, { sidebar = false, ... })` tab-only view — it is
+    /// still inserted into `PluginManager::views` (so `open_view` can open it
+    /// as a tab), but never into `panels` / `Engine::ext_panels`, so it has no
+    /// activity-bar icon and no sidebar entry point.
+    sidebar: bool,
 }
 
 /// A registered view's stored callbacks, keyed by view name in
@@ -587,6 +1411,12 @@ struct ViewRegistration {
 struct StoredView {
     render: LuaRegistryKey,
     on_event: Option<LuaRegistryKey>,
+    /// The view's declared `title`, kept here (not just on the
+    /// `PanelRegistration` in `PluginManager::panels`) so a tab-only
+    /// (`sidebar = false`) view still has a title available to
+    /// `Engine::open_plugin_view_tab` / `open_plugin_view_split`, even
+    /// though such a view has no `PanelRegistration` in `panels`.
+    title: String,
 }
 
 /// Manages all loaded Lua plugins and their registered callbacks.
@@ -596,16 +1426,44 @@ pub struct PluginManager {
     pub plugins: Vec<LoadedPlugin>,
     /// Registered `:Command` → Lua function.
     commands: HashMap<String, LuaRegistryKey>,
+    /// Palette-facing `title`/`category` for a subset of `commands`, keyed
+    /// by the same name. A command with no entry here still runs via
+    /// `:name` and still shows in the palette, just by its bare name.
+    command_meta: HashMap<String, PluginCommandMeta>,
     /// Registered `(mode, key)` → Lua function.
     keymaps: HashMap<(String, String), LuaRegistryKey>,
+    /// Owning plugin (file-stem) name for each entry in `keymaps`, keyed
+    /// the same way. Populated by `load_one_plugin` alongside the
+    /// registration itself, so a lookup here never predates the
+    /// registration it describes. Read by `Engine`'s Extensions-panel
+    /// "Provides" listing to attribute a legacy `vimcode.keymap(mode,
+    /// key, fn)` binding to the extension that declared it.
+    legacy_keymap_sources: HashMap<(String, String), String>,
     /// Registered `event` → list of Lua functions.
     hooks: HashMap<String, Vec<LuaRegistryKey>>,
     /// Extension panel registrations harvested from plugin scripts.
     pub panels: HashMap<String, PanelRegistration>,
+    /// Owning plugin (file-stem) name for each entry in `panels`, keyed by
+    /// panel name. See `legacy_keymap_sources`'s doc for why this exists.
+    panel_sources: HashMap<String, String>,
     /// Extension panel help bindings harvested from plugin scripts.
     pub help_bindings: HashMap<String, Vec<(String, String)>>,
     /// `vimcode.ui.register_view` registrations, by view name.
     views: HashMap<String, StoredView>,
+    /// Owning plugin (file-stem) name for each entry in `views`, keyed by
+    /// view name. See `legacy_keymap_sources`'s doc for why this exists.
+    view_sources: HashMap<String, String>,
+    /// Owning plugin (file-stem) name for each entry in `commands`, keyed
+    /// by command name. See `legacy_keymap_sources`'s doc for why this
+    /// exists.
+    command_sources: HashMap<String, String>,
+    /// Owning plugin (file-stem) name for each `vimcode.keymap.set`
+    /// registration, keyed by the id [`Self::register_lua_keymap`] assigned
+    /// it — stable across the leader-expansion/merge into `Engine::
+    /// user_keymaps` that consumes `raw_lua_keymaps`, unlike a lookup keyed
+    /// on `(mode, lhs)` would be. See `legacy_keymap_sources`'s doc for why
+    /// this exists.
+    lua_keymap_sources: HashMap<u64, String>,
     /// `vimcode.keymap.set` registrations harvested at load time,
     /// leader-expanded and merged into `Engine::user_keymaps` by
     /// `Engine::set_plugin_manager` (via [`Self::take_raw_lua_keymaps`]) so
@@ -632,6 +1490,12 @@ pub struct PluginManager {
     /// by the same id — this map only holds the Lua side (the callback
     /// itself), mirroring `write_handlers`/`lua_keymap_callbacks`.
     timer_callbacks: RefCell<HashMap<u64, LuaRegistryKey>>,
+    /// `id -> callback` for every in-flight `vimcode.platform.show_*_dialog`
+    /// request. The pending native call lives on
+    /// `Engine::pending_platform_actions` as a `PendingPlatformAction::PluginDialog`,
+    /// keyed by the same id — this map only holds the Lua side, mirroring
+    /// `timer_callbacks`.
+    platform_dialog_callbacks: RefCell<HashMap<u64, LuaRegistryKey>>,
     /// `id -> callbacks` for every live `vimcode.loop.spawn` handle.
     /// The process/pipes/receiver live on `Engine::plugin_spawns`, keyed by
     /// the same id.
@@ -666,6 +1530,12 @@ pub struct PluginManager {
     /// are long-lived — a source stays registered for the plugin's whole
     /// lifetime, invoked fresh on every `Engine::trigger_completion`.
     completion_sources: RefCell<HashMap<u64, PluginCompletionSource>>,
+    /// `id -> callbacks` for every live `vimcode.terminal.open` handle.
+    /// The pane itself lives in `Engine::terminal_panes`
+    /// (`TerminalSlot::ext_terminal`), found back by matching this same id
+    /// — mirrors `spawn_callbacks` except there is no separate `Engine`-
+    /// side handle map, since the terminal pane already *is* one.
+    terminal_callbacks: RefCell<HashMap<u64, TerminalCallbacks>>,
     /// `id -> callbacks` for every in-flight `vimcode.fs.walk`/`vimcode.fs.
     /// grep` handle. The background thread/receiver live on
     /// `Engine::plugin_fs_ops`, keyed by the same id — mirrors
@@ -689,6 +1559,14 @@ struct FsCallbacks {
 struct SpawnCallbacks {
     on_stdout: Option<LuaRegistryKey>,
     on_stderr: Option<LuaRegistryKey>,
+    on_exit: Option<LuaRegistryKey>,
+}
+
+/// A `vimcode.terminal.open` handle's registered callbacks. Both are
+/// optional — a plugin that only cares about the exit status need not pass
+/// `on_output`.
+struct TerminalCallbacks {
+    on_output: Option<LuaRegistryKey>,
     on_exit: Option<LuaRegistryKey>,
 }
 
@@ -909,6 +1787,10 @@ pub struct PluginCallContext {
     pub settings_snapshot: HashMap<String, String>,
     /// Snapshot of panel input field texts: panel_name → current text.
     pub panel_input_snapshot: HashMap<String, String>,
+    /// `(first_line, last_line)` (1-indexed, inclusive) when this command was
+    /// invoked with an explicit address range (e.g. `:'<,'>Name`, `:1,5Name`,
+    /// `:%Name`). `None` when the command was called with no range.
+    pub cmd_range: Option<(usize, usize)>,
     // ── Outputs written by callbacks ────────────────────────────────────────
     pub message: Option<String>,
     /// `(0-based line index, new text)` — applied by the engine after the call.
@@ -945,6 +1827,11 @@ pub struct PluginCallContext {
     pub panel_help_entries: Vec<(String, Vec<(String, String)>)>,
     /// Panel input field text values to set: `(panel_name, text)`.
     pub panel_input_values: Vec<(String, String)>,
+    /// Native context menu entries declared via
+    /// `vimcode.panel.set_context_menu(panel, items)`: `(panel_name, items)`.
+    /// Read by `Engine::open_ext_panel_context_menu` immediately after it
+    /// fires `panel_context_menu` — a no-op outside that call.
+    pub panel_context_menu_items: Vec<(String, Vec<PanelContextMenuEntry>)>,
     /// `vimcode.ui.refresh(name)` requests — view names whose `render` callback
     /// should run again after this call returns.
     pub plugin_view_refresh: Vec<String>,
@@ -965,6 +1852,62 @@ pub struct PluginCallContext {
     pub set_lines_range: Vec<(usize, usize, Vec<String>)>,
 }
 
+/// Optional human-readable metadata for a `vimcode.command()` registration.
+/// `title`/`category` affect only the command palette — `title` is shown
+/// instead of the bare `:name`, and `category` prefixes it ("Category:
+/// Title"). `menu` names the top-level menu-bar menu (matched by label,
+/// e.g. `"File"`) the command also appears in as a menu item; `context_menu`
+/// names a `vimcode.ui.register_view` view whose right-clicked row offers
+/// the command in its native context menu. None of these affect `:name`
+/// ex-dispatch or `vimcode.keymap` binding — selecting the command from
+/// either menu runs it through the same `execute_command` path `:name` and
+/// the palette use.
+#[derive(Debug, Clone, Default)]
+pub struct PluginCommandMeta {
+    pub title: Option<String>,
+    pub category: Option<String>,
+    pub menu: Option<String>,
+    pub context_menu: Option<String>,
+}
+
+/// One row of [`PluginManager::command_entries`]: a registered command's
+/// name alongside its palette/menu-bar/context-menu-facing metadata.
+#[derive(Debug, Clone)]
+pub struct PluginCommandEntry {
+    pub name: String,
+    pub title: Option<String>,
+    pub category: Option<String>,
+    pub menu: Option<String>,
+    pub context_menu: Option<String>,
+    /// File-stem name of the plugin script that registered this command
+    /// (e.g. `"sql_tool"` for an extension's `sql_tool.lua`). `None` only
+    /// if the command predates `command_sources` tracking somehow leaving
+    /// no entry — not reachable through `load_one_plugin`'s harvest path.
+    pub source: Option<String>,
+}
+
+/// One plugin's worth of user-facing contributions, as surfaced by
+/// [`PluginManager::contributions_for_plugin`] in the Extensions panel's
+/// "Provides" listing.
+#[derive(Debug, Clone, Default)]
+pub struct PluginContributions {
+    /// Commands this plugin registered, sorted by name (same rows
+    /// [`PluginManager::command_entries`] returns, pre-filtered to this
+    /// plugin).
+    pub commands: Vec<PluginCommandEntry>,
+    /// `(mode, lhs, desc)` for every legacy `vimcode.keymap(mode, key, fn)`
+    /// keymap this plugin registered. `desc` is always `None` — the legacy
+    /// call form has no `opts.desc`.
+    pub keymaps: Vec<(String, String, Option<String>)>,
+    /// Display titles of activity-bar panels this plugin registered
+    /// (`vimcode.panel.register` and sidebar-visible `vimcode.ui.
+    /// register_view` views alike).
+    pub panels: Vec<String>,
+    /// Display titles of every `vimcode.ui.register_view` view this
+    /// plugin registered, sidebar-visible or tab-only.
+    pub views: Vec<String>,
+}
+
 // ─── Internal registration accumulator ───────────────────────────────────────
 
 /// Stored in Lua app_data during a plugin's top-level execution so that
@@ -973,6 +1916,10 @@ pub struct PluginCallContext {
 #[derive(Default)]
 struct PluginRegistrations {
     commands: HashMap<String, LuaRegistryKey>,
+    /// `title`/`category` passed to the `opts` argument of
+    /// `vimcode.command(name, fn, opts)`, keyed by the same `name` as
+    /// `commands`. Absent for a command registered with no `opts` table.
+    command_meta: HashMap<String, PluginCommandMeta>,
     keymaps: HashMap<(String, String), LuaRegistryKey>,
     hooks: HashMap<String, Vec<LuaRegistryKey>>,
     panels: Vec<PanelRegistration>,
@@ -1415,21 +2362,29 @@ impl PluginManager {
             lua,
             plugins: Vec::new(),
             commands: HashMap::new(),
+            command_meta: HashMap::new(),
+            command_sources: HashMap::new(),
             keymaps: HashMap::new(),
+            legacy_keymap_sources: HashMap::new(),
             hooks: HashMap::new(),
             panels: HashMap::new(),
+            panel_sources: HashMap::new(),
             help_bindings: HashMap::new(),
             views: HashMap::new(),
+            view_sources: HashMap::new(),
+            lua_keymap_sources: HashMap::new(),
             raw_lua_keymaps: Vec::new(),
             lua_keymap_callbacks: RefCell::new(HashMap::new()),
             lua_keymap_next_id: Cell::new(0),
             write_handlers: RefCell::new(HashMap::new()),
             timer_callbacks: RefCell::new(HashMap::new()),
+            platform_dialog_callbacks: RefCell::new(HashMap::new()),
             spawn_callbacks: RefCell::new(HashMap::new()),
             next_handle_id: Cell::new(0),
             pickers: RefCell::new(HashMap::new()),
             http_callbacks: RefCell::new(HashMap::new()),
             completion_sources: RefCell::new(HashMap::new()),
+            terminal_callbacks: RefCell::new(HashMap::new()),
             fs_callbacks: RefCell::new(HashMap::new()),
         })
     }
@@ -1498,15 +2453,24 @@ impl PluginManager {
         // Harvest whatever was registered before any error.
         if let Some(reg) = self.lua.remove_app_data::<PluginRegistrations>() {
             for (cmd_name, key) in reg.commands {
+                self.command_sources
+                    .insert(cmd_name.clone(), name.to_string());
                 self.commands.insert(cmd_name, key);
             }
+            for (cmd_name, meta) in reg.command_meta {
+                self.command_meta.insert(cmd_name, meta);
+            }
             for (km, key) in reg.keymaps {
+                self.legacy_keymap_sources
+                    .insert(km.clone(), name.to_string());
                 self.keymaps.insert(km, key);
             }
             for (event, keys) in reg.hooks {
                 self.hooks.entry(event).or_default().extend(keys);
             }
             for panel in reg.panels {
+                self.panel_sources
+                    .insert(panel.name.clone(), name.to_string());
                 self.panels.insert(panel.name.clone(), panel);
             }
             for (panel_name, bindings) in reg.help_bindings {
@@ -1515,15 +2479,26 @@ impl PluginManager {
             // A view-backed panel is registered in `panels` like any other
             // (so the activity bar and `Engine::ext_panels` need no new path)
             // *and* in `views`, whose presence is what makes the sidebar paint a
-            // `quadraui::Form` instead of tree rows.
+            // `quadraui::Form` instead of tree rows — unless `sidebar = false`
+            // made it tab-only, in which case it is registered only in
+            // `views`: `open_view` still works, but there is no activity-bar
+            // panel to click into.
             for view in reg.views {
-                let name = view.panel.name.clone();
-                self.panels.insert(name.clone(), view.panel);
+                let view_name = view.panel.name.clone();
+                let title = view.panel.title.clone();
+                self.view_sources
+                    .insert(view_name.clone(), name.to_string());
+                if view.sidebar {
+                    self.panel_sources
+                        .insert(view_name.clone(), name.to_string());
+                    self.panels.insert(view_name.clone(), view.panel);
+                }
                 self.views.insert(
-                    name,
+                    view_name,
                     StoredView {
                         render: view.render,
                         on_event: view.on_event,
+                        title,
                     },
                 );
             }
@@ -1531,9 +2506,13 @@ impl PluginManager {
             // each an id now (needs `&mut self`, unavailable from inside the
             // Lua closure that ran during `exec()` above) and stash the
             // resulting `UserKeymap` for `Engine::set_plugin_manager` to
-            // leader-expand and merge into `user_keymaps`.
+            // leader-expand and merge into `user_keymaps`. `lua_keymap_sources`
+            // is keyed by this same id (not `(mode, lhs)`), so it stays valid
+            // after that merge consumes `raw_lua_keymaps` and leader-expands
+            // the lhs.
             for pending in reg.lua_keymaps {
                 let id = self.register_lua_keymap(pending.callback, pending.expr);
+                self.lua_keymap_sources.insert(id, name.to_string());
                 self.raw_lua_keymaps.push(UserKeymap {
                     mode: pending.mode,
                     noremap: true,
@@ -1587,6 +2566,29 @@ impl PluginManager {
             .remove_app_data::<PluginCallContext>()
             .unwrap_or_default();
         (true, ctx)
+    }
+
+    /// Every `vimcode.command()`-registered command, with its optional
+    /// palette title/category, sorted by name for a stable command-palette
+    /// listing.
+    pub fn command_entries(&self) -> Vec<PluginCommandEntry> {
+        let mut entries: Vec<PluginCommandEntry> = self
+            .commands
+            .keys()
+            .map(|name| {
+                let meta = self.command_meta.get(name);
+                PluginCommandEntry {
+                    name: name.clone(),
+                    title: meta.and_then(|m| m.title.clone()),
+                    category: meta.and_then(|m| m.category.clone()),
+                    menu: meta.and_then(|m| m.menu.clone()),
+                    context_menu: meta.and_then(|m| m.context_menu.clone()),
+                    source: self.command_sources.get(name).cloned(),
+                }
+            })
+            .collect();
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        entries
     }
 
     /// Return true if at least one hook is registered for `event`.
@@ -1838,6 +2840,51 @@ impl PluginManager {
             .unwrap_or_default()
     }
 
+    /// Register a `vimcode.platform.show_*_dialog` callback and return its
+    /// id. Called from the immediate `vimcode.platform.show_open_dialog`/
+    /// `show_save_dialog`/`show_folder_dialog` bindings while a live engine
+    /// is loaned, so the returned id can be attached to the
+    /// `PendingPlatformAction::PluginDialog` pushed in the same call.
+    pub(crate) fn register_platform_dialog_callback(&self, callback: LuaRegistryKey) -> u64 {
+        let id = self.next_handle_id();
+        self.platform_dialog_callbacks
+            .borrow_mut()
+            .insert(id, callback);
+        id
+    }
+
+    /// Drop a dialog request's stored callback once its result has been
+    /// delivered (or the owning plugin is unloaded first).
+    pub(crate) fn remove_platform_dialog_callback(&self, id: u64) {
+        self.platform_dialog_callbacks.borrow_mut().remove(&id);
+    }
+
+    /// Fire dialog request `id`'s callback with the chosen path (`nil` if
+    /// the user cancelled or the backend has no dialog support).
+    pub(crate) fn call_platform_dialog_result(
+        &self,
+        id: u64,
+        path: Option<String>,
+        ctx: PluginCallContext,
+    ) -> PluginCallContext {
+        self.lua.set_app_data(ctx);
+        let f = self
+            .platform_dialog_callbacks
+            .borrow()
+            .get(&id)
+            .and_then(|k| self.lua.registry_value::<LuaFunction>(k).ok());
+        if let Some(f) = f {
+            let arg = match path.and_then(|p| self.lua.create_string(&p).ok()) {
+                Some(s) => LuaValue::String(s),
+                None => LuaValue::Nil,
+            };
+            let _ = f.call::<LuaValue, ()>(arg);
+        }
+        self.lua
+            .remove_app_data::<PluginCallContext>()
+            .unwrap_or_default()
+    }
+
     /// Register a `vimcode.loop.spawn` handle's callbacks and return its id.
     pub(crate) fn register_spawn_callbacks(
         &self,
@@ -1927,6 +2974,73 @@ impl PluginManager {
                 code.map(i64::from),
                 signal.map(i64::from),
             ));
+        }
+        self.lua
+            .remove_app_data::<PluginCallContext>()
+            .unwrap_or_default()
+    }
+
+    // ─── `vimcode.terminal.open` ───────────────────────────────────
+
+    /// Register a `vimcode.terminal.open` handle's callbacks and return its id.
+    pub(crate) fn register_terminal_callbacks(
+        &self,
+        on_output: Option<LuaRegistryKey>,
+        on_exit: Option<LuaRegistryKey>,
+    ) -> u64 {
+        let id = self.next_handle_id();
+        self.terminal_callbacks
+            .borrow_mut()
+            .insert(id, TerminalCallbacks { on_output, on_exit });
+        id
+    }
+
+    /// Drop a terminal handle's stored callbacks (on exit, on `close()`, or
+    /// when the owning plugin is unloaded).
+    pub(crate) fn remove_terminal_callbacks(&self, id: u64) {
+        self.terminal_callbacks.borrow_mut().remove(&id);
+    }
+
+    /// Fire terminal `id`'s `on_output` callback with one captured chunk of
+    /// the command's own output (the slice between the wrapper's begin/end
+    /// markers — never the shell's prompt or echoed input).
+    pub(crate) fn call_terminal_output(
+        &self,
+        id: u64,
+        chunk: &str,
+        ctx: PluginCallContext,
+    ) -> PluginCallContext {
+        self.lua.set_app_data(ctx);
+        let f = {
+            let cbs = self.terminal_callbacks.borrow();
+            cbs.get(&id)
+                .and_then(|c| c.on_output.as_ref())
+                .and_then(|k| self.lua.registry_value::<LuaFunction>(k).ok())
+        };
+        if let Some(f) = f {
+            let _ = f.call::<String, ()>(chunk.to_string());
+        }
+        self.lua
+            .remove_app_data::<PluginCallContext>()
+            .unwrap_or_default()
+    }
+
+    /// Fire terminal `id`'s `on_exit` callback with the command's exit code.
+    pub(crate) fn call_terminal_exit(
+        &self,
+        id: u64,
+        code: i64,
+        ctx: PluginCallContext,
+    ) -> PluginCallContext {
+        self.lua.set_app_data(ctx);
+        let f = {
+            let cbs = self.terminal_callbacks.borrow();
+            cbs.get(&id)
+                .and_then(|c| c.on_exit.as_ref())
+                .and_then(|k| self.lua.registry_value::<LuaFunction>(k).ok())
+        };
+        if let Some(f) = f {
+            let _ = f.call::<i64, ()>(code);
         }
         self.lua
             .remove_app_data::<PluginCallContext>()
@@ -2442,6 +3556,92 @@ impl PluginManager {
         self.views.contains_key(name)
     }
 
+    /// `name`'s declared `title`, independent of whether it also has a
+    /// `PanelRegistration` in [`Self::panels`] — a tab-only
+    /// (`sidebar = false`) view has none, so callers that need a display
+    /// title for a plugin-view tab/window (as opposed to an activity-bar
+    /// entry) should use this instead of `panels.get(name)`.
+    pub fn view_title(&self, name: &str) -> Option<&str> {
+        self.views.get(name).map(|v| v.title.as_str())
+    }
+
+    /// The plugin (file-stem) name that registered `vimcode.keymap.set`
+    /// keymap `id` (the id [`Self::register_lua_keymap`] assigned it),
+    /// looked up by `Engine::ext_contributions_markdown` to attribute a merged
+    /// `Engine::user_keymaps` entry — whose lhs may already be leader-
+    /// expanded — back to the extension that declared it.
+    pub fn lua_keymap_source(&self, id: u64) -> Option<&str> {
+        self.lua_keymap_sources.get(&id).map(String::as_str)
+    }
+
+    /// Every command/legacy-keymap/panel/view this plugin (file-stem `name`)
+    /// registered, for the Extensions panel's "Provides" listing.
+    ///
+    /// Deliberately excludes `vimcode.keymap.set` keymaps: those are
+    /// leader-expanded and merged into `Engine::user_keymaps` at load time
+    /// (see `Engine::set_plugin_manager`), so the authoritative lhs lives
+    /// there, not in `self.raw_lua_keymaps` (emptied by that merge). A
+    /// caller that wants those too combines this with `user_keymaps`
+    /// filtered by [`Self::lua_keymap_source`].
+    ///
+    /// `views` excludes any view also present in `panels` — a
+    /// `vimcode.ui.register_view` call with `sidebar = true` is harvested
+    /// into both `self.panels` and `self.views` under the same name (see
+    /// `load_one_plugin`), so without this filter the same title would be
+    /// listed twice, once under each heading.
+    pub fn contributions_for_plugin(&self, plugin_name: &str) -> PluginContributions {
+        // Filters `command_sources` directly (rather than calling
+        // `command_entries()`, which builds and sorts an entry for *every*
+        // command before this would filter it back down) — cheaper when a
+        // plugin registers only a handful of a much larger command set.
+        let mut commands: Vec<PluginCommandEntry> = self
+            .command_sources
+            .iter()
+            .filter(|(_, src)| src.as_str() == plugin_name)
+            .map(|(name, _)| {
+                let meta = self.command_meta.get(name);
+                PluginCommandEntry {
+                    name: name.clone(),
+                    title: meta.and_then(|m| m.title.clone()),
+                    category: meta.and_then(|m| m.category.clone()),
+                    menu: meta.and_then(|m| m.menu.clone()),
+                    context_menu: meta.and_then(|m| m.context_menu.clone()),
+                    source: Some(plugin_name.to_string()),
+                }
+            })
+            .collect();
+        commands.sort_by(|a, b| a.name.cmp(&b.name));
+        let keymaps: Vec<(String, String, Option<String>)> = self
+            .legacy_keymap_sources
+            .iter()
+            .filter(|(_, src)| src.as_str() == plugin_name)
+            .map(|((mode, lhs), _)| (mode.clone(), lhs.clone(), None))
+            .collect();
+        let mut panels: Vec<String> = self
+            .panel_sources
+            .iter()
+            .filter(|(_, src)| src.as_str() == plugin_name)
+            .filter_map(|(panel_name, _)| self.panels.get(panel_name))
+            .map(|p| p.title.clone())
+            .collect();
+        panels.sort();
+        let mut views: Vec<String> = self
+            .view_sources
+            .iter()
+            .filter(|(_, src)| src.as_str() == plugin_name)
+            .filter(|(view_name, _)| !self.panels.contains_key(view_name.as_str()))
+            .filter_map(|(view_name, _)| self.view_title(view_name))
+            .map(str::to_string)
+            .collect();
+        views.sort();
+        PluginContributions {
+            commands,
+            keymaps,
+            panels,
+            views,
+        }
+    }
+
     /// Run a view's `render` callback and parse the widget tree it returns.
     ///
     /// Returns `(updated_context, Ok(view) | Err(message))`. A Lua error or a
@@ -2533,15 +3733,24 @@ impl PluginManager {
         match &event.kind {
             ViewEventKind::ToggleChanged { value } => tbl.set("value", *value)?,
             ViewEventKind::DropdownChanged { selected }
-            | ViewEventKind::SegmentedChanged { selected } => {
+            | ViewEventKind::SegmentedChanged { selected }
+            | ViewEventKind::RadioGroupChanged { selected } => {
                 // 0-based, matching the `selected` the plugin authored.
                 tbl.set("value", *selected as i64)?
             }
-            ViewEventKind::TextChanged { value } | ViewEventKind::TextCommitted { value } => {
-                tbl.set("value", value.as_str())?
-            }
-            ViewEventKind::ItemSelected { index } | ViewEventKind::ItemActivated { index } => {
-                tbl.set("index", *index as i64)?
+            ViewEventKind::TextChanged { value }
+            | ViewEventKind::TextCommitted { value }
+            | ViewEventKind::ComboBoxChanged { value }
+            | ViewEventKind::DateChanged { value } => tbl.set("value", value.as_str())?,
+            ViewEventKind::ItemSelected { index, col }
+            | ViewEventKind::ItemActivated { index, col } => {
+                tbl.set("index", *index as i64)?;
+                // `nil` (never a numeric `-1` or similar) when the view has no
+                // column concept (`List`) or the dispatch is keyboard-driven —
+                // see `ViewEventKind::ItemSelected`'s doc.
+                if let Some(col) = col {
+                    tbl.set("col", *col as i64)?;
+                }
             }
             ViewEventKind::NodeSelected { id }
             | ViewEventKind::NodeActivated { id }
@@ -2552,7 +3761,33 @@ impl PluginManager {
                 tbl.set("col", *col as i64)?;
                 tbl.set("value", value.as_str())?;
             }
-            ViewEventKind::ButtonClicked | ViewEventKind::FocusChanged => {}
+            ViewEventKind::SliderChanged { value } => tbl.set("value", *value as f64)?,
+            ViewEventKind::NumberChanged { value } | ViewEventKind::NumberCommitted { value } => {
+                tbl.set("value", *value)?
+            }
+            ViewEventKind::HeaderClicked { col } => tbl.set("col", *col as i64)?,
+            ViewEventKind::SectionToggled { collapsed } => tbl.set("collapsed", *collapsed)?,
+            ViewEventKind::DataPointClicked {
+                series_idx,
+                data_idx,
+            } => {
+                tbl.set("series_idx", *series_idx as i64)?;
+                tbl.set("data_idx", *data_idx as i64)?;
+            }
+            ViewEventKind::LegendClicked { series_idx } => {
+                tbl.set("series_idx", *series_idx as i64)?
+            }
+            ViewEventKind::SelectionChanged { indices } => {
+                let lua_indices = self.lua.create_table()?;
+                for (i, idx) in indices.iter().enumerate() {
+                    lua_indices.set(i + 1, *idx as i64)?;
+                }
+                tbl.set("indices", lua_indices)?;
+            }
+            ViewEventKind::ButtonClicked
+            | ViewEventKind::ToolbarButtonClicked
+            | ViewEventKind::FocusChanged
+            | ViewEventKind::Dismissed => {}
         }
         Ok(tbl)
     }
@@ -2736,16 +3971,50 @@ impl PluginManager {
             })?,
         )?;
 
-        // vimcode.command(name, fn)
+        // vimcode.command(name, fn, opts) — opts is optional: { title =
+        // "Run Query", category = "SQLTool" } controls only how the command
+        // renders in the command palette ("SQLTool: Run Query" instead of
+        // the bare `:name`); `:name` dispatch and `vimcode.keymap` binding
+        // are unaffected either way. `menu = "File"` additionally places the
+        // command as a menu item under the named top-level menu-bar menu;
+        // `context_menu = "my_view"` places it in the native context menu
+        // offered when the user right-clicks a row of the named
+        // `vimcode.ui.register_view` view. Both dispatch through the same
+        // `execute_command` path as `:name` and the palette.
         vimcode.set(
             "command",
-            lua.create_function(|lua, (name, f): (String, LuaFunction)| {
-                let key = lua.create_registry_value(f)?;
-                if let Some(mut reg) = lua.app_data_mut::<PluginRegistrations>() {
-                    reg.commands.insert(name, key);
-                }
-                Ok(())
-            })?,
+            lua.create_function(
+                |lua, (name, f, opts): (String, LuaFunction, Option<LuaTable>)| {
+                    let title = opts.as_ref().and_then(|o| o.get::<_, String>("title").ok());
+                    let category = opts
+                        .as_ref()
+                        .and_then(|o| o.get::<_, String>("category").ok());
+                    let menu = opts.as_ref().and_then(|o| o.get::<_, String>("menu").ok());
+                    let context_menu = opts
+                        .as_ref()
+                        .and_then(|o| o.get::<_, String>("context_menu").ok());
+                    let key = lua.create_registry_value(f)?;
+                    if let Some(mut reg) = lua.app_data_mut::<PluginRegistrations>() {
+                        if title.is_some()
+                            || category.is_some()
+                            || menu.is_some()
+                            || context_menu.is_some()
+                        {
+                            reg.command_meta.insert(
+                                name.clone(),
+                                PluginCommandMeta {
+                                    title,
+                                    category,
+                                    menu,
+                                    context_menu,
+                                },
+                            );
+                        }
+                        reg.commands.insert(name, key);
+                    }
+                    Ok(())
+                },
+            )?,
         )?;
 
         // vimcode.keymap(mode, key, fn) — legacy call form (unchanged):
@@ -3183,6 +4452,101 @@ impl PluginManager {
         )?;
 
         vimcode.set("loop", loop_tbl)?;
+
+        // ── vimcode.terminal ────────────────────────────────────────
+        let terminal_tbl = lua.create_table()?;
+
+        // vimcode.terminal.open{cmd, cwd, env, title, placement, on_output, on_exit}
+        // → handle with :send(text), :close(), :focus()
+        //
+        // `cmd` is a table: `cmd[1]` is the program, the rest are its argv
+        // (the same "table of strings" shape `vimcode.loop.spawn`'s `args`
+        // uses, just with the program folded into the same list since the
+        // issue's own `{cmd = {...}}` shape has no separate `args` field).
+        // `on_output` is called with one captured chunk each time the
+        // command produces output (not necessarily line-buffered, same
+        // caveat as `vimcode.loop.spawn`'s `on_stdout`); `on_exit` is
+        // called once with the command's exit code.
+        terminal_tbl.set(
+            "open",
+            lua.create_function(|lua, opts: LuaTable| {
+                let cmd: Vec<String> = opts.get::<_, Vec<String>>("cmd").unwrap_or_default();
+                let Some((program, args)) = cmd.split_first() else {
+                    return Err(LuaError::RuntimeError(
+                        "vimcode.terminal.open: 'cmd' must be a non-empty table".to_string(),
+                    ));
+                };
+                let program = program.clone();
+                let args = args.to_vec();
+                let mut cwd = None;
+                let mut env: Vec<(String, String)> = Vec::new();
+                let mut title = None;
+                let mut placement = "panel".to_string();
+                let mut on_output = None;
+                let mut on_exit = None;
+                if let Ok(c) = opts.get::<_, String>("cwd") {
+                    if !c.is_empty() {
+                        cwd = Some(PathBuf::from(c));
+                    }
+                }
+                if let Ok(e) = opts.get::<_, LuaTable>("env") {
+                    for pair in e.pairs::<String, String>().flatten() {
+                        env.push(pair);
+                    }
+                }
+                if let Ok(t) = opts.get::<_, String>("title") {
+                    if !t.is_empty() {
+                        title = Some(t);
+                    }
+                }
+                if let Ok(p) = opts.get::<_, String>("placement") {
+                    if !p.is_empty() {
+                        placement = p;
+                    }
+                }
+                if let Ok(f) = opts.get::<_, LuaFunction>("on_output") {
+                    on_output = Some(lua.create_registry_value(f)?);
+                }
+                if let Ok(f) = opts.get::<_, LuaFunction>("on_exit") {
+                    on_exit = Some(lua.create_registry_value(f)?);
+                }
+                let result = live_engine("vimcode.terminal.open", move |e| {
+                    e.plugin_api_terminal_open(
+                        program, args, cwd, env, title, placement, on_output, on_exit,
+                    )
+                })?;
+                let id = result.map_err(LuaError::RuntimeError)?;
+                let handle = lua.create_table()?;
+                handle.set("id", id)?;
+                handle.set(
+                    "send",
+                    lua.create_function(move |_, (_self, text): (LuaValue, String)| {
+                        live_engine("vimcode.terminal.open:send", move |e| {
+                            e.plugin_api_terminal_send(id, &text)
+                        })
+                    })?,
+                )?;
+                handle.set(
+                    "close",
+                    lua.create_function(move |_, _self: LuaValue| {
+                        live_engine("vimcode.terminal.open:close", move |e| {
+                            e.plugin_api_terminal_close(id)
+                        })
+                    })?,
+                )?;
+                handle.set(
+                    "focus",
+                    lua.create_function(move |_, _self: LuaValue| {
+                        live_engine("vimcode.terminal.open:focus", move |e| {
+                            e.plugin_api_terminal_focus(id)
+                        })
+                    })?,
+                )?;
+                Ok(handle)
+            })?,
+        )?;
+
+        vimcode.set("terminal", terminal_tbl)?;
 
         // ── vimcode.http ─────────────────────────────────────────────────────
         let http_tbl = lua.create_table()?;
@@ -3632,6 +4996,28 @@ impl PluginManager {
                         let t = lua.create_table()?;
                         t.set("line", *line)?;
                         t.set("col", *col)?;
+                        Ok(LuaValue::Table(t))
+                    }
+                    None => Ok(LuaValue::Nil),
+                }
+            })?,
+        )?;
+
+        // vimcode.state.range() → {first, last} (1-indexed, inclusive) when
+        // the command was invoked with an explicit address range (e.g.
+        // `:'<,'>Name`), or nil for a plain `:Name` call.
+        state.set(
+            "range",
+            lua.create_function(|lua, ()| {
+                let ctx = match lua.app_data_ref::<PluginCallContext>() {
+                    Some(c) => c,
+                    None => return Ok(LuaValue::Nil),
+                };
+                match ctx.cmd_range {
+                    Some((first, last)) => {
+                        let t = lua.create_table()?;
+                        t.set("first", first)?;
+                        t.set("last", last)?;
                         Ok(LuaValue::Table(t))
                     }
                     None => Ok(LuaValue::Nil),
@@ -4240,12 +5626,29 @@ impl PluginManager {
                 if sections.is_empty() {
                     sections.push("Default".to_string());
                 }
+                let mut toolbar = Vec::new();
+                if let Ok(toolbar_val) = opts.get::<_, LuaTable>("toolbar") {
+                    for (_, btn) in toolbar_val.pairs::<usize, LuaTable>().flatten() {
+                        let id: String = btn.get("id").unwrap_or_default();
+                        if id.is_empty() {
+                            continue;
+                        }
+                        let label: String = btn.get("label").unwrap_or_default();
+                        let icon_str: String = btn.get("icon").unwrap_or_default();
+                        toolbar.push(PanelToolbarButton {
+                            id,
+                            label,
+                            icon: icon_str.chars().next(),
+                        });
+                    }
+                }
                 let reg = PanelRegistration {
                     name: name.clone(),
                     title,
                     icon,
                     fallback_icon,
                     sections,
+                    toolbar,
                 };
                 // During load_one_plugin: write to PluginRegistrations
                 if let Some(mut regs) = lua.app_data_mut::<PluginRegistrations>() {
@@ -4339,6 +5742,38 @@ impl PluginManager {
             )?,
         )?;
 
+        // vimcode.panel.set_context_menu(panel_name, items) — declare a native
+        // context menu for the row a `panel_context_menu` event was just fired
+        // for. `items` is a table of `{id, label, disabled?}`; call this only
+        // from inside a `panel_context_menu` handler — the engine reads it
+        // right after dispatching that event and discards it otherwise.
+        panel_tbl.set(
+            "set_context_menu",
+            lua.create_function(|lua, (panel_name, items_tbl): (String, LuaTable)| {
+                let mut entries = Vec::new();
+                for (_, row) in items_tbl.pairs::<usize, LuaTable>().flatten() {
+                    let id: String = row.get("id").unwrap_or_default();
+                    // `id` is echoed verbatim into the `|`-delimited
+                    // `panel_action` event arg (`panel|section|item_id|id|index`),
+                    // so a literal `|` here would shift every field after
+                    // it — replace rather than reject so a plugin author's
+                    // typo doesn't silently drop the whole menu entry.
+                    let id = id.replace('|', "_");
+                    let label: String = row.get("label").unwrap_or_default();
+                    let disabled: bool = row.get("disabled").unwrap_or(false);
+                    entries.push(PanelContextMenuEntry {
+                        id,
+                        label,
+                        disabled,
+                    });
+                }
+                if let Some(mut ctx) = lua.app_data_mut::<PluginCallContext>() {
+                    ctx.panel_context_menu_items.push((panel_name, entries));
+                }
+                Ok(())
+            })?,
+        )?;
+
         // vimcode.panel.set_help(panel_name, bindings) — register help popup bindings
         // bindings is a table of {key, description} pairs
         panel_tbl.set(
@@ -4424,13 +5859,18 @@ impl PluginManager {
         let ui_tbl = lua.create_table()?;
 
         // vimcode.ui.register_view(name, {title=, icon=, fallback_icon=,
-        //                                 render=fn, on_event=fn})
+        //                                 sidebar=bool, render=fn, on_event=fn})
         //
         // Load-time only (like `vimcode.command` / `vimcode.keymap`): the two
         // callbacks are stashed in the Lua registry so they survive the load and
         // can be fired from any later dispatch. `PluginRegistrations` is only
         // installed while a plugin's top-level chunk runs, so a `register_view`
         // from inside a callback is a no-op — documented in EXTENSIONS.md.
+        //
+        // `sidebar` (default `true`) controls whether the view also gets an
+        // activity-bar panel. `sidebar = false` registers a tab-only view: it
+        // is still a valid `vimcode.ui.open_view` target, but has no
+        // activity-bar icon and no sidebar entry point.
         ui_tbl.set(
             "register_view",
             lua.create_function(|lua, (name, opts): (String, LuaTable)| {
@@ -4471,12 +5911,20 @@ impl PluginManager {
                     // registration path is shared with `vimcode.panel.register`,
                     // which requires at least one section name.
                     sections: vec!["Default".to_string()],
+                    // Form-backed views have no tree toolbar row; only
+                    // `vimcode.panel.register`'s `toolbar` option populates this.
+                    toolbar: Vec::new(),
                 };
+                // `Option<bool>` maps an absent/`Nil` key to `None`, which
+                // defaults to `true`; only an explicit `sidebar = false`
+                // yields `Some(false)`.
+                let sidebar: bool = opts.get::<_, Option<bool>>("sidebar")?.unwrap_or(true);
                 if let Some(mut regs) = lua.app_data_mut::<PluginRegistrations>() {
                     regs.views.push(ViewRegistration {
                         panel,
                         render: render_key,
                         on_event: on_event_key,
+                        sidebar,
                     });
                 }
                 Ok(())
@@ -4496,19 +5944,38 @@ impl PluginManager {
             })?,
         )?;
 
-        // vimcode.ui.open_view(name, {location = "tab"}) — open a registered
-        // view as an editor-area tab. `"tab"` is the only supported
-        // `location` today; a call with any other value (or a `name` that
-        // isn't a registered view) is a Lua error rather than a silent no-op,
-        // matching `register_view`'s "fail loudly at the Lua/Rust boundary"
-        // convention.
+        // vimcode.ui.open_view(name, opts) — open a registered view either
+        // as an editor-area tab (`{location = "tab"}`, the default), a new
+        // window split alongside the active window (`{location = "split"}`
+        // for a horizontal/top-bottom split, `{location = "vsplit"}` for a
+        // vertical/left-right split — vim's own `:split`/`:vsplit` naming),
+        // the single reusable bottom-panel slot (`{location = "dock"}`), the
+        // single reusable centred modal over the editor (`{location =
+        // "modal"}` — takes keyboard focus; `Escape`, a click outside it or
+        // `close_view` dismisses it), or a floating overlay (`{location =
+        // "float", anchor = {...}}` — see `lua_float_anchor`'s doc for the
+        // `anchor` vocabulary; any number of distinctly named floats may be
+        // open at once, unlike every other location).
+        // An optional `side` (`"above"`/`"below"` for `"split"`, `"left"`/
+        // `"right"` for `"vsplit"`) pins which sibling the new window lands
+        // on, overriding `splitbelow`/`splitright`; omitting it falls back
+        // to those settings, the way `<C-w>s`/`<C-w>v` already do. `"dock"`
+        // and `"modal"` ignore `side` (there is only ever one slot of each,
+        // re-pointed to `name` and re-shown if it isn't already — the
+        // "reuse by name" behaviour: the same `name` opened twice never
+        // creates a second surface). A call with an unsupported `location`/`side`, a `side`
+        // from the wrong axis (e.g. `"left"` with `location = "split"`), or
+        // a `name` that isn't a registered view is a Lua error rather than
+        // a silent no-op, matching `register_view`'s "fail loudly at the
+        // Lua/Rust boundary" convention.
         //
         // Immediate ("live engine") API, like `vimcode.buffer.*`: opening a
-        // tab is a structural engine mutation (`Engine::open_plugin_view_tab` —
-        // a real `Tab`/`Window`/scratch `BufferId`, via the pre-existing
-        // `Engine::new_tab`), not queued output data, so it needs `live_engine`
-        // the way `vimcode.buffer.create` does rather than a `PluginCallContext`
-        // field `apply_plugin_ctx` applies later.
+        // tab, split, dock, modal or float is a structural engine mutation
+        // (`Engine::open_plugin_view_tab`/`open_plugin_view_split`/
+        // `open_plugin_view_dock`/`open_plugin_view_float`), not queued
+        // output data, so it needs `live_engine` the way `vimcode.buffer.
+        // create` does rather than a `PluginCallContext` field
+        // `apply_plugin_ctx` applies later.
         ui_tbl.set(
             "open_view",
             lua.create_function(|_, (name, opts): (String, Option<LuaTable>)| {
@@ -4516,21 +5983,222 @@ impl PluginManager {
                     .as_ref()
                     .and_then(|t| t.get::<_, String>("location").ok())
                     .unwrap_or_else(|| "tab".to_string());
-                if location != "tab" {
-                    return Err(LuaError::RuntimeError(format!(
-                        "vimcode.ui.open_view({name:?}): unsupported location {location:?} \
-                         (only \"tab\" is supported)"
-                    )));
-                }
-                let opened = live_engine("vimcode.ui.open_view", move |e| {
-                    e.open_plugin_view_tab(&name)
-                })?;
+                let side: Option<String> =
+                    opts.as_ref().and_then(|t| t.get::<_, String>("side").ok());
+                let opened = match location.as_str() {
+                    "tab" => live_engine("vimcode.ui.open_view", move |e| {
+                        e.open_plugin_view_tab(&name)
+                    })?,
+                    "dock" => live_engine("vimcode.ui.open_view", move |e| {
+                        e.open_plugin_view_dock(&name)
+                    })?,
+                    "modal" => live_engine("vimcode.ui.open_view", move |e| {
+                        e.open_plugin_view_modal(&name)
+                    })?,
+                    "float" => {
+                        let context = format!("vimcode.ui.open_view({name:?})");
+                        let opts_table = opts.as_ref().ok_or_else(|| {
+                            LuaError::RuntimeError(format!(
+                                "{context}: location \"float\" requires an `anchor` in opts"
+                            ))
+                        })?;
+                        let spec = lua_float_spec(opts_table, &context)?;
+                        live_engine("vimcode.ui.open_view", move |e| {
+                            e.open_plugin_view_float(&name, spec)
+                        })?
+                    }
+                    "split" | "vsplit" => {
+                        let direction = if location == "vsplit" {
+                            SplitDirection::Vertical
+                        } else {
+                            SplitDirection::Horizontal
+                        };
+                        let new_first = match (direction, side.as_deref()) {
+                            (_, None) => None,
+                            (SplitDirection::Horizontal, Some("above")) => Some(true),
+                            (SplitDirection::Horizontal, Some("below")) => Some(false),
+                            (SplitDirection::Vertical, Some("left")) => Some(true),
+                            (SplitDirection::Vertical, Some("right")) => Some(false),
+                            (SplitDirection::Horizontal, Some(other @ ("left" | "right"))) => {
+                                return Err(LuaError::RuntimeError(format!(
+                                    "vimcode.ui.open_view({name:?}): side {other:?} is for \
+                                     \"vsplit\", not \"split\" (expected \"above\" or \
+                                     \"below\")"
+                                )));
+                            }
+                            (SplitDirection::Vertical, Some(other @ ("above" | "below"))) => {
+                                return Err(LuaError::RuntimeError(format!(
+                                    "vimcode.ui.open_view({name:?}): side {other:?} is for \
+                                     \"split\", not \"vsplit\" (expected \"left\" or \
+                                     \"right\")"
+                                )));
+                            }
+                            (_, Some(other)) => {
+                                return Err(LuaError::RuntimeError(format!(
+                                    "vimcode.ui.open_view({name:?}): unsupported side \
+                                     {other:?} (expected \"above\", \"below\", \"left\" \
+                                     or \"right\")"
+                                )));
+                            }
+                        };
+                        live_engine("vimcode.ui.open_view", move |e| {
+                            let new_first = new_first.unwrap_or(match direction {
+                                SplitDirection::Horizontal => !e.settings.splitbelow,
+                                SplitDirection::Vertical => !e.settings.splitright,
+                            });
+                            e.open_plugin_view_split(&name, direction, new_first)
+                        })?
+                    }
+                    other => {
+                        return Err(LuaError::RuntimeError(format!(
+                            "vimcode.ui.open_view({name:?}): unsupported location {other:?} \
+                             (expected \"tab\", \"dock\", \"modal\", \"float\", \"split\" \
+                             or \"vsplit\")"
+                        )));
+                    }
+                };
                 if !opened {
                     return Err(LuaError::RuntimeError(
                         "vimcode.ui.open_view: name is not a registered view".to_string(),
                     ));
                 }
                 Ok(())
+            })?,
+        )?;
+
+        // vimcode.ui.close_view(name) -> bool. Closes every tab, split
+        // window, dock slot and modal currently showing a view opened via
+        // `vimcode.ui.open_view` — a form's Cancel button, or a successful
+        // submit that should dismiss its own dialog, has something to call.
+        // `false` when `name` was registered but not open anywhere; the
+        // editor's own "never close the very last window" guard
+        // (`Engine::close_window`) applies, so this can never quit vimcode.
+        // Errors if `name` is not a registered view, matching
+        // `vimcode.ui.open_view`'s "fail loudly at the Lua/Rust boundary"
+        // convention.
+        //
+        // Immediate ("live engine") API like `vimcode.ui.open_view`:
+        // closing a window/tab/dock is a structural engine mutation, not
+        // queued `PluginCallContext` output.
+        ui_tbl.set(
+            "close_view",
+            lua.create_function(|_, name: String| {
+                let closed =
+                    live_engine("vimcode.ui.close_view", move |e| e.close_plugin_view(&name))?;
+                closed.ok_or_else(|| {
+                    LuaError::RuntimeError(
+                        "vimcode.ui.close_view: name is not a registered view".to_string(),
+                    )
+                })
+            })?,
+        )?;
+
+        // vimcode.ui.toast{title=, body=, severity=} → integer toast id.
+        //
+        // Pushes a transient notification onto the same bottom-right toast
+        // stack GTK dialogs and the core engine already use (`push_toast`,
+        // painted via `render::build_toast_stack` and the `ToastOverlay` widget
+        // on both backends). `severity` is one of "info" (default), "success",
+        // "warning" or "error", matching `quadraui::ToastSeverity`.
+        //
+        // Immediate ("live engine") API like `vimcode.ui.open_view`: the toast
+        // is live as soon as the call returns, not queued `PluginCallContext`
+        // output — fire-and-forget notifications have no later apply phase to
+        // land in. The returned id feeds `vimcode.ui.dismiss` below.
+        ui_tbl.set(
+            "toast",
+            lua.create_function(|_, opts: LuaTable| {
+                let title: String = opts.get("title").unwrap_or_default();
+                let body: String = opts.get("body").unwrap_or_default();
+                let severity_str: String = opts
+                    .get::<_, Option<String>>("severity")?
+                    .unwrap_or_else(|| "info".to_string());
+                let severity = match severity_str.as_str() {
+                    "info" => quadraui::ToastSeverity::Info,
+                    "success" => quadraui::ToastSeverity::Success,
+                    "warning" => quadraui::ToastSeverity::Warning,
+                    "error" => quadraui::ToastSeverity::Error,
+                    other => {
+                        return Err(LuaError::RuntimeError(format!(
+                            "vimcode.ui.toast: unsupported severity {other:?} (expected \
+                             \"info\", \"success\", \"warning\" or \"error\")"
+                        )));
+                    }
+                };
+                let id = live_engine("vimcode.ui.toast", move |e| {
+                    e.push_toast(&title, &body, severity)
+                })?;
+                Ok(id)
+            })?,
+        )?;
+
+        // vimcode.ui.dismiss(id) → bool. Removes a toast pushed by
+        // `vimcode.ui.toast`/`vimcode.ui.progress` before its natural
+        // lifetime/finish. `false` if `id` was already gone.
+        ui_tbl.set(
+            "dismiss",
+            lua.create_function(|_, id: u64| {
+                live_engine("vimcode.ui.dismiss", move |e| e.dismiss_toast(id))
+            })?,
+        )?;
+
+        // vimcode.ui.progress{title=, label=, fraction=} → integer toast id.
+        // `body` is accepted as an alias for `label` (used only when
+        // `label` is absent), since both names show up in the wild for
+        // this field; `label` is the one documented in EXTENSIONS.md and
+        // matches `progress_update`'s third argument.
+        //
+        // A progress/spinner indicator for async work whose status outlives
+        // a single `vimcode.message` line — an HTTP request (`rest-client`),
+        // a SQL query (`sql-tool`). `fraction` is a 0..1 number for a
+        // determinate bar, or omitted/nil for an indeterminate "Working…"
+        // toast. `label` is optional detail text (e.g. a URL or query).
+        //
+        // Rendered as plain toast body text (a percentage + block-character
+        // bar, or "Working…"), so it reuses the toast pipeline every
+        // backend already paints — no new overlay primitive or per-backend
+        // paint path, and it degrades identically on TUI and GTK. Sticky:
+        // stays visible past the normal toast lifetime until
+        // `progress_update`/`progress_finish`/`dismiss` removes it.
+        ui_tbl.set(
+            "progress",
+            lua.create_function(|_, opts: LuaTable| {
+                let title: String = opts.get("title").unwrap_or_default();
+                let label: String = opts
+                    .get::<_, Option<String>>("label")?
+                    .or(opts.get::<_, Option<String>>("body")?)
+                    .unwrap_or_default();
+                let fraction: Option<f32> = opts.get::<_, Option<f32>>("fraction")?;
+                live_engine("vimcode.ui.progress", move |e| {
+                    e.push_progress_toast(&title, fraction, &label)
+                })
+            })?,
+        )?;
+
+        // vimcode.ui.progress_update(id, fraction?, label?) → bool. Redraws
+        // the bar/label of a toast started by `vimcode.ui.progress`.
+        // `fraction` omitted/nil keeps it indeterminate; `label` omitted/nil
+        // keeps whatever label was last set (only an explicit `""` clears
+        // it) — so bumping just the fraction doesn't wipe the label.
+        // `false` if `id` was already dismissed/finished.
+        ui_tbl.set(
+            "progress_update",
+            lua.create_function(
+                |_, (id, fraction, label): (u64, Option<f32>, Option<String>)| {
+                    live_engine("vimcode.ui.progress_update", move |e| {
+                        e.update_progress_toast(id, fraction, label.as_deref())
+                    })
+                },
+            )?,
+        )?;
+
+        // vimcode.ui.progress_finish(id) → bool. Removes the progress toast
+        // — the operation is done (or was cancelled). `false` if `id` was
+        // already gone.
+        ui_tbl.set(
+            "progress_finish",
+            lua.create_function(|_, id: u64| {
+                live_engine("vimcode.ui.progress_finish", move |e| e.dismiss_toast(id))
             })?,
         )?;
 
@@ -4822,6 +6490,54 @@ impl PluginManager {
             )?,
         )?;
 
+        // `vimcode.fs.write(path, content, opts)` / `vimcode.fs.read(path)`:
+        // synchronous whole-file write/read, the only way a sandboxed
+        // extension (no `io`/`os` in the mlua sandbox) can produce or
+        // consume a file on disk. Unlike `walk`/`grep` these return directly
+        // rather than taking callbacks — a single read/write is cheap enough
+        // not to need a background thread. Error-return style, not
+        // exceptions: `(true)` on success or `(nil, err_string)` on
+        // failure, mirroring how `vimcode.loop.spawn`'s exit is reported
+        // rather than raising an uncatchable Lua error. `path` expands a
+        // leading `~` and resolves anything still relative against the
+        // workspace root, exactly like `:w`/`:e` (see
+        // `Engine::resolve_path_arg`); missing parent directories are not
+        // created. `opts.append` (default false) appends instead of
+        // truncating. `content` is taken as a `LuaString` rather than a
+        // Rust `String` — a Lua string is a byte string, so a `String`
+        // parameter (which requires valid UTF-8) would make writing
+        // arbitrary binary/latin-1 content throw an mlua conversion error,
+        // contradicting the "never throws" contract above.
+        fs_tbl.set(
+            "write",
+            lua.create_function(
+                |_, (path, content, opts): (String, LuaString, Option<LuaTable>)| {
+                    let append = opts
+                        .and_then(|o| o.get::<_, bool>("append").ok())
+                        .unwrap_or(false);
+                    let content = content.as_bytes().to_vec();
+                    let result = live_engine("vimcode.fs.write", move |e| {
+                        e.plugin_api_fs_write(&path, &content, append)
+                    })?;
+                    Ok::<(Option<bool>, Option<String>), LuaError>(match result {
+                        Ok(()) => (Some(true), None),
+                        Err(e) => (None, Some(e)),
+                    })
+                },
+            )?,
+        )?;
+
+        fs_tbl.set(
+            "read",
+            lua.create_function(|_, path: String| {
+                let result = live_engine("vimcode.fs.read", move |e| e.plugin_api_fs_read(&path))?;
+                Ok::<(Option<String>, Option<String>), LuaError>(match result {
+                    Ok(text) => (Some(text), None),
+                    Err(e) => (None, Some(e)),
+                })
+            })?,
+        )?;
+
         vimcode.set("fs", fs_tbl)?;
 
         // ── vimcode.editor subtable ────────────────────────────────────────
@@ -5078,6 +6794,115 @@ impl PluginManager {
             })?,
         )?;
 
+        // vimcode.window.focus(win) → bool. Makes `win` the focused window,
+        // switching tabs/editor groups as needed — the cross-group twin of
+        // `vimcode.window.current()`.
+        window.set(
+            "focus",
+            lua.create_function(|_, win: i64| {
+                live_engine("vimcode.window.focus", move |e| e.plugin_api_win_focus(win))
+            })?,
+        )?;
+
+        // vimcode.window.split(win, opts) → new window handle (0 if `win`
+        // is invalid). opts: { direction = "split"|"vsplit" (default
+        // "split"), side = "above"/"below" for "split", "left"/"right" for
+        // "vsplit" }, mirroring `vimcode.ui.open_view`'s split vocabulary —
+        // "split" is vim's horizontal/top-bottom split, "vsplit" its
+        // vertical/left-right one. Omitting `side` falls back to
+        // `splitbelow`/`splitright`, like `<C-w>s`/`<C-w>v`. A `side` from
+        // the wrong axis is a Lua error rather than a silent no-op.
+        window.set(
+            "split",
+            lua.create_function(|_, (win, opts): (i64, Option<LuaTable>)| {
+                let dir_str: String = opts
+                    .as_ref()
+                    .and_then(|t| t.get::<_, String>("direction").ok())
+                    .unwrap_or_else(|| "split".to_string());
+                let direction = match dir_str.as_str() {
+                    "split" => SplitDirection::Horizontal,
+                    "vsplit" => SplitDirection::Vertical,
+                    other => {
+                        return Err(LuaError::RuntimeError(format!(
+                            "vimcode.window.split: unsupported direction {other:?} \
+                             (expected \"split\" or \"vsplit\")"
+                        )));
+                    }
+                };
+                let side: Option<String> =
+                    opts.as_ref().and_then(|t| t.get::<_, String>("side").ok());
+                let new_first = match (direction, side.as_deref()) {
+                    (_, None) => None,
+                    (SplitDirection::Horizontal, Some("above")) => Some(true),
+                    (SplitDirection::Horizontal, Some("below")) => Some(false),
+                    (SplitDirection::Vertical, Some("left")) => Some(true),
+                    (SplitDirection::Vertical, Some("right")) => Some(false),
+                    (SplitDirection::Horizontal, Some(other @ ("left" | "right"))) => {
+                        return Err(LuaError::RuntimeError(format!(
+                            "vimcode.window.split: side {other:?} is for \"vsplit\", not \
+                             \"split\" (expected \"above\" or \"below\")"
+                        )));
+                    }
+                    (SplitDirection::Vertical, Some(other @ ("above" | "below"))) => {
+                        return Err(LuaError::RuntimeError(format!(
+                            "vimcode.window.split: side {other:?} is for \"split\", not \
+                             \"vsplit\" (expected \"left\" or \"right\")"
+                        )));
+                    }
+                    (_, Some(other)) => {
+                        return Err(LuaError::RuntimeError(format!(
+                            "vimcode.window.split: unsupported side {other:?} (expected \
+                             \"above\", \"below\", \"left\" or \"right\")"
+                        )));
+                    }
+                };
+                live_engine("vimcode.window.split", move |e| {
+                    let new_first = new_first.unwrap_or(match direction {
+                        SplitDirection::Horizontal => !e.settings.splitbelow,
+                        SplitDirection::Vertical => !e.settings.splitright,
+                    });
+                    e.plugin_api_win_split(win, direction, new_first)
+                        .unwrap_or(0)
+                })
+            })?,
+        )?;
+
+        // vimcode.window.close(win) → bool. False if `win` is invalid or is
+        // the last window in the editor.
+        window.set(
+            "close",
+            lua.create_function(|_, win: i64| {
+                live_engine("vimcode.window.close", move |e| e.plugin_api_win_close(win))
+            })?,
+        )?;
+
+        // vimcode.window.move_to_group(win, direction) → bool. Moves `win`
+        // into a brand-new editor group at `direction`'s edge of the
+        // window-group layout — the plugin-facing twin of
+        // `<C-w>H`/`<C-w>J`/`<C-w>K`/`<C-w>L`. `direction` is one of
+        // "left"/"down"/"up"/"right". False if `win` is invalid, `direction`
+        // is unsupported, or `win` was the last window overall.
+        window.set(
+            "move_to_group",
+            lua.create_function(|_, (win, direction): (i64, String)| {
+                let (split_dir, forward) = match direction.as_str() {
+                    "left" => (SplitDirection::Vertical, false),
+                    "right" => (SplitDirection::Vertical, true),
+                    "up" => (SplitDirection::Horizontal, false),
+                    "down" => (SplitDirection::Horizontal, true),
+                    other => {
+                        return Err(LuaError::RuntimeError(format!(
+                            "vimcode.window.move_to_group: unsupported direction {other:?} \
+                             (expected \"left\", \"right\", \"up\" or \"down\")"
+                        )));
+                    }
+                };
+                live_engine("vimcode.window.move_to_group", move |e| {
+                    e.plugin_api_win_move_to_group(win, split_dir, forward)
+                })
+            })?,
+        )?;
+
         vimcode.set("window", window)?;
 
         // ── vimcode.decor (Native API P5) ─────────────────────────────────
@@ -5087,6 +6912,12 @@ impl PluginManager {
         Self::setup_syntax_api(lua, vimcode)?;
         Self::setup_undo_api(lua, vimcode)?;
         Self::setup_diagnostics_api(lua, vimcode)?;
+
+        // ── vimcode.platform (quadraui PlatformServices exposure) ─────────
+        Self::setup_platform_api(lua, vimcode)?;
+
+        // ── vimcode.backend (quadraui BackendCaps exposure) ────────────────
+        Self::setup_backend_api(lua, vimcode)?;
 
         Ok(())
     }
@@ -5386,6 +7217,220 @@ impl PluginManager {
         )?;
 
         vimcode.set("diagnostics", diagnostics)?;
+        Ok(())
+    }
+
+    /// Install `vimcode.platform.*`: the quadraui `PlatformServices` surface
+    /// (clipboard, file/folder dialogs, URL/path opening, desktop
+    /// notifications, and capability queries) exposed to extensions so a
+    /// plugin can ask the host to do these things without knowing which
+    /// backend is running. Dialogs and notifications are queued as
+    /// [`crate::core::engine::PendingPlatformAction`]s and resolved on the
+    /// next tick by `run_pending_platform_action` (`render/menu_and_chrome_routing.rs`);
+    /// everything else here is immediate.
+    fn setup_platform_api(lua: &Lua, vimcode: &LuaTable) -> LuaResult<()> {
+        let platform = lua.create_table()?;
+
+        // vimcode.platform.has(capability: string) → bool. `capability` is
+        // one of `quadraui::BackendCaps::vocabulary()`'s names (e.g.
+        // `"file_dialogs"`, `"notifications"`, `"native_menu"`) plus the
+        // vimcode-only `"clipboard"`, which `BackendCaps` doesn't track
+        // itself since it's wired per-backend onto `Engine` rather than
+        // being a static per-backend fact. `vocabulary()` is every bool
+        // *capability* field, not every `BackendCaps` field: `color_depth`/
+        // `kitty_keyboard`/`sgr_pixel_mouse` are runtime-detected terminal
+        // properties rather than "does this backend implement X" flags, and
+        // are deliberately excluded (see quadraui's `BackendCaps::ALL_NAMES`
+        // doc comment).
+        platform.set(
+            "has",
+            lua.create_function(|_, capability: String| {
+                live_engine("vimcode.platform.has", move |e| {
+                    if capability == "clipboard" {
+                        e.clipboard_read.is_some() && e.clipboard_write.is_some()
+                    } else {
+                        e.backend_caps.has(&capability)
+                    }
+                })
+            })?,
+        )?;
+
+        // vimcode.platform.clipboard_read() → string or nil. `nil` when no
+        // clipboard is wired (headless backend) or the read failed.
+        platform.set(
+            "clipboard_read",
+            lua.create_function(|_, ()| {
+                live_engine("vimcode.platform.clipboard_read", |e| {
+                    e.clipboard_read.as_ref().and_then(|cb| cb().ok())
+                })
+            })?,
+        )?;
+
+        // vimcode.platform.clipboard_write(text) → true/false. `false` when
+        // no clipboard is wired or the write failed.
+        platform.set(
+            "clipboard_write",
+            lua.create_function(|_, text: String| {
+                live_engine("vimcode.platform.clipboard_write", move |e| {
+                    e.clipboard_write
+                        .as_ref()
+                        .map(|cb| cb(&text).is_ok())
+                        .unwrap_or(false)
+                })
+            })?,
+        )?;
+
+        // vimcode.platform.reveal_in_file_manager(path) — opens the host
+        // file manager with `path` selected. A no-op on backends without
+        // `native_dialogs`/a desktop shell (queued regardless; the runner
+        // drops it silently rather than erroring plugin code for an absent
+        // capability).
+        platform.set(
+            "reveal_in_file_manager",
+            lua.create_function(|_, path: String| {
+                live_engine("vimcode.platform.reveal_in_file_manager", move |e| {
+                    e.reveal_in_file_manager(&PathBuf::from(path));
+                })
+            })?,
+        )?;
+
+        // vimcode.platform.open_path(path) — opens `path` with the host's
+        // default application for its type.
+        platform.set(
+            "open_path",
+            lua.create_function(|_, path: String| {
+                live_engine("vimcode.platform.open_path", move |e| {
+                    e.open_path(&PathBuf::from(path));
+                })
+            })?,
+        )?;
+
+        // vimcode.platform.open_url(url) — opens `url` in the host's default
+        // browser. Silently dropped for a scheme `is_safe_url` rejects
+        // (anything but `http://`, `https://`, or `command:`).
+        platform.set(
+            "open_url",
+            lua.create_function(|_, url: String| {
+                live_engine("vimcode.platform.open_url", move |e| {
+                    e.open_url(&url);
+                })
+            })?,
+        )?;
+
+        // vimcode.platform.send_notification(title, body, urgent?) — posts a
+        // desktop notification via `Engine::send_notification`, which queues
+        // a `PendingPlatformAction::Notify` drained unconditionally by
+        // `run_pending_platform_action` — no capability gate here; a backend
+        // with no real notification surface just has nowhere for the OS
+        // layer to show it.
+        platform.set(
+            "send_notification",
+            lua.create_function(|_, (title, body, urgent): (String, String, Option<bool>)| {
+                live_engine("vimcode.platform.send_notification", move |e| {
+                    e.send_notification(title, body, urgent.unwrap_or(false));
+                })
+            })?,
+        )?;
+
+        // vimcode.platform.show_open_dialog/show_save_dialog/show_folder_dialog(
+        //   opts, callback)
+        // `opts` is `{title=, initial_dir=, initial_filename=,
+        // filters={ {name=, patterns={"txt","md"}}, ... } }`, all optional.
+        // `callback(path)` fires once the dialog resolves, with `path` as a
+        // string or `nil` if the user cancelled. `show_open_dialog`/
+        // `show_save_dialog` always call the backend's real dialog (on TUI,
+        // the in-canvas `FilePickerController`); `show_folder_dialog` falls
+        // back to `nil` on a backend without `folder_dialogs` — see
+        // `run_pending_plugin_dialog`'s doc comment.
+        for (name, kind) in [
+            ("show_open_dialog", PluginDialogKind::Open),
+            ("show_save_dialog", PluginDialogKind::Save),
+            ("show_folder_dialog", PluginDialogKind::Folder),
+        ] {
+            platform.set(
+                name,
+                lua.create_function(move |lua, (opts, cb): (Option<LuaTable>, LuaFunction)| {
+                    let mut title = None;
+                    let mut initial_dir = None;
+                    let mut initial_filename = None;
+                    let mut filters: Vec<(String, Vec<String>)> = Vec::new();
+                    if let Some(ref o) = opts {
+                        if let Ok(t) = o.get::<_, String>("title") {
+                            if !t.is_empty() {
+                                title = Some(t);
+                            }
+                        }
+                        if let Ok(d) = o.get::<_, String>("initial_dir") {
+                            if !d.is_empty() {
+                                initial_dir = Some(PathBuf::from(d));
+                            }
+                        }
+                        if let Ok(f) = o.get::<_, String>("initial_filename") {
+                            if !f.is_empty() {
+                                initial_filename = Some(f);
+                            }
+                        }
+                        if let Ok(list) = o.get::<_, LuaTable>("filters") {
+                            for row in list.sequence_values::<LuaTable>().flatten() {
+                                let fname: String = row.get("name").unwrap_or_default();
+                                let patterns: Vec<String> = row.get("patterns").unwrap_or_default();
+                                filters.push((fname, patterns));
+                            }
+                        }
+                    }
+                    let key = lua.create_registry_value(cb)?;
+                    live_engine("vimcode.platform.show_dialog", move |e| {
+                        e.plugin_api_show_dialog(
+                            kind,
+                            title,
+                            initial_dir,
+                            initial_filename,
+                            filters,
+                            key,
+                        )
+                    })
+                })?,
+            )?;
+        }
+
+        vimcode.set("platform", platform)?;
+        Ok(())
+    }
+
+    /// Install `vimcode.backend.caps()`: the live `quadraui::BackendCaps`
+    /// table as a whole, one entry per `BackendCaps::vocabulary()` name
+    /// (`"mouse"`, `"native_menu"`, `"file_dialogs"`, `"folder_dialogs"`,
+    /// `"notifications"`, `"window_chrome"`, `"drag"`, `"text_selection"`,
+    /// ...) mapped to its bool. An extension that needs to degrade several
+    /// features at once (e.g. hide a drag-to-reorder affordance *and* a
+    /// context-menu hint) reads the whole table in one call instead of one
+    /// `vimcode.platform.has(name)` round trip per flag; both read the same
+    /// `Engine::backend_caps` cached at startup (`app/shell.rs`), so they
+    /// can never disagree. Excludes `color_depth`/`kitty_keyboard`/
+    /// `sgr_pixel_mouse` — runtime-detected terminal properties, not "does
+    /// this backend implement surface X" facts — the same exclusion
+    /// `vimcode.platform.has` makes.
+    fn setup_backend_api(lua: &Lua, vimcode: &LuaTable) -> LuaResult<()> {
+        let backend = lua.create_table()?;
+
+        backend.set(
+            "caps",
+            lua.create_function(|lua, ()| {
+                let flags = live_engine("vimcode.backend.caps", |e| {
+                    quadraui::BackendCaps::vocabulary()
+                        .into_iter()
+                        .map(|name| (name, e.backend_caps.has(name)))
+                        .collect::<Vec<_>>()
+                })?;
+                let out = lua.create_table()?;
+                for (name, has) in flags {
+                    out.set(name, has)?;
+                }
+                Ok(out)
+            })?,
+        )?;
+
+        vimcode.set("backend", backend)?;
         Ok(())
     }
 }
@@ -5768,6 +7813,27 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_false_view_has_no_activity_bar_panel_but_still_opens() {
+        let pm = pm_with_view(
+            "no_sidebar",
+            r#"
+            vimcode.ui.register_view("vext", {
+                title = "V Ext",
+                icon = "V",
+                sidebar = false,
+                render = function() return { fields = {} } end,
+            })
+            "#,
+        );
+        // Still a valid `open_view` target...
+        assert!(pm.is_view("vext"));
+        assert_eq!(pm.view_names(), vec!["vext".to_string()]);
+        assert_eq!(pm.view_title("vext"), Some("V Ext"));
+        // ...but `sidebar = false` means no activity-bar panel at all.
+        assert!(pm.panels.get("vext").is_none());
+    }
+
+    #[test]
     fn render_callback_returns_the_declared_tree() {
         use crate::core::plugin_ui::{ViewFieldKind, VIEW_SCHEMA_VERSION};
         let pm = pm_with_view(
@@ -5809,7 +7875,42 @@ mod tests {
                 selected: 1,
             }
         );
-        assert_eq!(view.fields[3].kind, ViewFieldKind::Button);
+        assert_eq!(view.fields[3].kind, ViewFieldKind::plain_button());
+    }
+
+    #[test]
+    fn combo_box_field_parses_options_value_and_placeholder() {
+        use crate::core::plugin_ui::ViewFieldKind;
+        let pm = pm_with_view(
+            "combo",
+            r#"
+            vimcode.ui.register_view("vext", {
+                render = function()
+                    return {
+                        fields = {
+                            { type = "combo_box", id = "fruit",
+                              options = {"Apple", "Apricot", "Banana"},
+                              value = "Ap", placeholder = "Pick a fruit" },
+                        },
+                    }
+                end,
+            })
+            "#,
+        );
+        let (_ctx, view) = pm.render_view("vext", PluginCallContext::default());
+        let view = view.expect("render must succeed");
+        assert_eq!(
+            view.fields[0].kind,
+            ViewFieldKind::ComboBox {
+                options: vec![
+                    "Apple".to_string(),
+                    "Apricot".to_string(),
+                    "Banana".to_string()
+                ],
+                value: "Ap".to_string(),
+                placeholder: "Pick a fruit".to_string(),
+            }
+        );
     }
 
     #[test]
@@ -5832,7 +7933,566 @@ mod tests {
         );
     }
 
-    // ── `kind = "list"/"tree"/"table"/"text_view"` view bodies ────
+    #[test]
+    fn a_button_field_parses_variant_icon_and_tooltip_through_lua() {
+        use crate::core::plugin_ui::{ViewButtonVariant, ViewFieldKind};
+        let pm = pm_with_view(
+            "button_style",
+            r#"
+            vimcode.ui.register_view("vext", {
+                render = function()
+                    return { fields = { {
+                        type = "button", id = "del", label = "Delete",
+                        variant = "danger", icon = "trash", tooltip = "Remove it",
+                    } } }
+                end,
+            })
+            "#,
+        );
+        let (_ctx, view) = pm.render_view("vext", PluginCallContext::default());
+        let view = view.expect("render must succeed");
+        assert_eq!(
+            view.fields[0].kind,
+            ViewFieldKind::Button {
+                variant: Some(ViewButtonVariant::Danger),
+                icon: Some("trash".to_string()),
+                tooltip: Some("Remove it".to_string()),
+            }
+        );
+    }
+
+    #[test]
+    fn an_unknown_button_variant_is_an_error_naming_the_key() {
+        let pm = pm_with_view(
+            "bad_variant",
+            r#"
+            vimcode.ui.register_view("vext", {
+                render = function()
+                    return { fields = {
+                        { type = "button", id = "go", label = "Go", variant = "huge" },
+                    } }
+                end,
+            })
+            "#,
+        );
+        let (_ctx, view) = pm.render_view("vext", PluginCallContext::default());
+        let err = view.expect_err("an unrecognised variant must not be silently accepted");
+        assert!(
+            err.contains("variant") && err.contains("huge"),
+            "the error must name the offending key and value: {err}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_codicon_name_is_an_error_naming_the_key() {
+        let pm = pm_with_view(
+            "bad_icon",
+            r#"
+            vimcode.ui.register_view("vext", {
+                render = function()
+                    return { fields = {
+                        { type = "button", id = "go", label = "Go", icon = "not-a-real-icon" },
+                    } }
+                end,
+            })
+            "#,
+        );
+        let (_ctx, view) = pm.render_view("vext", PluginCallContext::default());
+        let err = view.expect_err("an unrecognised codicon name must not be silently accepted");
+        assert!(
+            err.contains("icon") && err.contains("not-a-real-icon"),
+            "the error must name the offending key and value: {err}"
+        );
+    }
+
+    // ── Form layout knobs (`label_position`/`label_align`/`label_width`/
+    // `control_width`/`min_control_width`) ──────────────────────────────
+
+    #[test]
+    fn form_wide_layout_knobs_round_trip_into_the_view() {
+        use crate::core::plugin_ui::{ViewControlWidth, ViewLabelAlign, ViewLabelPosition};
+        let pm = pm_with_view(
+            "layout_knobs",
+            r#"
+            vimcode.ui.register_view("vext", {
+                render = function()
+                    return {
+                        label_position = "top",
+                        label_align = "end",
+                        label_width = 12,
+                        control_width = { fixed = 40 },
+                        min_control_width = 20,
+                        fields = {
+                            { type = "text", id = "name", label = "Name" },
+                        },
+                    }
+                end,
+            })
+            "#,
+        );
+        let (_ctx, view) = pm.render_view("vext", PluginCallContext::default());
+        let view = view.expect("render must succeed");
+        assert_eq!(view.label_position, Some(ViewLabelPosition::Top));
+        assert_eq!(view.label_align, Some(ViewLabelAlign::End));
+        assert_eq!(view.label_width, Some(12.0));
+        assert_eq!(view.control_width, Some(ViewControlWidth::Fixed(40.0)));
+        assert_eq!(view.min_control_width, Some(20.0));
+    }
+
+    #[test]
+    fn control_width_accepts_fill_and_content_string_tags() {
+        use crate::core::plugin_ui::ViewControlWidth;
+        let pm = pm_with_view(
+            "control_width_tags",
+            r#"
+            vimcode.ui.register_view("vext", {
+                render = function()
+                    return {
+                        control_width = "content",
+                        fields = {
+                            { type = "text", id = "a", control_width = "fill" },
+                        },
+                    }
+                end,
+            })
+            "#,
+        );
+        let (_ctx, view) = pm.render_view("vext", PluginCallContext::default());
+        let view = view.expect("render must succeed");
+        assert_eq!(view.control_width, Some(ViewControlWidth::Content));
+        assert_eq!(view.fields[0].control_width, Some(ViewControlWidth::Fill));
+    }
+
+    #[test]
+    fn a_field_level_layout_knob_overrides_the_form_wide_default() {
+        use crate::core::plugin_ui::ViewLabelPosition;
+        let pm = pm_with_view(
+            "field_override",
+            r#"
+            vimcode.ui.register_view("vext", {
+                render = function()
+                    return {
+                        label_position = "left",
+                        fields = {
+                            { type = "text", id = "name", label = "Name",
+                              label_position = "top" },
+                            { type = "text", id = "email", label = "Email" },
+                        },
+                    }
+                end,
+            })
+            "#,
+        );
+        let (_ctx, view) = pm.render_view("vext", PluginCallContext::default());
+        let view = view.expect("render must succeed");
+        assert_eq!(view.label_position, Some(ViewLabelPosition::Left));
+        assert_eq!(view.fields[0].label_position, Some(ViewLabelPosition::Top));
+        assert_eq!(view.fields[1].label_position, None);
+    }
+
+    #[test]
+    fn absent_layout_knobs_keep_todays_behaviour_as_none() {
+        let pm = pm_with_view(
+            "no_layout_knobs",
+            r#"
+            vimcode.ui.register_view("vext", {
+                render = function()
+                    return { fields = { { type = "text", id = "a" } } }
+                end,
+            })
+            "#,
+        );
+        let (_ctx, view) = pm.render_view("vext", PluginCallContext::default());
+        let view = view.expect("render must succeed");
+        assert_eq!(view.label_position, None);
+        assert_eq!(view.label_align, None);
+        assert_eq!(view.label_width, None);
+        assert_eq!(view.control_width, None);
+        assert_eq!(view.min_control_width, None);
+        assert_eq!(view.fields[0].label_position, None);
+        assert_eq!(view.fields[0].control_width, None);
+    }
+
+    #[test]
+    fn an_unknown_label_position_is_an_error_naming_the_key() {
+        let pm = pm_with_view(
+            "bad_label_position",
+            r#"
+            vimcode.ui.register_view("vext", {
+                render = function()
+                    return { label_position = "sideways", fields = {} }
+                end,
+            })
+            "#,
+        );
+        let (_ctx, view) = pm.render_view("vext", PluginCallContext::default());
+        let err = view.expect_err("an unrecognised label_position must not be silently accepted");
+        assert!(
+            err.contains("label_position") && err.contains("sideways"),
+            "the error must name the offending key and value: {err}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_label_align_is_an_error_naming_the_key() {
+        let pm = pm_with_view(
+            "bad_label_align",
+            r#"
+            vimcode.ui.register_view("vext", {
+                render = function()
+                    return { label_align = "middle", fields = {} }
+                end,
+            })
+            "#,
+        );
+        let (_ctx, view) = pm.render_view("vext", PluginCallContext::default());
+        let err = view.expect_err("an unrecognised label_align must not be silently accepted");
+        assert!(
+            err.contains("label_align") && err.contains("middle"),
+            "the error must name the offending key and value: {err}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_control_width_string_is_an_error_naming_the_key() {
+        let pm = pm_with_view(
+            "bad_control_width_string",
+            r#"
+            vimcode.ui.register_view("vext", {
+                render = function()
+                    return { control_width = "huge", fields = {} }
+                end,
+            })
+            "#,
+        );
+        let (_ctx, view) = pm.render_view("vext", PluginCallContext::default());
+        let err = view.expect_err("an unrecognised control_width must not be silently accepted");
+        assert!(
+            err.contains("control_width") && err.contains("huge"),
+            "the error must name the offending key and value: {err}"
+        );
+    }
+
+    #[test]
+    fn a_control_width_table_missing_fixed_is_an_error() {
+        let pm = pm_with_view(
+            "bad_control_width_table",
+            r#"
+            vimcode.ui.register_view("vext", {
+                render = function()
+                    return { control_width = { not_fixed = 10 }, fields = {} }
+                end,
+            })
+            "#,
+        );
+        let (_ctx, view) = pm.render_view("vext", PluginCallContext::default());
+        let err = view.expect_err("a control_width table missing `fixed` must not parse");
+        assert!(
+            err.contains("control_width") && err.contains("fixed"),
+            "the error must name the offending key: {err}"
+        );
+    }
+
+    #[test]
+    fn a_single_character_toolbar_icon_is_accepted_as_a_legacy_literal_glyph() {
+        // A toolbar `icon` declared before this vocabulary existed is a
+        // single literal glyph (e.g. `"⟳"`), painted verbatim — not a
+        // codicon name. Validating it against the codicon table would be a
+        // compat break for every existing plugin using that shape.
+        let pm = pm_with_view(
+            "legacy_toolbar_icon",
+            r#"
+            vimcode.ui.register_view("vext", {
+                render = function()
+                    return { fields = {
+                        { type = "toolbar", id = "tbr", label = "Tools",
+                          buttons = { { id = "go", label = "Go", icon = "⟳" } } },
+                    } }
+                end,
+            })
+            "#,
+        );
+        let (_ctx, view) = pm.render_view("vext", PluginCallContext::default());
+        let view = view.expect("a single-character icon must parse without a codicon lookup");
+        match &view.fields[0].kind {
+            crate::core::plugin_ui::ViewFieldKind::Toolbar { buttons } => {
+                assert_eq!(buttons[0].icon.as_deref(), Some("⟳"));
+            }
+            other => panic!("expected a toolbar field, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn buttons_row_items_and_toolbar_buttons_parse_variant_icon_and_tooltip() {
+        use crate::core::plugin_ui::{ViewButton, ViewButtonVariant, ViewFieldKind};
+        let pm = pm_with_view(
+            "buttons_and_toolbar_style",
+            r#"
+            vimcode.ui.register_view("vext", {
+                render = function()
+                    return { fields = {
+                        { type = "buttons", id = "row", buttons = {
+                            { id = "del", label = "Delete", variant = "danger",
+                              icon = "trash", tooltip = "Remove" },
+                        } },
+                        { type = "toolbar", id = "bar", buttons = {
+                            { id = "save", label = "Save", variant = "primary",
+                              icon = "save", tooltip = "Save file" },
+                        } },
+                    } }
+                end,
+            })
+            "#,
+        );
+        let (_ctx, view) = pm.render_view("vext", PluginCallContext::default());
+        let view = view.expect("render must succeed");
+        assert_eq!(
+            view.fields[0].kind,
+            ViewFieldKind::Buttons {
+                buttons: vec![ViewButton {
+                    id: "del".to_string(),
+                    label: "Delete".to_string(),
+                    disabled: false,
+                    variant: Some(ViewButtonVariant::Danger),
+                    icon: Some("trash".to_string()),
+                    tooltip: Some("Remove".to_string()),
+                }],
+            }
+        );
+        match &view.fields[1].kind {
+            ViewFieldKind::Toolbar { buttons } => {
+                assert_eq!(buttons[0].id, "save");
+                assert_eq!(buttons[0].variant, Some(ViewButtonVariant::Primary));
+                assert_eq!(buttons[0].icon.as_deref(), Some("save"));
+                assert_eq!(buttons[0].tooltip.as_deref(), Some("Save file"));
+            }
+            other => panic!("expected Toolbar, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_slider_field_parses_value_min_max_step_through_lua() {
+        use crate::core::plugin_ui::ViewFieldKind;
+        let pm = pm_with_view(
+            "slider_ok",
+            r#"
+            vimcode.ui.register_view("vext", {
+                render = function()
+                    return {
+                        fields = {
+                            { type = "slider", id = "vol", value = 6.0, min = 0.0, max = 10.0, step = 3.0 },
+                        },
+                    }
+                end,
+            })
+            "#,
+        );
+        let (_ctx, view) = pm.render_view("vext", PluginCallContext::default());
+        let view = view.expect("render must succeed");
+        assert_eq!(
+            view.fields[0].kind,
+            ViewFieldKind::Slider {
+                value: 6.0,
+                min: 0.0,
+                max: 10.0,
+                step: 3.0,
+            }
+        );
+    }
+
+    #[test]
+    fn a_slider_field_missing_max_is_an_error_not_a_silent_default() {
+        let pm = pm_with_view(
+            "slider_missing_max",
+            r#"
+            vimcode.ui.register_view("vext", {
+                render = function()
+                    return {
+                        fields = {
+                            { type = "slider", id = "vol", value = 6.0, min = 0.0 },
+                        },
+                    }
+                end,
+            })
+            "#,
+        );
+        let (_ctx, view) = pm.render_view("vext", PluginCallContext::default());
+        let err = view.expect_err("a missing `max` must not silently snap the field's range");
+        assert!(
+            err.contains("max"),
+            "the error must name the missing field: {err}"
+        );
+    }
+
+    #[test]
+    fn a_number_input_field_parses_value_min_max_step_through_lua() {
+        use crate::core::plugin_ui::ViewFieldKind;
+        let pm = pm_with_view(
+            "number_input_ok",
+            r#"
+            vimcode.ui.register_view("vext", {
+                render = function()
+                    return {
+                        fields = {
+                            { type = "number_input", id = "vol", value = 6.0, min = 0.0, max = 10.0, step = 3.0 },
+                        },
+                    }
+                end,
+            })
+            "#,
+        );
+        let (_ctx, view) = pm.render_view("vext", PluginCallContext::default());
+        let view = view.expect("render must succeed");
+        assert_eq!(
+            view.fields[0].kind,
+            ViewFieldKind::NumberInput {
+                value: 6.0,
+                min: 0.0,
+                max: 10.0,
+                step: 3.0,
+            }
+        );
+    }
+
+    #[test]
+    fn a_number_input_field_missing_max_is_an_error_not_a_silent_default() {
+        let pm = pm_with_view(
+            "number_input_missing_max",
+            r#"
+            vimcode.ui.register_view("vext", {
+                render = function()
+                    return {
+                        fields = {
+                            { type = "number_input", id = "vol", value = 6.0, min = 0.0 },
+                        },
+                    }
+                end,
+            })
+            "#,
+        );
+        let (_ctx, view) = pm.render_view("vext", PluginCallContext::default());
+        let err = view.expect_err("a missing `max` must not silently snap the field's range");
+        assert!(
+            err.contains("max"),
+            "the error must name the missing field: {err}"
+        );
+    }
+
+    #[test]
+    fn a_number_input_field_defaults_step_to_one() {
+        use crate::core::plugin_ui::ViewFieldKind;
+        let pm = pm_with_view(
+            "number_input_default_step",
+            r#"
+            vimcode.ui.register_view("vext", {
+                render = function()
+                    return {
+                        fields = {
+                            { type = "number_input", id = "vol", value = 6.0, min = 0.0, max = 10.0 },
+                        },
+                    }
+                end,
+            })
+            "#,
+        );
+        let (_ctx, view) = pm.render_view("vext", PluginCallContext::default());
+        let view = view.expect("render must succeed");
+        assert_eq!(
+            view.fields[0].kind,
+            ViewFieldKind::NumberInput {
+                value: 6.0,
+                min: 0.0,
+                max: 10.0,
+                step: 1.0,
+            }
+        );
+    }
+
+    #[test]
+    fn a_section_field_parses_collapsible_and_collapsed_through_lua() {
+        use crate::core::plugin_ui::ViewFieldKind;
+        let pm = pm_with_view(
+            "section_ok",
+            r#"
+            vimcode.ui.register_view("vext", {
+                render = function()
+                    return {
+                        fields = {
+                            { type = "section", id = "adv", label = "Advanced",
+                              collapsible = true, collapsed = true },
+                        },
+                    }
+                end,
+            })
+            "#,
+        );
+        let (_ctx, view) = pm.render_view("vext", PluginCallContext::default());
+        let view = view.expect("render must succeed");
+        assert_eq!(
+            view.fields[0].kind,
+            ViewFieldKind::Section {
+                collapsible: true,
+                collapsed: true,
+            }
+        );
+    }
+
+    #[test]
+    fn a_section_field_defaults_to_collapsible_and_expanded() {
+        use crate::core::plugin_ui::ViewFieldKind;
+        let pm = pm_with_view(
+            "section_defaults",
+            r#"
+            vimcode.ui.register_view("vext", {
+                render = function()
+                    return { fields = { { type = "section", id = "g", label = "Group" } } }
+                end,
+            })
+            "#,
+        );
+        let (_ctx, view) = pm.render_view("vext", PluginCallContext::default());
+        let view = view.expect("render must succeed");
+        assert_eq!(
+            view.fields[0].kind,
+            ViewFieldKind::Section {
+                collapsible: true,
+                collapsed: false,
+            }
+        );
+    }
+
+    #[test]
+    fn section_toggled_event_carries_collapsed_to_lua() {
+        use crate::core::plugin_ui::{PluginViewEvent, ViewEventKind};
+        let pm = pm_with_view(
+            "section_event",
+            r#"
+            local last = "none"
+            vimcode.ui.register_view("vext", {
+                render = function() return { fields = {} } end,
+                on_event = function(ctx, event)
+                    last = event.kind .. "/" .. tostring(event.collapsed)
+                end,
+            })
+            vimcode.command("Last", function() vimcode.message(last) end)
+            "#,
+        );
+        let ctx = pm.call_view_event(
+            &PluginViewEvent {
+                view: "vext".to_string(),
+                widget_id: "adv".to_string(),
+                kind: ViewEventKind::SectionToggled { collapsed: true },
+            },
+            PluginCallContext::default(),
+        );
+        assert!(ctx.message.is_none());
+        let (found, ctx) = pm.call_command("Last", "", PluginCallContext::default());
+        assert!(found);
+        assert_eq!(ctx.message.as_deref(), Some("SectionToggled/true"));
+    }
+
+    // ── `kind = "list"/"tree"/"table"/"text_view"/"chart"/"message_list"/
+    // "image"` view bodies ────
 
     #[test]
     fn a_list_body_parses_its_items() {
@@ -5866,6 +8526,56 @@ mod tests {
             }
             other => panic!("expected List, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_list_item_icon_parses_and_an_unknown_name_is_an_error() {
+        use crate::core::plugin_ui::ViewBody;
+        let pm = pm_with_view(
+            "list-icon",
+            r#"
+            vimcode.ui.register_view("vext", {
+                render = function()
+                    return {
+                        kind = "list",
+                        items = {
+                            { id = "r1", text = "main.rs", icon = "file" },
+                            { id = "r2", text = "no icon" },
+                        },
+                    }
+                end,
+            })
+            "#,
+        );
+        let (_ctx, view) = pm.render_view("vext", PluginCallContext::default());
+        let view = view.expect("render must succeed");
+        match view.body.expect("list body") {
+            ViewBody::List { items, .. } => {
+                assert_eq!(items[0].icon.as_deref(), Some("file"));
+                assert_eq!(items[1].icon, None);
+            }
+            other => panic!("expected List, got {other:?}"),
+        }
+
+        let pm = pm_with_view(
+            "list-bad-icon",
+            r#"
+            vimcode.ui.register_view("vext", {
+                render = function()
+                    return {
+                        kind = "list",
+                        items = { { id = "r1", text = "x", icon = "not-a-real-icon" } },
+                    }
+                end,
+            })
+            "#,
+        );
+        let (_ctx, view) = pm.render_view("vext", PluginCallContext::default());
+        let err = view.expect_err("an unrecognised list item icon must not be silently accepted");
+        assert!(
+            err.contains("icon") && err.contains("not-a-real-icon"),
+            "the error must name the offending key and value: {err}"
+        );
     }
 
     #[test]
@@ -5937,6 +8647,58 @@ mod tests {
     }
 
     #[test]
+    fn a_tree_node_icon_and_badge_parse_and_an_unknown_icon_is_an_error() {
+        use crate::core::plugin_ui::ViewBody;
+        let pm = pm_with_view(
+            "tree-icon",
+            r#"
+            vimcode.ui.register_view("vext", {
+                render = function()
+                    return {
+                        kind = "tree",
+                        nodes = {
+                            { id = "folder", label = "src", icon = "folder", badge = "M" },
+                            { id = "plain", label = "no icon" },
+                        },
+                    }
+                end,
+            })
+            "#,
+        );
+        let (_ctx, view) = pm.render_view("vext", PluginCallContext::default());
+        let view = view.expect("render must succeed");
+        match view.body.expect("tree body") {
+            ViewBody::Tree { nodes } => {
+                assert_eq!(nodes[0].icon.as_deref(), Some("folder"));
+                assert_eq!(nodes[0].badge.as_deref(), Some("M"));
+                assert_eq!(nodes[1].icon, None);
+                assert_eq!(nodes[1].badge, None);
+            }
+            other => panic!("expected Tree, got {other:?}"),
+        }
+
+        let pm = pm_with_view(
+            "tree-bad-icon",
+            r#"
+            vimcode.ui.register_view("vext", {
+                render = function()
+                    return {
+                        kind = "tree",
+                        nodes = { { id = "n1", label = "x", icon = "not-a-real-icon" } },
+                    }
+                end,
+            })
+            "#,
+        );
+        let (_ctx, view) = pm.render_view("vext", PluginCallContext::default());
+        let err = view.expect_err("an unrecognised tree node icon must not be silently accepted");
+        assert!(
+            err.contains("icon") && err.contains("not-a-real-icon"),
+            "the error must name the offending key and value: {err}"
+        );
+    }
+
+    #[test]
     fn a_table_body_parses_columns_and_rows() {
         use crate::core::plugin_ui::ViewBody;
         let pm = pm_with_view(
@@ -5961,10 +8723,87 @@ mod tests {
         let (_ctx, view) = pm.render_view("vext", PluginCallContext::default());
         let view = view.expect("render must succeed");
         match view.body.expect("table body") {
-            ViewBody::Table { columns, rows } => {
+            ViewBody::Table { columns, rows, .. } => {
                 assert_eq!(columns.len(), 2);
                 assert!(columns[0].editable);
                 assert_eq!(rows[0].cells, vec!["Content-Type", "application/json"]);
+            }
+            other => panic!("expected Table, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_table_body_parses_align_multi_select_and_footer() {
+        use crate::core::plugin_ui::{TableColumnAlign, ViewBody};
+        let pm = pm_with_view(
+            "table-rich",
+            r#"
+            vimcode.ui.register_view("vext", {
+                render = function()
+                    return {
+                        kind = "table",
+                        multi_select = true,
+                        bordered = true,
+                        columns = {
+                            { title = "Key", align = "left" },
+                            { title = "Count", align = "right" },
+                            { title = "Status", align = "center" },
+                        },
+                        rows = {
+                            { id = "r1", cells = { "a", "1", "ok" } },
+                        },
+                        footer = { "Total", "1", "" },
+                    }
+                end,
+            })
+            "#,
+        );
+        let (_ctx, view) = pm.render_view("vext", PluginCallContext::default());
+        let view = view.expect("render must succeed");
+        match view.body.expect("table body") {
+            ViewBody::Table {
+                columns,
+                multi_select,
+                footer,
+                bordered,
+                ..
+            } => {
+                assert!(multi_select);
+                assert!(bordered);
+                assert_eq!(columns[0].align, TableColumnAlign::Left);
+                assert_eq!(columns[1].align, TableColumnAlign::Right);
+                assert_eq!(columns[2].align, TableColumnAlign::Center);
+                assert_eq!(
+                    footer,
+                    Some(vec!["Total".to_string(), "1".to_string(), "".to_string()])
+                );
+            }
+            other => panic!("expected Table, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_table_body_defaults_bordered_to_false() {
+        use crate::core::plugin_ui::ViewBody;
+        let pm = pm_with_view(
+            "table-unbordered",
+            r#"
+            vimcode.ui.register_view("vext", {
+                render = function()
+                    return {
+                        kind = "table",
+                        columns = { { title = "Key" } },
+                        rows = { { id = "r1", cells = { "a" } } },
+                    }
+                end,
+            })
+            "#,
+        );
+        let (_ctx, view) = pm.render_view("vext", PluginCallContext::default());
+        let view = view.expect("render must succeed");
+        match view.body.expect("table body") {
+            ViewBody::Table { bordered, .. } => {
+                assert!(!bordered, "bordered must default to false when omitted");
             }
             other => panic!("expected Table, got {other:?}"),
         }
@@ -6012,6 +8851,157 @@ mod tests {
     }
 
     #[test]
+    fn a_chart_body_parses_kind_series_and_labels() {
+        use crate::core::plugin_ui::{ViewBody, ViewChartKind, ViewChartSeries};
+        let pm = pm_with_view(
+            "chart",
+            r##"
+            vimcode.ui.register_view("vext", {
+                render = function()
+                    return {
+                        kind = "chart",
+                        chart_kind = "bar",
+                        series = {
+                            { label = "cpu", data = { 1, 2, 3 }, color = "#ff0000", fill = true },
+                        },
+                        x_label = "time",
+                        y_label = "pct",
+                        show_legend = true,
+                    }
+                end,
+            })
+            "##,
+        );
+        let (_ctx, view) = pm.render_view("vext", PluginCallContext::default());
+        let view = view.expect("render must succeed");
+        assert_eq!(
+            view.body,
+            Some(ViewBody::Chart {
+                chart_kind: ViewChartKind::Bar,
+                series: vec![ViewChartSeries {
+                    label: "cpu".to_string(),
+                    data: vec![1.0, 2.0, 3.0],
+                    color: Some("#ff0000".to_string()),
+                    fill: true,
+                }],
+                x_label: Some("time".to_string()),
+                y_label: Some("pct".to_string()),
+                show_legend: true,
+            })
+        );
+    }
+
+    #[test]
+    fn a_chart_series_missing_data_is_an_error() {
+        let pm = pm_with_view(
+            "chart-baddata",
+            r#"
+            vimcode.ui.register_view("vext", {
+                render = function()
+                    return { kind = "chart", series = { { label = "cpu" } } }
+                end,
+            })
+            "#,
+        );
+        let (_ctx, view) = pm.render_view("vext", PluginCallContext::default());
+        let err = view.expect_err("a chart series without \"data\" must not be dropped");
+        assert!(err.contains("data"), "error was: {err}");
+    }
+
+    #[test]
+    fn a_message_list_body_parses_its_rows() {
+        use crate::core::plugin_ui::{ViewBody, ViewMessageRow};
+        let pm = pm_with_view(
+            "message-list",
+            r##"
+            vimcode.ui.register_view("vext", {
+                render = function()
+                    return {
+                        kind = "message_list",
+                        rows = {
+                            { text = "You: hi", fg = "#c8c8c8" },
+                            { text = "AI: hello", indent = 8 },
+                        },
+                    }
+                end,
+            })
+            "##,
+        );
+        let (_ctx, view) = pm.render_view("vext", PluginCallContext::default());
+        let view = view.expect("render must succeed");
+        assert_eq!(
+            view.body,
+            Some(ViewBody::MessageList {
+                rows: vec![
+                    ViewMessageRow {
+                        text: "You: hi".to_string(),
+                        fg: Some("#c8c8c8".to_string()),
+                        indent: 0.0,
+                    },
+                    ViewMessageRow {
+                        text: "AI: hello".to_string(),
+                        fg: None,
+                        indent: 8.0,
+                    },
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn an_image_body_parses_path_fit_and_fallback() {
+        use crate::core::plugin_ui::{ViewBody, ViewImageFit, ViewImageSource};
+        let pm = pm_with_view(
+            "image",
+            r#"
+            vimcode.ui.register_view("vext", {
+                render = function()
+                    return {
+                        kind = "image",
+                        path = "logo.png",
+                        width = 64,
+                        height = 64,
+                        fit = "cover",
+                        fallback_text = "[LOGO]",
+                    }
+                end,
+            })
+            "#,
+        );
+        let (_ctx, view) = pm.render_view("vext", PluginCallContext::default());
+        let view = view.expect("render must succeed");
+        assert_eq!(
+            view.body,
+            Some(ViewBody::Image {
+                source: ViewImageSource::Path {
+                    path: "logo.png".to_string()
+                },
+                intrinsic_size: Some((64, 64)),
+                fit: ViewImageFit::Cover,
+                fallback_text: "[LOGO]".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn an_image_body_with_neither_path_nor_data_is_an_error() {
+        let pm = pm_with_view(
+            "image-nosource",
+            r#"
+            vimcode.ui.register_view("vext", {
+                render = function() return { kind = "image" } end,
+            })
+            "#,
+        );
+        let (_ctx, view) = pm.render_view("vext", PluginCallContext::default());
+        let err = view.expect_err("an image with no source must not be dropped");
+        assert!(
+            err.contains("path") || err.contains("data"),
+            "error was: {err}"
+        );
+    }
+
+    #[test]
     fn an_unknown_view_kind_is_an_error_not_a_silent_drop() {
         let pm = pm_with_view(
             "badkind",
@@ -6036,7 +9026,7 @@ mod tests {
             vimcode.ui.register_view("vext", {
                 render = function() return { kind = "list", items = {} } end,
                 on_event = function(ctx, event)
-                    last = event.kind .. "/" .. tostring(event.index)
+                    last = event.kind .. "/" .. tostring(event.index) .. "/" .. tostring(event.col)
                 end,
             })
             vimcode.command("Last", function() vimcode.message(last) end)
@@ -6046,14 +9036,19 @@ mod tests {
             &PluginViewEvent {
                 view: "vext".to_string(),
                 widget_id: String::new(),
-                kind: ViewEventKind::ItemActivated { index: 2 },
+                kind: ViewEventKind::ItemActivated {
+                    index: 2,
+                    col: None,
+                },
             },
             PluginCallContext::default(),
         );
         assert!(ctx.message.is_none());
         let (found, ctx) = pm.call_command("Last", "", PluginCallContext::default());
         assert!(found);
-        assert_eq!(ctx.message.as_deref(), Some("ItemActivated/2"));
+        // A `List`-kind event has no column concept, so `event.col` is Lua
+        // `nil`, not a stand-in numeric value.
+        assert_eq!(ctx.message.as_deref(), Some("ItemActivated/2/nil"));
     }
 
     #[test]
@@ -6182,5 +9177,390 @@ mod tests {
             .expect("a view with no render callback must be a load error");
         assert!(err.contains("render"), "error must name `render`: {err}");
         assert!(!pm.is_view("vext"));
+    }
+
+    // ─── Layout containers (`kind = "row"/"column"`) ────────────────────────
+
+    /// A `column` with no `padding`/`margin`/`gap` flattens to exactly the
+    /// same `fields` a flat `fields` list of the same children would have
+    /// produced — the tree is opt-in sugar, not a new wire shape.
+    #[test]
+    fn column_with_no_spacing_flattens_to_the_same_fields_as_a_flat_list() {
+        use crate::core::plugin_ui::ViewFieldKind;
+        let pm = pm_with_view(
+            "column_plain",
+            r#"
+            vimcode.ui.register_view("vext", {
+                render = function()
+                    return {
+                        kind = "column",
+                        children = {
+                            { type = "text", id = "name", label = "Name", value = "" },
+                            { type = "text", id = "path", label = "Path", value = "" },
+                        },
+                    }
+                end,
+            })
+            "#,
+        );
+        let (_ctx, view) = pm.render_view("vext", PluginCallContext::default());
+        let view = view.expect("render must succeed");
+        assert_eq!(view.fields.len(), 2);
+        assert_eq!(view.fields[0].id, "name");
+        assert_eq!(view.fields[1].id, "path");
+        assert_eq!(
+            view.fields[0].kind,
+            ViewFieldKind::Text {
+                value: String::new(),
+                placeholder: String::new(),
+            }
+        );
+    }
+
+    /// A column's `gap` inserts one blank spacer row between each pair of
+    /// declared children — three children, two gaps, five flattened fields.
+    #[test]
+    fn column_gap_inserts_a_spacer_row_between_each_child() {
+        let pm = pm_with_view(
+            "column_gap",
+            r#"
+            vimcode.ui.register_view("vext", {
+                render = function()
+                    return {
+                        kind = "column", gap = 16,
+                        children = {
+                            { type = "text", id = "a", label = "A", value = "" },
+                            { type = "text", id = "b", label = "B", value = "" },
+                            { type = "text", id = "c", label = "C", value = "" },
+                        },
+                    }
+                end,
+            })
+            "#,
+        );
+        let (_ctx, view) = pm.render_view("vext", PluginCallContext::default());
+        let view = view.expect("render must succeed");
+        let ids: Vec<&str> = view.fields.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids, vec!["a", "", "b", "", "c"]);
+    }
+
+    /// A column's `padding` inserts blank spacer rows before the first
+    /// child and after the last one.
+    #[test]
+    fn column_padding_adds_spacer_rows_around_the_children() {
+        let pm = pm_with_view(
+            "column_padding",
+            r#"
+            vimcode.ui.register_view("vext", {
+                render = function()
+                    return {
+                        kind = "column", padding = 16,
+                        children = {
+                            { type = "text", id = "a", label = "A", value = "" },
+                        },
+                    }
+                end,
+            })
+            "#,
+        );
+        let (_ctx, view) = pm.render_view("vext", PluginCallContext::default());
+        let view = view.expect("render must succeed");
+        let ids: Vec<&str> = view.fields.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids, vec!["", "a", ""]);
+    }
+
+    /// A `row` of `button` children becomes one `ViewFieldKind::Buttons`
+    /// field (the existing button-row primitive), in declaration order —
+    /// the shape the motivating sql-tool Connect/Cancel row needs.
+    #[test]
+    fn row_of_buttons_becomes_one_buttons_field() {
+        use crate::core::plugin_ui::{ViewButton, ViewFieldKind};
+        let pm = pm_with_view(
+            "row_buttons",
+            r#"
+            vimcode.ui.register_view("vext", {
+                render = function()
+                    return {
+                        kind = "row", align = "end", gap = 8,
+                        children = {
+                            { type = "button", id = "cancel", label = "Cancel" },
+                            { type = "button", id = "connect", label = "Connect",
+                              variant = "primary" },
+                        },
+                    }
+                end,
+            })
+            "#,
+        );
+        let (_ctx, view) = pm.render_view("vext", PluginCallContext::default());
+        let view = view.expect("render must succeed");
+        assert_eq!(view.fields.len(), 1);
+        let ViewFieldKind::Buttons { buttons } = &view.fields[0].kind else {
+            panic!(
+                "expected a single Buttons field, got {:?}",
+                view.fields[0].kind
+            );
+        };
+        assert_eq!(
+            buttons,
+            &vec![
+                ViewButton {
+                    id: "cancel".into(),
+                    label: "Cancel".into(),
+                    disabled: false,
+                    variant: None,
+                    icon: None,
+                    tooltip: None,
+                },
+                ViewButton {
+                    id: "connect".into(),
+                    label: "Connect".into(),
+                    disabled: false,
+                    variant: Some(crate::core::plugin_ui::ViewButtonVariant::Primary),
+                    icon: None,
+                    tooltip: None,
+                },
+            ]
+        );
+    }
+
+    /// A `row` nested inside a `column` lands as that one `Buttons` field in
+    /// declaration order among the column's other flattened fields —
+    /// exactly the sql-tool `{ fields..., row(Cancel, Connect) }` shape.
+    #[test]
+    fn a_row_nested_inside_a_column_lands_in_declaration_order() {
+        use crate::core::plugin_ui::ViewFieldKind;
+        let pm = pm_with_view(
+            "nested_row",
+            r#"
+            vimcode.ui.register_view("vext", {
+                render = function()
+                    return {
+                        kind = "column", gap = 12,
+                        children = {
+                            { type = "text", id = "name", label = "Name", value = "" },
+                            { kind = "row", align = "end", children = {
+                                { type = "button", id = "cancel", label = "Cancel" },
+                                { type = "button", id = "connect", label = "Connect" },
+                            }},
+                        },
+                    }
+                end,
+            })
+            "#,
+        );
+        let (_ctx, view) = pm.render_view("vext", PluginCallContext::default());
+        let view = view.expect("render must succeed");
+        let ids: Vec<&str> = view.fields.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids, vec!["name", "", ""]);
+        assert!(matches!(view.fields[2].kind, ViewFieldKind::Buttons { .. }));
+    }
+
+    /// An unknown top-level container `kind` is a loud Lua error, the same
+    /// fail-loudly convention every other unrecognised `kind`/`type` in
+    /// this module already follows.
+    #[test]
+    fn unknown_container_kind_is_a_lua_error() {
+        let pm = pm_with_view(
+            "bad_kind",
+            r#"
+            vimcode.ui.register_view("vext", {
+                render = function()
+                    return { kind = "diagonal", children = {} }
+                end,
+            })
+            "#,
+        );
+        let (_ctx, view) = pm.render_view("vext", PluginCallContext::default());
+        let err = view.expect_err("an unknown top-level kind must error");
+        assert!(
+            err.contains("diagonal"),
+            "error must name the bad kind: {err}"
+        );
+    }
+
+    /// A bad `align` value on a container is a loud Lua error naming the
+    /// value and the key, not a silent fallback to `"start"`.
+    #[test]
+    fn bad_align_on_a_container_is_a_lua_error() {
+        let pm = pm_with_view(
+            "bad_align",
+            r#"
+            vimcode.ui.register_view("vext", {
+                render = function()
+                    return {
+                        kind = "row", align = "sideways",
+                        children = {
+                            { type = "button", id = "go", label = "Go" },
+                        },
+                    }
+                end,
+            })
+            "#,
+        );
+        let (_ctx, view) = pm.render_view("vext", PluginCallContext::default());
+        let err = view.expect_err("an unrecognised align must error");
+        assert!(
+            err.contains("sideways") && err.contains("align"),
+            "error must name the bad align value: {err}"
+        );
+    }
+
+    /// A `row` whose children are not all `type = "button"` fields is a
+    /// loud Lua error, since `quadraui::Form` has no horizontal primitive
+    /// for mixed field kinds — see `lua_table_to_view_container`'s doc.
+    #[test]
+    fn row_with_a_non_button_child_is_a_lua_error() {
+        let pm = pm_with_view(
+            "row_non_button",
+            r#"
+            vimcode.ui.register_view("vext", {
+                render = function()
+                    return {
+                        kind = "row",
+                        children = {
+                            { type = "text", id = "name", label = "Name", value = "" },
+                        },
+                    }
+                end,
+            })
+            "#,
+        );
+        let (_ctx, view) = pm.render_view("vext", PluginCallContext::default());
+        let err = view.expect_err("a non-button row child must error");
+        assert!(
+            err.contains("button"),
+            "error must explain that a row needs button children: {err}"
+        );
+    }
+
+    // ── `location = "float"` anchor parsing (`lua_float_anchor`/
+    // `lua_float_spec`) ──────────────────────────────────────────────────
+
+    fn float_opts<'lua>(lua: &'lua Lua, src: &str) -> LuaTable<'lua> {
+        lua.load(src).eval::<LuaTable>().unwrap()
+    }
+
+    #[test]
+    fn cursor_anchor_defaults_dx_dy_to_zero() {
+        use crate::core::plugin_ui::PluginViewFloatAnchor;
+        let lua = Lua::new();
+        let opts = float_opts(&lua, "return { anchor = { type = 'cursor' } }");
+        let anchor = lua_float_anchor(&opts, "ctx").unwrap();
+        assert_eq!(anchor, PluginViewFloatAnchor::Cursor { dx: 0, dy: 0 });
+    }
+
+    #[test]
+    fn cursor_anchor_reads_explicit_dx_dy() {
+        use crate::core::plugin_ui::PluginViewFloatAnchor;
+        let lua = Lua::new();
+        let opts = float_opts(
+            &lua,
+            "return { anchor = { type = 'cursor', dx = 2, dy = -1 } }",
+        );
+        let anchor = lua_float_anchor(&opts, "ctx").unwrap();
+        assert_eq!(anchor, PluginViewFloatAnchor::Cursor { dx: 2, dy: -1 });
+    }
+
+    #[test]
+    fn cell_anchor_requires_row_and_col() {
+        let lua = Lua::new();
+        let opts = float_opts(&lua, "return { anchor = { type = 'cell' } }");
+        let err = lua_float_anchor(&opts, "ctx").unwrap_err().to_string();
+        assert!(
+            err.contains("row") && err.contains("col"),
+            "error must name the missing `row`/`col` keys: {err}"
+        );
+    }
+
+    #[test]
+    fn cell_anchor_reads_row_and_col() {
+        use crate::core::plugin_ui::PluginViewFloatAnchor;
+        let lua = Lua::new();
+        let opts = float_opts(
+            &lua,
+            "return { anchor = { type = 'cell', row = 3, col = 7 } }",
+        );
+        let anchor = lua_float_anchor(&opts, "ctx").unwrap();
+        assert_eq!(anchor, PluginViewFloatAnchor::Cell { row: 3, col: 7 });
+    }
+
+    #[test]
+    fn window_edge_anchor_reads_each_named_edge() {
+        use crate::core::plugin_ui::{PluginViewFloatAnchor, PluginViewFloatEdge};
+        let lua = Lua::new();
+        for (name, edge) in [
+            ("top", PluginViewFloatEdge::Top),
+            ("bottom", PluginViewFloatEdge::Bottom),
+            ("left", PluginViewFloatEdge::Left),
+            ("right", PluginViewFloatEdge::Right),
+        ] {
+            let opts = float_opts(
+                &lua,
+                &format!("return {{ anchor = {{ type = 'window_edge', edge = '{name}' }} }}"),
+            );
+            let anchor = lua_float_anchor(&opts, "ctx").unwrap();
+            assert_eq!(anchor, PluginViewFloatAnchor::WindowEdge { edge });
+        }
+    }
+
+    #[test]
+    fn window_edge_anchor_rejects_an_unknown_edge_name() {
+        let lua = Lua::new();
+        let opts = float_opts(
+            &lua,
+            "return { anchor = { type = 'window_edge', edge = 'center' } }",
+        );
+        let err = lua_float_anchor(&opts, "ctx").unwrap_err().to_string();
+        assert!(
+            err.contains("center"),
+            "error must name the offending edge value: {err}"
+        );
+    }
+
+    #[test]
+    fn missing_anchor_table_is_a_loud_error() {
+        let lua = Lua::new();
+        let opts = float_opts(&lua, "return {}");
+        let err = lua_float_anchor(&opts, "ctx").unwrap_err().to_string();
+        assert!(
+            err.contains("anchor"),
+            "error must name the missing `anchor` key: {err}"
+        );
+    }
+
+    #[test]
+    fn unrecognised_anchor_type_is_a_loud_error() {
+        let lua = Lua::new();
+        let opts = float_opts(&lua, "return { anchor = { type = 'teleport' } }");
+        let err = lua_float_anchor(&opts, "ctx").unwrap_err().to_string();
+        assert!(
+            err.contains("teleport"),
+            "error must name the offending `type` value: {err}"
+        );
+    }
+
+    #[test]
+    fn spec_applies_focusable_border_bg_overrides_over_the_defaults() {
+        let lua = Lua::new();
+        let opts = float_opts(
+            &lua,
+            "return { anchor = { type = 'cursor' }, focusable = true, border = false, \
+             bg = false }",
+        );
+        let spec = lua_float_spec(&opts, "ctx").unwrap();
+        assert!(spec.focusable);
+        assert!(!spec.border);
+        assert!(!spec.bg);
+    }
+
+    #[test]
+    fn spec_keeps_documented_defaults_when_overrides_are_omitted() {
+        let lua = Lua::new();
+        let opts = float_opts(&lua, "return { anchor = { type = 'cursor' } }");
+        let spec = lua_float_spec(&opts, "ctx").unwrap();
+        assert!(!spec.focusable);
+        assert!(spec.border);
+        assert!(spec.bg);
     }
 }

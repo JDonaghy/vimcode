@@ -682,7 +682,7 @@ pub struct Settings {
     /// Whether plain `Enter` submits the AI panel's input (Zed-style), or
     /// inserts a newline.
     /// Plumbed straight through to
-    /// [`quadraui::ChatController::set_submit_on_enter`] every
+    /// [`quadraui::Chat::set_submit_on_enter`] every
     /// `populate_ai_chat_controller` call (`crate::render`) — see that
     /// method's own doc for the full keybinding table in each mode.
     /// Default: true (Zed parity).
@@ -922,9 +922,8 @@ pub struct Settings {
     /// Render VS Code-parity miniature characters in the minimap instead of
     /// density dots/blocks, on backends where quadraui's
     /// `MinimapRenderMode::Characters` is reachable. Default on, matching VS
-    /// Code. TUI's braille rasteriser has no font to scale and never overrides
-    /// `Backend::minimap_scale`/`set_minimap_scale`, so this setting is a
-    /// no-op there — see [`Settings::resolved_minimap_scale`] for how the
+    /// Code. TUI's braille rasteriser has no font to scale and ignores
+    /// `Minimap::scale`, so this setting is a no-op there — see [`Settings::resolved_minimap_scale`] for how the
     /// shared code tells GUI and TUI apart without a per-backend branch.
     #[serde(default = "default_minimap_render_characters")]
     pub minimap_render_characters: bool,
@@ -1728,6 +1727,17 @@ fn default_ui_font_size() -> u8 {
     10
 }
 
+/// VS Code's cross-platform UI-chrome convention, in the units `ui_font_size`
+/// is exposed to users in — a macOS-style "1pt == 1px" point, not whatever a
+/// given backend's native font API happens to take.
+/// [`Settings::effective_ui_font_size`] scales an *explicit* `ui_font_size`
+/// against this baseline so `13` always means "the VS Code convention" on
+/// every backend, matching what the *uncustomized* branch already gets for
+/// free by reading `Backend::default_fonts().ui_size_pt` directly: on GTK
+/// and Win-GUI that value is `9.75`, the native Pango/DirectWrite point
+/// that renders at 13px given their 96/72 DPI scaling, not `13.0` itself.
+const VS_CODE_UI_CHROME_PT: f32 = 13.0;
+
 /// `0.0` is [`Settings::effective_line_height_multiplier`]'s "auto"
 /// sentinel — the same "never customized" convention
 /// [`default_ui_font_size`]'s doc describes for `ui_font_size`.
@@ -2446,9 +2456,8 @@ impl Settings {
     /// Resolve `minimap_scale`/`minimap_render_characters` to the quadraui
     /// [`quadraui::primitives::minimap::MinimapScale`] a backend should
     /// paint the minimap strip at right now. TUI's braille rasteriser has
-    /// no font to scale, so this resolves to `MinimapScale::One` — the
-    /// default that every backend that never calls `Backend::set_minimap_scale`
-    /// already paints at — unconditionally there. `minimap_scale == 1` or
+    /// no font to scale, so this resolves to `MinimapScale::One`, the
+    /// default scale, unconditionally there. `minimap_scale == 1` or
     /// `minimap_render_characters == false` also resolve to `One`; any other
     /// stored `minimap_scale` (`2`, or the accepted-but-clamped `3`) resolves
     /// to `MinimapScale::Two`.
@@ -3740,6 +3749,14 @@ impl Settings {
     /// backend literal today, but clamping here too means a future caller
     /// that skips `app_support::sync_ui_font_size`'s own `.max(6)` can
     /// never see an out-of-range value from this method.
+    ///
+    /// An *explicit* `ui_font_size` is scaled against [`VS_CODE_UI_CHROME_PT`]
+    /// before being handed back, the same `default_size_pt`-native units the
+    /// uncustomized branch already returns — see that constant's doc. Without
+    /// this, an explicit `13` (the value users would naturally pick to match
+    /// the default) rendered at a different, larger size than leaving the
+    /// setting untouched on any backend whose native convention isn't
+    /// `VS_CODE_UI_CHROME_PT` itself (GTK, Win-GUI).
     pub fn effective_ui_font_size(&self, default_size_pt: f32) -> u8 {
         if default_size_pt <= 0.0 {
             return self.ui_font_size;
@@ -3747,7 +3764,9 @@ impl Settings {
         if self.ui_font_size == default_ui_font_size() {
             default_size_pt.round().clamp(6.0, 32.0) as u8
         } else {
-            self.ui_font_size
+            (self.ui_font_size as f32 * default_size_pt / VS_CODE_UI_CHROME_PT)
+                .round()
+                .clamp(6.0, 32.0) as u8
         }
     }
 
@@ -5607,9 +5626,13 @@ mod tests {
         // itself; that alias was dropped in favor of the real-Vim meaning —
         // `:set nf=...` must go to `nrformats`, not toggle `nerdfonts`.
         let mut s = Settings::default();
+        let nerd_fonts_before = s.use_nerd_fonts();
         s.parse_set_option("nf=alpha").unwrap();
         assert_eq!(s.nrformats, vec!["alpha".to_string()]);
-        assert!(s.use_nerd_fonts()); // untouched
+        // Untouched: still unset, still resolving to the backend/OS default
+        // (which is `false` for the TUI on Windows).
+        assert!(s.use_nerd_fonts.is_none());
+        assert_eq!(s.use_nerd_fonts(), nerd_fonts_before);
     }
 
     #[test]
@@ -6269,14 +6292,19 @@ mod tests {
     // thread-local, so each test saves and restores the ambient value.
 
     #[test]
-    fn use_nerd_fonts_unset_is_true_on_gui_backend() {
+    fn use_nerd_fonts_unset_on_gui_backend_is_true_except_on_windows() {
         let prev = crate::icons::is_gui_backend();
         crate::icons::set_gui_backend(true);
         let s = Settings::default();
         assert!(s.use_nerd_fonts.is_none(), "must start unset");
-        assert!(
+        // GTK/macOS bundle and register the icon font, so they default on.
+        // Win-GUI deliberately keeps the conservative `false` until its
+        // DirectWrite path is confirmed to resolve the bundled font (see
+        // `default_use_nerd_fonts`'s doc comment).
+        assert_eq!(
             s.use_nerd_fonts(),
-            "GUI bundles the icon font, so an unset setting must resolve true on every OS"
+            !cfg!(target_os = "windows"),
+            "an unset setting resolves true on GTK/macOS and false on Win-GUI"
         );
         crate::icons::set_gui_backend(prev);
     }

@@ -129,6 +129,9 @@ pub fn build_tab_bar_primitive(
         active_accent,
         show_tab_close: true,
         compact: false,
+        chrome: Default::default(),
+        icons: Vec::new(),
+        glyphs: Default::default(),
     }
 }
 
@@ -197,6 +200,9 @@ pub fn build_bottom_panel_tab_bar(
         active_accent: None,
         show_tab_close: false,
         compact: true,
+        chrome: Default::default(),
+        icons: Vec::new(),
+        glyphs: Default::default(),
     }
 }
 
@@ -307,6 +313,9 @@ pub fn build_terminal_toolbar(panel: &TerminalPanel, theme: &Theme) -> TerminalT
             active_accent: None,
             show_tab_close: false,
             compact: true,
+            chrome: Default::default(),
+            icons: Vec::new(),
+            glyphs: Default::default(),
         })
     }
 }
@@ -457,7 +466,7 @@ fn to_quadraui_theme_chrome(theme: &Theme) -> quadraui::Theme {
         // hardcoded colours (`Theme::default()`'s `bg`/`fg`, unrelated to
         // this literal's `background`/`foreground` override above) unless
         // mapped explicitly. Both backends now paint the command line
-        // through `Backend::draw_command_line_selection`, which reads
+        // through the `CommandLine` widget, which reads
         // these two fields — without this mapping, adopting that call
         // would have silently swapped every colourscheme's themed command
         // line for quadraui's defaults (a regression for TUI, which used
@@ -500,7 +509,7 @@ fn to_quadraui_theme_chrome(theme: &Theme) -> quadraui::Theme {
         annotation_fg: theme.annotation_fg,
         ghost_text_fg: theme.ghost_text_fg,
 
-        // ── Board / kanban — vimcode's `PANEL_BOARD` / `Backend::draw_board`
+        // ── Board / kanban — vimcode's `PANEL_BOARD` / `DrawsPrimitives::draw_primitive`
         // have no vimcode-native theme mapping; reuse the closest existing
         // semantic colour rather than leaving them on quadraui's dark default.
         // Board's selected-card / column-header look like a ListView selection /
@@ -938,7 +947,7 @@ pub fn window_status_line_to_status_bar(
 
 /// Paint the tab-hover tooltip (the small popup shown when the mouse
 /// hovers a tab and lingers, naming the buffer under the cursor) through
-/// `Backend::draw_status_bar` — the same "single-segment `StatusBar` stands
+/// `render::draw_status_bar` — the same "single-segment `StatusBar` stands
 /// in for a plain text row" technique generalized with an explicit
 /// `unit_w`/`unit_h` scale mirroring the convention `editor_hover_popup_paint`
 /// / `hover_popup_to_quadraui_tooltip` established: `1.0`/`1.0` for
@@ -982,8 +991,21 @@ pub fn tab_hover_tooltip_paint(
         }],
         right_segments: vec![],
     };
-    let rect = quadraui::Rect::new(x, y, w_chars * uw, unit_h);
-    let _ = backend.draw_status_bar_interactive(rect, &bar, &quadraui::InteractionState::new());
+    // A pixel status bar insets its segments from both edges and pads each
+    // one, so the strip is widened by that chrome to keep the text whole.
+    let width = if backend.cell_grid() {
+        w_chars * uw
+    } else {
+        let chrome = 2.0
+            * (quadraui::primitives::status_bar::PIXEL_EDGE_INSET
+                + quadraui::primitives::status_bar::PIXEL_SEGMENT_PADDING);
+        let measured = backend
+            .measure_text(&bar.left_segments[0].text, quadraui::FontRole::Chrome)
+            .0;
+        (measured + chrome).max(w_chars * uw).min(max_width)
+    };
+    let rect = quadraui::Rect::new(x, y, width, unit_h);
+    let _ = crate::render::draw_status_bar(backend, rect, &bar, &quadraui::InteractionState::new());
 }
 
 pub fn build_command_line(engine: &Engine) -> CommandLineData {

@@ -289,6 +289,56 @@ impl Engine {
             return EngineAction::None;
         }
 
+        // A plugin view opened as a modal (`vimcode.ui.open_view(name,
+        // {location = "modal"})`) owns every key until it is dismissed —
+        // below the dialog/picker/context-menu intercepts above so a picker
+        // or confirm dialog a plugin opens *from* the modal still gets the
+        // keyboard, above every panel and buffer intercept below.
+        if self.handle_plugin_view_modal_key(key_name, ctrl, unicode) {
+            return EngineAction::None;
+        }
+
+        // Welcome panel (no open workspace) intercepts j/k/Enter to move and
+        // activate `welcome_focus` — the keyboard twin of
+        // `welcome_panel_click_target`'s mouse hit-testing. Every other key
+        // falls through unclaimed (there's no buffer worth editing yet).
+        //
+        // Gated on `Mode::Normal`, `!ctrl` and no pending operator — mirrors
+        // the plugin-view-tab intercept below. The status/command line stays
+        // visible and usable in the no-workspace state
+        // (`EditorOp::Welcome`'s doc, `frame_editor_band.rs`), so once a
+        // fallthrough `:` or `/` has switched into `Mode::Command` /
+        // `Mode::Search`, every subsequent keystroke (including `j`/`k`/
+        // `Return`) belongs to that command line, not the welcome panel.
+        // Excluding `ctrl` also keeps this from shadowing `Ctrl+J`/`Ctrl+K`
+        // chords (VSCode-mode `Ctrl+K`, user keymaps) that are dispatched
+        // further below.
+        if self.has_no_workspace()
+            && self.mode == Mode::Normal
+            && !ctrl
+            && self.pending_operator.is_none()
+        {
+            let logical_key = if key_name.is_empty() {
+                unicode.map(|c| c.to_string()).unwrap_or_default()
+            } else {
+                key_name.to_string()
+            };
+            match logical_key.as_str() {
+                "j" | "Down" => {
+                    self.welcome_focus_down();
+                    return EngineAction::None;
+                }
+                "k" | "Up" => {
+                    self.welcome_focus_up();
+                    return EngineAction::None;
+                }
+                "Return" | "KP_Enter" => {
+                    return self.welcome_activate_focus();
+                }
+                _ => {}
+            }
+        }
+
         // Editor hover popup intercepts keys when it has focus.
         if self.editor_hover_has_focus {
             // Use unicode char for printable keys (TUI sends key_name="" for them)
@@ -392,7 +442,7 @@ impl Engine {
         }
 
         // Debug sidebar intercepts all keys when it has focus
-        // (TUI and GTK route through SidebarSystem directly),
+        // (TUI and GTK route through Sidebar directly),
         // EXCEPT debug F-keys which must always reach the engine.
         if self.dap_sidebar_has_focus {
             if !ctrl && matches!(key_name, "F5" | "F9" | "F10" | "F11") {
@@ -2513,10 +2563,16 @@ impl Engine {
                         let line_len = self.buffer().line_len_chars(target_line);
                         let max_col = if line_len > 0 { line_len - 1 } else { 0 };
                         self.view_mut().cursor.col = col.min(max_col);
+                        // Undo group must start after the cursor moves to the
+                        // last-insert position: `cursor_before` is what `u`
+                        // restores to, and that must be the `gi` target, not
+                        // wherever Normal mode left the cursor.
+                        self.start_undo_group();
                         self.mode = Mode::Insert;
                         self.insert_text_buffer.clear();
                     } else {
                         // No previous insert position: just enter Insert mode
+                        self.start_undo_group();
                         self.mode = Mode::Insert;
                         self.insert_text_buffer.clear();
                     }
@@ -5424,7 +5480,7 @@ impl Engine {
             "so" => {
                 // Document outline / symbol navigation
                 self.open_picker(PickerSource::CommandCenter);
-                self.picker_query = "@".to_string();
+                self.picker_set_query("@");
                 self.picker_filter();
                 self.picker_load_preview();
             }
@@ -5435,7 +5491,7 @@ impl Engine {
                 // Grep word under cursor
                 if let Some(word) = self.word_under_cursor() {
                     self.open_picker(PickerSource::Grep);
-                    self.picker_query = word;
+                    self.picker_set_query(word);
                     self.picker_filter();
                     self.picker_load_preview();
                 } else {
@@ -10436,10 +10492,24 @@ impl Engine {
     /// dispatch must answer synchronously, and Lua cannot be re-entered while
     /// the engine is loaned to it.
     pub fn plugin_run_command(&mut self, name: &str, args: &str) -> bool {
+        self.plugin_run_command_ranged(name, args, None)
+    }
+
+    /// Like [`Engine::plugin_run_command`], but for a command invoked with an
+    /// explicit ex address range (e.g. `:'<,'>Name`, `:1,5Name`). `range` is
+    /// `(first_line, last_line)`, 0-indexed inclusive; the callback sees it
+    /// 1-indexed via `vimcode.state.range()`.
+    pub fn plugin_run_command_ranged(
+        &mut self,
+        name: &str,
+        args: &str,
+        range: Option<(usize, usize)>,
+    ) -> bool {
         if !self.can_dispatch_to_plugins() {
             return false;
         }
-        let ctx = self.make_plugin_ctx(false);
+        let mut ctx = self.make_plugin_ctx(false);
+        ctx.cmd_range = range.map(|(first, last)| (first + 1, last + 1));
         let Some((found, ctx)) = self.with_plugin_dispatch(|pm| pm.call_command(name, args, ctx))
         else {
             return false;
@@ -10513,7 +10583,13 @@ impl Engine {
         if let Some(list) = self.location_lists.get_mut(&window_id) {
             list.has_focus = false;
         }
-        // Switch to the group that owns this window.
+        // Switch to the group that owns this window. The click-target
+        // resolver (`pixel_to_click_target`'s `ScreenZone::Window` arm)
+        // already called `Engine::activate_group_for_window` for this same
+        // window before this function runs; that is also where the
+        // Explorer's auto-reveal fires, guarded on the group actually
+        // changing, so a pane-body click in the already-active group never
+        // disturbs an Explorer selection the user set by hand.
         self.focus_group_for_window(window_id);
         self.set_cursor_for_window(window_id, line, col);
     }
@@ -10633,6 +10709,9 @@ impl Engine {
         self.mouse_drag_origin_window = None;
         self.mouse_drag_word_mode = false;
         self.mouse_drag_word_origin = None;
+        // See `mouse_click` — the click-target resolver already ran
+        // `Engine::activate_group_for_window` (and its guarded Explorer
+        // auto-reveal) for this same window before this function runs.
         self.focus_group_for_window(window_id);
         self.set_cursor_for_window(window_id, line, col);
 
@@ -10745,11 +10824,14 @@ impl Engine {
         }
 
         if self.picker_open {
+            let mut cursor = self.picker_query_cursor;
             for c in first_line.chars() {
                 if !c.is_control() {
-                    self.picker_query.push(c);
+                    self.picker_query.insert(cursor, c);
+                    cursor += c.len_utf8();
                 }
             }
+            self.picker_query_cursor = cursor;
             self.picker_selected = 0;
             self.picker_scroll_top = 0;
             self.picker_filter();
@@ -10806,7 +10888,7 @@ impl Engine {
 
         if self.ai_has_focus {
             let filtered: String = first_line.chars().filter(|c| !c.is_control()).collect();
-            self.ai_chat.borrow_mut().input_insert_str(&filtered);
+            crate::core::engine::ai_chat_insert_str(&mut self.ai_chat.borrow_mut(), &filtered);
             return;
         }
 

@@ -28,14 +28,14 @@ use super::session::{ExtensionState, HistoryState, SessionGroupLayout, SessionSt
 use super::settings::{EditorMode, Settings};
 use super::syntax::Syntax;
 use super::tab::{Tab, TabId};
-use super::terminal::{default_shell, InstallContext};
+use super::terminal::{default_shell, ExtTerminalState, InstallContext};
 use super::view::{FoldRegion, View};
 use super::vim_regex;
 use super::window::{
     GroupDivider, GroupId, GroupLayout, SplitDirection, Window, WindowDivider, WindowId,
     WindowLayout, WindowRect,
 };
-use quadraui::compose::workspace::{WorkspaceController, WorkspaceDoc, WorkspaceEvent};
+use quadraui::compose::workspace::{Workspace, WorkspaceDoc, WorkspaceEvent};
 use quadraui::terminal_engine::TerminalSession;
 use std::borrow::Cow;
 
@@ -74,6 +74,9 @@ pub struct TerminalSlot {
     /// prompt without a second `finalize_install_from_terminal` firing when the
     /// shell itself exits afterwards. Meaningless when `install_ctx` is `None`.
     pub install_finalized: bool,
+    /// `Some` only for panes opened by `vimcode.terminal.open` — see
+    /// [`ExtTerminalState`]'s doc.
+    pub ext_terminal: Option<ExtTerminalState>,
 }
 
 /// How a register's contents were captured, and therefore how `p`/`P` put them
@@ -147,6 +150,17 @@ pub enum EngineAction {
     QuitWithError,
     /// Open a URL in the default browser (validated as safe by the engine).
     OpenUrl(String),
+}
+
+/// Which widget on the welcome panel (`EditorOp::Welcome`) a keyboard
+/// activation (Enter) acts on. `RecentItem(0)` is the most-recently-opened
+/// workspace, matching the `.rev()` order `paint_welcome_panel` lists them
+/// in — not an index into `session.recent_workspaces` itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WelcomeFocus {
+    #[default]
+    OpenFolderButton,
+    RecentItem(usize),
 }
 
 /// One entry in the engine's accelerator registry. Caches the parsed form of
@@ -408,6 +422,14 @@ fn split_ex_command(input: &str) -> (&str, &str, &str) {
 
 /// Normalize an ex-command abbreviation to its canonical form.
 /// Returns `Cow::Borrowed` when no transformation is needed.
+/// Type `text` into the AI chat input at its caret, replacing any
+/// selection, the way a keystroke would.
+pub(crate) fn ai_chat_insert_str(chat: &mut quadraui::Chat, text: &str) {
+    if let Some(event) = chat.edit_input(&quadraui::EditOp::InsertText(text.to_string())) {
+        chat.apply(&event);
+    }
+}
+
 pub fn normalize_ex_command(input: &str) -> Cow<'_, str> {
     if input.is_empty() {
         return Cow::Borrowed(input);
@@ -452,6 +474,12 @@ pub struct SwapRecovery {
     pub swap_path: PathBuf,
     pub recovered_content: String,
     pub buffer_id: BufferId,
+    /// `true` when the swap is orphaned — its original file is absent
+    /// from disk, so `swap_path` is the *only* remaining copy of the
+    /// content. Abort/cancel must leave the swap file in place for this
+    /// case instead of deleting it, unlike the ordinary stale-swap dialog
+    /// where the still-present file is the authoritative copy.
+    pub orphan: bool,
 }
 
 /// A button in a modal dialog.
@@ -1107,6 +1135,11 @@ pub struct EngineToast {
     /// a decision: disappearing after 5s would silently revert to
     /// "never asked", with no record the user ever saw it.
     pub sticky: bool,
+    /// The label last passed to `push_progress_toast`/`update_progress_toast`
+    /// (empty for a plain, non-progress toast). Kept separately from `body`
+    /// so `update_progress_toast(id, fraction, None)` can redraw the bar
+    /// without wiping a label it was never told to change.
+    pub progress_label: String,
 }
 
 /// One action button on an [`EngineToast`] (`quadraui::ToastButton`).
@@ -1511,7 +1544,10 @@ pub enum DebugSidebarSection {
 /// Which panel is shown in the bottom area. The tab strip always offers
 /// `Problems` and `Output` as placeholders (no diagnostics/channel content
 /// is wired up yet); `DebugOutput` and `Terminal` only appear once there is
-/// something to show (a running debug session / an open terminal).
+/// something to show (a running debug session / an open terminal); `Plugin`
+/// appears once a `vimcode.ui.register_view` view has been docked via
+/// `Engine::open_plugin_view_dock` (`vimcode.ui.open_view(name, {location =
+/// "dock"})`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum BottomPanelKind {
     /// Placeholder — no diagnostics content is wired up yet.
@@ -1519,6 +1555,13 @@ pub enum BottomPanelKind {
     /// Placeholder — no output-channel content is wired up yet.
     Output,
     DebugOutput,
+    /// A `vimcode.ui.register_view` view docked into the bottom panel,
+    /// named by the view's registration name. Reused by name — docking the
+    /// same view twice re-focuses this one rather than creating another
+    /// (`Engine::open_plugin_view_dock`), the dock's twin of
+    /// `Engine::active_plugin_view_tab`'s "no duplicate tabs" behavior for
+    /// editor-area tabs.
+    Plugin(String),
     #[default]
     Terminal,
 }
@@ -1645,7 +1688,16 @@ pub enum ContextMenuTarget {
     },
     ExtPanel {
         panel_name: String,
+        /// The section the right-clicked row belongs to; always resolved,
+        /// including for a section header row.
+        section: String,
+        /// The right-clicked item's id — empty when the menu was opened on
+        /// a section header row rather than an item row.
         item_id: String,
+        /// The right-clicked row's flat index, echoed back in the
+        /// `panel_action` event so the plugin can resolve it the same way
+        /// `panel_select`/`panel_double_click` do.
+        index: usize,
     },
     /// A Board-panel card — right-clicked, or opened via a future
     /// keyboard binding. `context_menu_confirm`'s items are the provider's
@@ -1654,6 +1706,15 @@ pub enum ContextMenuTarget {
     /// `Engine::run_board_action_by_name`.
     Board {
         card_id: quadraui::WidgetId,
+    },
+    /// A right-clicked row inside a `vimcode.ui.register_view` view's body.
+    /// Items are every command the view's plugin registered with
+    /// `vimcode.command(name, fn, { context_menu = view_name, ... })` —
+    /// see `Engine::open_plugin_view_context_menu`. Confirming one runs the
+    /// command through `Engine::execute_command`, the same dispatch path
+    /// the command palette and menu bar use.
+    PluginView {
+        view_name: String,
     },
 }
 
@@ -1849,6 +1910,64 @@ pub enum PendingPlatformAction {
     /// Reveal a path in the platform's file manager, selected
     /// (`PlatformServices::reveal_in_file_manager`).
     Reveal(PathBuf),
+    /// Open a path with the platform's default handler for it
+    /// (`PlatformServices::open_path`), e.g. an editor associated with a
+    /// file extension or a folder's default file manager.
+    OpenPath(PathBuf),
+    /// Send a desktop notification (`PlatformServices::send_notification`).
+    /// Carries primitive fields rather than a `quadraui::Notification`
+    /// (which has no `PartialEq`/`Eq` impl) so this enum keeps deriving
+    /// both.
+    Notify {
+        title: String,
+        body: String,
+        urgent: bool,
+    },
+    /// A file/save/folder picker dialog requested through the plugin API,
+    /// resolved by `callback_id` once the user picks or cancels.
+    PluginDialog(PluginDialogRequest),
+    /// Move a file or folder to the platform trash/recycle bin
+    /// (`PlatformServices::move_to_trash`) rather than hard-deleting it.
+    /// Queued by the Explorer delete confirm flow once the user confirms —
+    /// any buffers open under the path are already closed by the time this
+    /// is queued, so the runner only needs to carry out the filesystem move
+    /// and report success/failure back through `Engine::message`. `is_dir`
+    /// is captured at confirm time (before the move) so the runner doesn't
+    /// need to stat a path whose existence is about to change once this
+    /// queue drains.
+    MoveToTrash { path: PathBuf, is_dir: bool },
+}
+
+/// Which `quadraui::PlatformServices` dialog method a [`PluginDialogRequest`]
+/// maps to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginDialogKind {
+    Open,
+    Save,
+    Folder,
+}
+
+/// A file/save/folder dialog requested via `vimcode.platform.show_*_dialog`.
+///
+/// Mirrors `quadraui::FileDialogOptions` field-for-field, but as a local,
+/// `Eq`-able struct — `FileDialogOptions` itself has no `PartialEq`/`Eq`
+/// impl, so it can't live inside `PendingPlatformAction` directly. Converted
+/// to the real `quadraui::FileDialogOptions` only where the dialog is
+/// actually shown (`render::run_pending_platform_action`).
+/// Carries only `callback_id`, with no liveness handle like
+/// [`PluginTimerEntry`]'s `Weak<PluginManager>`. That is safe only because a
+/// replaced `PluginManager` starts with an empty `platform_dialog_callbacks`
+/// map and an id counter reset to 0: resolving a stale `callback_id` against
+/// the new manager misses the lookup instead of firing a stranger's
+/// callback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginDialogRequest {
+    pub kind: PluginDialogKind,
+    pub title: Option<String>,
+    pub initial_dir: Option<PathBuf>,
+    pub initial_filename: Option<String>,
+    pub filters: Vec<(String, Vec<String>)>,
+    pub callback_id: u64,
 }
 
 /// Convert a hex ASCII byte to its numeric value (0–15), or `None`.
@@ -2802,6 +2921,42 @@ struct PluginTimerEntry {
     seq: u64,
 }
 
+/// An in-progress header-divider drag on a `ViewBody::Table`-kind plugin
+/// view. Armed by `route_plugin_view_table_click` on a `HeaderDivider` hit,
+/// consulted by `continue_plugin_view_table_resize_drag` on every later
+/// `MouseMoved`, and cleared on `MouseUp`.
+///
+/// Carries `host` even though the resulting width override itself is
+/// host-independent (`plugin_view_table_col_overrides` is keyed by view
+/// name only): the sidebar and a Tab can host the same view at once, and
+/// `host` is how `continue_plugin_view_table_resize_drag` and the Tab-side
+/// router (`try_route_tab_plugin_table_drag` in `src/app/mouse_tabs.rs`)
+/// each confirm a `MouseMoved`/`MouseUp` belongs to *their* host's drag
+/// before acting on it, rather than both reacting to the same armed drag.
+pub(crate) struct PluginTableColumnDrag {
+    pub view: String,
+    pub host: PluginViewHost,
+    /// The column to the left of the dragged divider, as returned by
+    /// `quadraui::DataTableHit::HeaderDivider`.
+    pub col: usize,
+    /// The view's painted rect the drag is armed against, which puts the
+    /// pointer into the table's own coordinate space on every later move.
+    pub rect: quadraui::Rect,
+    /// The resolved table layout the gesture starts from.
+    ///
+    /// `quadraui::DataTableLayout::drag_divider` is a pure function of the
+    /// pointer position *relative to the layout it is called on*, and that is
+    /// what makes a drag reversible: the dragged column's width plus the
+    /// slack-absorbing last column's are the pre-gesture pair on every move,
+    /// so dragging back to the starting pointer position restores the
+    /// starting widths exactly.
+    pub layout: quadraui::DataTableLayout,
+    /// The snapshot of `Engine::plugin_view_table_col_overrides` for `view`
+    /// the gesture starts from — the `overrides` argument `drag_divider`
+    /// expects alongside `layout`.
+    pub overrides: Vec<Option<f32>>,
+}
+
 pub struct Engine {
     // --- Multi-buffer/window state ---
     pub buffer_manager: BufferManager,
@@ -2823,7 +2978,7 @@ pub struct Engine {
     /// truth for which buffer, if any, is the preview and for applying the
     /// six promotion triggers. See `sync_preview_buffer_id` and
     /// `preview_tab_promote` in `engine/buffers.rs`.
-    preview_tab: WorkspaceController,
+    preview_tab: Workspace,
     /// Cached mirror of `preview_tab`'s current preview document, refreshed
     /// by `sync_preview_buffer_id` after every `preview_tab` mutation.
     pub preview_buffer_id: Option<BufferId>,
@@ -3311,8 +3466,34 @@ pub struct Engine {
     // --- Workspace ---
     /// Path to the loaded `.vimcode-workspace` file, if any.
     pub workspace_file: Option<PathBuf>,
-    /// Resolved workspace root directory (derived from `workspace_file`), if any.
+    /// Resolved workspace root directory (derived from `workspace_file`), if
+    /// any. `None` means **no workspace is open** — the state
+    /// [`Engine::startup_into_no_workspace`] enters for a no-arg GUI launch
+    /// and [`Engine::has_no_workspace`] queries. [`Engine::new_from_state`]
+    /// otherwise always seeds this from the process cwd, so outside that
+    /// entry point `None` only ever appears where a caller (or test)
+    /// deliberately asks for the no-workspace state, e.g.
+    /// `Engine::open_branch_review`'s own "no workspace open" error already
+    /// treats this sentinel the same way.
     pub workspace_root: Option<PathBuf>,
+    /// `true` for a launch naming a *file* path (not a directory) on the
+    /// command line. Read by [`Engine::derived_sidebar_visible`] (via
+    /// [`Engine::sidebar_forced_hidden_by_launch`]) to force the Explorer
+    /// collapsed on that launch, matching `nvim <file>` / `code <file>`,
+    /// regardless of
+    /// `session.explorer_visible`/`settings.explorer_visible_on_startup`.
+    ///
+    /// Set once in [`Engine::startup_inner`], and cleared the moment that
+    /// one-shot launch-time force is consumed by an explicit sidebar
+    /// action — [`Engine::toggle_sidebar`], [`Engine::toggle_sidebar_
+    /// panel`], [`Engine::focus_sidebar_panel`], or [`Engine::open_
+    /// folder`] (which [`Engine::open_recent_workspace`] routes through).
+    /// Left set, this would re-derive `false` forever on every later
+    /// `sync_app_shell_sidebar_visibility()` call, pinning the Explorer
+    /// hidden even after one of those callers explicitly reopened it —
+    /// clearing it there keeps a stale one-shot launch condition from
+    /// outliving the launch it described.
+    file_argument_startup: bool,
     /// Snapshot of user settings before any workspace/folder overlay was applied.
     /// Set when entering a workspace, restored when leaving. `None` if no overlay active.
     pub base_settings: Option<Box<Settings>>,
@@ -3322,10 +3503,10 @@ pub struct Engine {
     pub explorer_has_focus: bool,
     /// Whether the Search sidebar panel has keyboard focus.
     pub search_has_focus: bool,
-    /// quadraui SidebarSystem — owns Search panel (2 sections: Form chrome +
-    /// Tree results) selection, scroll, keyboard nav, and mouse handling.
-    /// Both TUI and GTK call `render()` and `handle()`.
-    pub search_sidebar_system: std::rc::Rc<std::cell::RefCell<quadraui::SidebarSystem>>,
+    /// The Search panel's quadraui `Sidebar` (2 sections: Form chrome +
+    /// Tree results) — selection, scroll, keyboard nav and mouse handling.
+    /// Every backend paints and drives it through `render::SidebarHost`.
+    pub search_sidebar: std::rc::Rc<std::cell::RefCell<crate::render::SidebarHost>>,
     pub search_sidebar_body_rect: std::cell::Cell<quadraui::Rect>,
 
     // --- Source Control panel ---
@@ -3339,10 +3520,10 @@ pub struct Engine {
     pub sc_sections_expanded: [bool; SC_SECTION_COUNT],
     /// Whether the Source Control panel currently has keyboard focus.
     pub sc_has_focus: bool,
-    /// quadraui SidebarSystem — owns SC sidebar (4 sections: Staged Changes,
-    /// Changes, Worktrees, Recent Commits) selection, scroll, keyboard nav,
-    /// and mouse handling. Both TUI and GTK call `render()` and `handle()`.
-    pub sc_sidebar_system: std::rc::Rc<std::cell::RefCell<quadraui::SidebarSystem>>,
+    /// The SC panel's quadraui `Sidebar` (Merge Changes, Staged Changes,
+    /// Changes, Worktrees, Recent Commits) — selection, scroll, keyboard
+    /// nav and mouse handling, through `render::SidebarHost`.
+    pub sc_sidebar: std::rc::Rc<std::cell::RefCell<crate::render::SidebarHost>>,
     pub sc_sidebar_body_rect: std::cell::Cell<quadraui::Rect>,
     /// Cached layout of the SC `quadraui::SidebarPanel` from the last paint.
     /// Click/hover dispatch reads it via `hit_test()` — no per-backend
@@ -3473,6 +3654,12 @@ pub struct Engine {
     pub picker_source: PickerSource,
     /// Current query typed in the picker input.
     pub picker_query: String,
+    /// Byte offset of the insertion cursor within `picker_query`. Kept at
+    /// `picker_query.len()` (cursor pinned to the end) whenever the whole
+    /// string is replaced wholesale (history recall, prefix routing,
+    /// programmatic prefill); `handle_picker_key`'s Left/Right/Home/End/
+    /// BackSpace/insert arms are the only paths that move it independently.
+    pub picker_query_cursor: usize,
     /// Full source items (pre-loaded sources only; empty for live sources like Grep).
     pub picker_all_items: Vec<PickerItem>,
     /// Filtered/scored items currently displayed (capped).
@@ -3652,9 +3839,13 @@ pub struct Engine {
     pub menu_bar_visible: bool,
     /// Whether the menu bar can be fully hidden (true in TUI, false in GTK where it's the title bar).
     pub menu_bar_toggleable: bool,
-    /// quadraui MenuSystem — owns all menu bar + dropdown state and logic.
-    /// Both TUI and GTK call `menu_system.render()` and `menu_system.handle()`.
-    pub menu_system: std::rc::Rc<std::cell::RefCell<quadraui::MenuSystem>>,
+    /// The application menu — quadraui's `AppMenu`, the menu bar and its
+    /// dropdown cascade. Every backend paints it with `AppMenu::render`
+    /// and drives it with `AppMenu::handle_ui_event`, which applies each
+    /// view change to it.
+    pub app_menu: std::rc::Rc<std::cell::RefCell<quadraui::AppMenu>>,
+    /// `app_menu`'s interaction state (the open dropdown's type-ahead).
+    pub app_menu_state: std::rc::Rc<std::cell::RefCell<quadraui::AppMenuState>>,
     /// Cached menu-bar band rect from the last paint. GTK already had this as
     /// a backend-local `Cell<Rect>`; TUI's equivalents are split across
     /// `shell_app.rs` (paint + event dispatch) and `mouse.rs` (legacy mouse
@@ -3699,18 +3890,19 @@ pub struct Engine {
     /// Whether a command-line mouse selection is being actively dragged
     /// (button down, pointer moving) — the counterpart to `cmd_sel` above.
     pub cmd_dragging: std::cell::Cell<bool>,
-    /// quadraui SidebarSystem — owns debug sidebar (4 sections: Variables,
-    /// Watch, Call Stack, Breakpoints) selection, scroll, keyboard nav, and
-    /// mouse handling. Both TUI and GTK call `render()` and `handle()`.
-    pub dap_sidebar_system: std::rc::Rc<std::cell::RefCell<quadraui::SidebarSystem>>,
+    /// The debug panel's quadraui `Sidebar` (Variables, Watch, Call Stack,
+    /// Breakpoints) — selection, scroll, keyboard nav and mouse handling,
+    /// through `render::SidebarHost`.
+    pub dap_sidebar: std::rc::Rc<std::cell::RefCell<crate::render::SidebarHost>>,
     /// Cached body rect from last render frame — used by handle() in event
     /// dispatch to pass the same rect that render() used.
     pub dap_sidebar_body_rect: std::cell::Cell<quadraui::Rect>,
-    /// quadraui TreeController — owns explorer file tree selection, scroll,
-    /// scrollbar, and click hit-testing. Both TUI and GTK call `render()`
-    /// for painting and `handle()` for mouse events. Keyboard dispatch goes
-    /// through `dispatch_explorer_key()` using the navigation primitives.
-    pub explorer_tree: std::rc::Rc<std::cell::RefCell<quadraui::TreeController>>,
+    /// The explorer file tree's quadraui `TreeView` state — selection,
+    /// scroll and the inline rename session — kept by `render::TreeHost`.
+    /// Every backend paints it with `TreeHost::paint` and routes mouse
+    /// events through `TreeHost::handle`. Keyboard dispatch goes through
+    /// `dispatch_explorer_key()` using quadraui's navigation core.
+    pub explorer_tree: std::rc::Rc<std::cell::RefCell<crate::render::TreeHost>>,
     /// Flat visible rows for the explorer tree, rebuilt on demand (toggle,
     /// refresh, reveal). `TreePath` index maps directly into this vec.
     pub explorer_rows: Vec<ExplorerRow>,
@@ -4359,11 +4551,10 @@ pub struct Engine {
     pub(crate) tool_acquire_groups: HashMap<String, lsp_ops::ToolAcquireGroup>,
 
     // --- Extensions sidebar state ---
-    /// quadraui SidebarSystem — owns extensions sidebar (2 sections:
-    /// Installed, Available) selection, scroll, keyboard nav, and mouse
-    /// handling. WholePanel scroll mode. Both TUI and GTK will call
-    /// `render()` and `handle()` once backend migration lands.
-    pub ext_sidebar_system: std::rc::Rc<std::cell::RefCell<quadraui::SidebarSystem>>,
+    /// The extensions panel's quadraui `Sidebar` (Installed, Available) —
+    /// selection, scroll, keyboard nav and mouse handling, in WholePanel
+    /// scroll mode, through `render::SidebarHost`.
+    pub ext_sidebar: std::rc::Rc<std::cell::RefCell<crate::render::SidebarHost>>,
     /// Cached body rect from last render frame — used by handle() in
     /// event dispatch to pass the same rect that render() used.
     pub ext_sidebar_body_rect: std::cell::Cell<quadraui::Rect>,
@@ -4478,10 +4669,10 @@ pub struct Engine {
     /// Scroll offset for the settings panel content.
     pub settings_scroll_top: usize,
     /// Form scroll/scrollbar controller for the settings panel.
-    pub settings_form_controller: std::cell::RefCell<quadraui::FormController>,
+    pub settings_form_controller: std::cell::RefCell<crate::render::FormHost>,
     /// Cached content rect from the last render frame — the same rect
     /// `render_settings_panel` (TUI) / the GTK `PANEL_SETTINGS` arm passed to
-    /// `FormController::render_and_cache`. Hit-testing must reuse this exact
+    /// `FormHost::paint`. Hit-testing must reuse this exact
     /// rect (mirrors `explorer_tree_rect` / `dap_sidebar_body_rect`) rather
     /// than re-deriving it by hand — a hand-derived `y = 2` TUI rect can drift
     /// from the real painted origin when the menu bar (or any other chrome above
@@ -4567,6 +4758,17 @@ pub struct Engine {
     /// reap_stale_plugin_timers_and_spawns` closes any of these whose
     /// `upgrade()` now fails.
     plugin_pickers: HashMap<u64, std::rc::Weak<plugin::PluginManager>>,
+    /// Live `vimcode.terminal.open` handles, keyed by the id
+    /// `PluginManager::register_terminal_callbacks` handed out — same id as
+    /// the `handle_id` stored on the pane's `TerminalSlot::ext_terminal`.
+    /// `Weak` for the same unload-detection reason as `plugin_pickers`:
+    /// when `Engine::set_plugin_manager` replaces the manager, `Self::
+    /// reap_stale_plugin_timers_and_spawns` closes any of these panes whose
+    /// `upgrade()` now fails ("closing the extension closes its
+    /// terminals"). There is no separate handle struct here (unlike
+    /// `plugin_spawns`) — the actual resource is the `TerminalSlot` already
+    /// tracked in `terminal_panes`, found back by matching `handle_id`.
+    plugin_terminals: HashMap<u64, std::rc::Weak<plugin::PluginManager>>,
     /// Live `vimcode.http.request` handles, keyed by the id
     /// `PluginManager::register_http_callback` handed out. Polled from
     /// `poll_idle` via [`Self::poll_plugin_http`]. Same "spawn a background
@@ -4605,12 +4807,16 @@ pub struct Engine {
     pub ai_leader_toggle_pending: String,
     /// Channel for receiving the AI response from the background thread.
     pub ai_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
-    /// quadraui ChatController — owns the AI sidebar's transcript scroll,
-    /// multi-line input buffer/cursor/history, and scrollbar-drag state.
-    /// Both TUI and GTK call `render()` for painting and `handle()`
-    /// for mouse/keyboard events via the shared `render::route_ai_chat_event`
-    /// wrapper.
-    pub ai_chat: std::rc::Rc<std::cell::RefCell<quadraui::ChatController>>,
+    /// The AI sidebar's quadraui `Chat` descriptor — its transcript,
+    /// transcript scroll, input buffer and caret, focused turn and collapsed
+    /// turns. Painted by `render::paint_ai_chat` and driven by
+    /// `render::route_ai_chat_event`, which applies every `ChatEvent` the
+    /// widget reports back onto it.
+    pub ai_chat: std::rc::Rc<std::cell::RefCell<quadraui::Chat>>,
+    /// The `Chat` widget's own interaction state (input history, the
+    /// text-edit core's per-focus state, scrollbar drag), kept beside the
+    /// descriptor and lent to the widget for every paint and event.
+    pub ai_chat_state: std::rc::Rc<std::cell::RefCell<quadraui::ChatState>>,
     /// Cached rect from last render frame — used by `route_ai_chat_event` so
     /// keyboard/mouse dispatch computes the same layout `render()` painted.
     pub ai_chat_rect: std::cell::Cell<quadraui::Rect>,
@@ -4667,6 +4873,10 @@ pub struct Engine {
     swap_last_write: std::time::Instant,
     /// Pending swap recovery data (used by the dialog system).
     pub pending_swap_recovery: Option<SwapRecovery>,
+    /// Full text of the previous run's crash log, held between
+    /// `Engine::offer_crash_report_if_pending` showing the `"crash_report"`
+    /// dialog and `process_dialog_result` acting on the user's choice.
+    pub pending_crash_report: Option<String>,
     /// Modal dialog displayed over the editor.
     pub dialog: Option<Dialog>,
 
@@ -4710,10 +4920,10 @@ pub struct Engine {
     /// The map is seeded when the `PluginManager` is attached, so a view-backed
     /// panel is distinguishable from a tree panel before its first render.
     pub plugin_views: HashMap<String, crate::core::plugin_ui::PluginView>,
-    /// The shared `quadraui::FormController` a plugin view is painted through —
+    /// The shared `quadraui::ScrolledForm` a plugin view is painted through —
     /// the same compose-tier host the Settings panel uses, so neither backend
     /// needs per-backend row geometry for plugin UI.
-    pub plugin_view_form_controller: std::cell::RefCell<quadraui::FormController>,
+    pub plugin_view_form_controller: std::cell::RefCell<crate::render::FormHost>,
     /// The exact rect the last frame painted the plugin view's form into, cached
     /// for the click router (same contract as
     /// [`Engine::settings_form_rect`](Self::settings_form_rect)).
@@ -4731,6 +4941,47 @@ pub struct Engine {
     /// Primed on focus (`Engine::plugin_view_focus_field`) from the field's
     /// then-current declared value; cleared on blur.
     pub plugin_view_text_edit: Option<crate::core::plugin_ui::PluginViewTextEditState>,
+    /// Local interaction state for whichever plugin-view `combo_box` field
+    /// currently has keyboard focus — the `combo_box` twin of
+    /// `plugin_view_text_edit`, same "one field suffices, only one surface
+    /// holds focus" reasoning. quadraui's `ScrolledForm` keeps no shadow
+    /// cache of its own for `FieldKind::ComboBox` (unlike `FieldKind::
+    /// DatePicker`'s scrub position), so vimcode supplies the embedded
+    /// `quadraui::ComboBox`'s `text`/`open`/`highlighted` fresh from here
+    /// every render — see
+    /// [`crate::core::plugin_ui::PluginViewComboBoxEditState`]'s doc. Created
+    /// on demand by the first key that touches a focused `combo_box` field;
+    /// cleared on blur, commit (Enter) or cancel (Escape).
+    pub plugin_view_combo_edit: Option<crate::core::plugin_ui::PluginViewComboBoxEditState>,
+    /// The on-screen layout (field rect, plus the open dropdown's own
+    /// bounds and per-option rects) the last frame painted
+    /// `plugin_view_combo_edit`'s field into, keyed by `(view, field_id)` and
+    /// cached for the click router the same way
+    /// `plugin_view_modal_rect`/`plugin_view_*_form_rect` cache their own
+    /// paint-time geometry — a live `Backend` (needed to resolve it via
+    /// `ScrolledForm::field_rect`) isn't available at click time.
+    ///
+    /// Unlike those per-host cells, this one is shared across all four form
+    /// hosts (tab, sidebar, dock, modal) because `plugin_view_combo_edit`
+    /// itself is global — only one field can hold keyboard focus at a time.
+    /// All hosts paint in the same frame, so the key lets a host that isn't
+    /// painting the edited view tell the cache is simply not its own,
+    /// rather than clearing it out from under whichever host *did* just
+    /// cache it: `None`, or `Some` keyed by a different `(view, field_id)`,
+    /// is left untouched. `None` whenever no `combo_box` field is being
+    /// edited or its dropdown is closed. Written by
+    /// `render::paint_plugin_view_combo_box_dropdown`; read by
+    /// `render::route_plugin_view_combo_box_dropdown_click`.
+    pub plugin_view_combo_dropdown_layout:
+        std::cell::RefCell<Option<(String, String, crate::core::plugin_ui::ComboDropdownLayout)>>,
+    /// Local interaction state for whichever plugin-view `number_input`
+    /// field currently has keyboard focus — the `number_input` twin of
+    /// `plugin_view_combo_edit`, same "quadraui's `ScrolledForm` keeps no
+    /// shadow cache of its own" reasoning. Created on demand by the first
+    /// digit typed into a focused `number_input` field; cleared on blur,
+    /// a stepper step/commit (Enter) or cancel (Escape) — see
+    /// [`crate::core::plugin_ui::PluginViewNumberEditState`]'s doc.
+    pub plugin_view_number_edit: Option<crate::core::plugin_ui::PluginViewNumberEditState>,
     /// Flat selection index for a `vimcode.ui.register_view` view hosted as an
     /// editor-area tab — the tab twin of `ext_panel_selected`. Kept separate
     /// from `ext_panel_selected` (rather than shared) because the sidebar and a
@@ -4743,11 +4994,11 @@ pub struct Engine {
     /// twin of `ext_panel_scroll_top`, kept separate for the same reason as
     /// `plugin_view_tab_selected`.
     pub plugin_view_tab_scroll_top: usize,
-    /// The `quadraui::FormController` an editor-tab-hosted plugin view is
+    /// The `quadraui::ScrolledForm` an editor-tab-hosted plugin view is
     /// painted through — kept separate from `plugin_view_form_controller`
     /// (the sidebar's) so a simultaneously-visible sidebar view and tab view
     /// don't overwrite each other's cached click-routing geometry.
-    pub plugin_view_tab_form_controller: std::cell::RefCell<quadraui::FormController>,
+    pub plugin_view_tab_form_controller: std::cell::RefCell<crate::render::FormHost>,
     /// The exact rect the last frame painted the editor-tab-hosted plugin
     /// view's form into (tab twin of `plugin_view_form_rect`).
     pub plugin_view_tab_form_rect: std::cell::Cell<quadraui::Rect>,
@@ -4761,7 +5012,7 @@ pub struct Engine {
     /// because `open_plugin_view_tab` runs through the immediate (`live_engine`)
     /// API, which has no `PluginCallContext` to queue into.
     pub(crate) plugin_view_tab_pending_refresh: Vec<String>,
-    /// The shared `quadraui::TreeController` a `ViewBody::Tree`-kind plugin
+    /// The shared `quadraui::TreeView` a `ViewBody::Tree`-kind plugin
     /// view is painted through in the sidebar — the `Tree` twin of
     /// `plugin_view_form_controller`. Selection is a `TreePath` (an index
     /// chain into the plugin-declared `ViewTreeNode` hierarchy), resolved
@@ -4777,13 +5028,13 @@ pub struct Engine {
     /// active, so a per-view id would have to change out from under a
     /// live, possibly-retained widget identity every time the active view
     /// switched.
-    pub plugin_view_tree_controller: std::rc::Rc<std::cell::RefCell<quadraui::TreeController>>,
+    pub plugin_view_tree_controller: std::rc::Rc<std::cell::RefCell<crate::render::TreeHost>>,
     /// Tab twin of `plugin_view_tree_controller`, kept separate for the same
     /// reason `plugin_view_tab_form_controller` is kept separate from
     /// `plugin_view_form_controller`.
-    pub plugin_view_tab_tree_controller: std::rc::Rc<std::cell::RefCell<quadraui::TreeController>>,
-    /// The `Backend::list_layout` cached from the last frame that painted a
-    /// `ViewBody::List`-kind plugin view in the sidebar, alongside
+    pub plugin_view_tab_tree_controller: std::rc::Rc<std::cell::RefCell<crate::render::TreeHost>>,
+    /// The list-local `ListViewLayout` the `ListView` widget resolved in the
+    /// last frame that painted a `ViewBody::List`-kind plugin view in the sidebar, alongside
     /// the rect it was resolved against — same "paint caches, click reads"
     /// split as `Engine::ext_panel_tree_layout` / `Engine::board_layout`.
     /// `selected_idx`/`scroll_offset` are *not* re-derived from here; they
@@ -4797,6 +5048,25 @@ pub struct Engine {
     #[allow(clippy::type_complexity)]
     pub plugin_view_tab_list_layout:
         std::cell::RefCell<Option<(quadraui::Rect, quadraui::ListViewLayout)>>,
+    /// The list-local `ListViewLayout` the `ListView` widget resolved in the
+    /// last frame that painted the welcome panel's recent-folders list (`EditorOp::Welcome`), alongside
+    /// the rect it was resolved against — same "paint caches, click reads"
+    /// split as `plugin_view_list_layout`. Rows are hit-tested from this
+    /// cache rather than re-derived, so a click lands on exactly what was
+    /// last painted.
+    #[allow(clippy::type_complexity)]
+    pub welcome_list_layout: std::cell::RefCell<Option<(quadraui::Rect, quadraui::ListViewLayout)>>,
+    /// The `Backend::button_layout` cached from the last frame that painted
+    /// the welcome panel's "Open Folder" button, alongside the rect it was
+    /// resolved against — the `welcome_list_layout` twin for the panel's one
+    /// button.
+    #[allow(clippy::type_complexity)]
+    pub welcome_button_layout: std::cell::RefCell<Option<(quadraui::Rect, quadraui::ButtonLayout)>>,
+    /// Which welcome-panel widget a keyboard activation (Enter) acts on.
+    /// Navigated with j/k while `has_no_workspace()` is true; painted into
+    /// the `Button`/`ListView` focus flags so the highlight tracks what
+    /// Enter would do.
+    pub welcome_focus: WelcomeFocus,
     /// The `Backend::data_table_layout` cached from the last frame that
     /// painted a `ViewBody::Table`-kind plugin view in the sidebar.
     /// Tab twin is `plugin_view_tab_table_layout`.
@@ -4807,6 +5077,83 @@ pub struct Engine {
     #[allow(clippy::type_complexity)]
     pub plugin_view_tab_table_layout:
         std::cell::RefCell<Option<(quadraui::Rect, quadraui::DataTableLayout)>>,
+    /// The `ChartLayout` returned by `DrawsPrimitives::draw_primitive` for the last
+    /// frame that painted a `ViewBody::Chart`-kind plugin view in the
+    /// sidebar. Unlike `plugin_view_table_layout`, no rect is carried
+    /// alongside it: `ChartLayout` is already in the ABSOLUTE frame (see
+    /// `DrawsPrimitives::draw_primitive`'s doc), so there's nothing to shift click
+    /// coordinates by. `Chart` has no scroll or persistent selection state
+    /// of its own (unlike `List`/`Table`), so this is the only piece of
+    /// plugin-view-chart state `Engine` needs to carry.
+    pub plugin_view_chart_layout: std::cell::RefCell<Option<quadraui::ChartLayout>>,
+    /// Tab twin of `plugin_view_chart_layout`.
+    pub plugin_view_tab_chart_layout: std::cell::RefCell<Option<quadraui::ChartLayout>>,
+    /// The chrome line height `DrawsPrimitives::draw_primitive` actually
+    /// painted a `ViewBody::MessageList`-kind sidebar view's rows at, for
+    /// `route_plugin_view_message_list_click`'s `MessageList::hit_test`
+    /// call. Unlike `ListView`/`DataTable`/`Chart`, `MessageList` has no
+    /// `Backend::*_layout` entry point of its own returning a hit-testable
+    /// geometry — this vimcode-owned row math is the only one there is, so
+    /// it must use the exact line height the paint call used. A live
+    /// `Backend::measure()` queried later, at click time, is not that
+    /// value: `GtkBackend::current_line_height` is a transient per-paint-
+    /// call field, already overwritten by whatever else the frame paints
+    /// after the sidebar, which would otherwise resolve a click against
+    /// the wrong row.
+    pub plugin_view_message_list_line_height: std::cell::Cell<f32>,
+    /// Tab twin of `plugin_view_message_list_line_height`.
+    pub plugin_view_tab_message_list_line_height: std::cell::Cell<f32>,
+    /// Column-width overrides for `ViewBody::Table`-kind views, keyed by
+    /// view name and indexed by column — mirrors
+    /// `quadraui::DataTable::column_overrides` exactly, recomputed by
+    /// `quadraui::DataTableLayout::drag_divider` as the user drags a header
+    /// divider. Deliberately **not** split into a sidebar/tab twin pair like
+    /// every other piece of plugin-view-table state above: a column's width
+    /// is a property of the table's layout, which a plugin shares across
+    /// whichever host currently displays it, not of which host holds
+    /// keyboard focus right now (the thing the twin pairs exist to track).
+    pub plugin_view_table_col_overrides: HashMap<String, Vec<Option<f32>>>,
+    /// The active sort for `ViewBody::Table`-kind views, keyed by view name:
+    /// `(column, direction)`, absent when the table is painted in the
+    /// plugin's declared row order. Cycled by a header click
+    /// (unsorted → ascending → descending → unsorted).
+    ///
+    /// vimcode owns the row order because `quadraui::DataTable::sort` is
+    /// indicator-only — quadraui paints the arrow glyph on the sorted header
+    /// and never reorders `rows`. Keyed by view name and not split into a
+    /// sidebar/tab twin pair for the same reason
+    /// `plugin_view_table_col_overrides` isn't: a sort is a property of the
+    /// table the plugin declared, shared by whichever host displays it.
+    pub plugin_view_table_sort: HashMap<String, (usize, quadraui::SortDirection)>,
+    /// The multi-selection set for a `multi_select: true` `ViewBody::Table`-
+    /// kind view, keyed by view name and holding *declared* row indices
+    /// (stable across a header-sort reorder, matching `ItemSelected::index`'s
+    /// own convention) — sorted ascending and deduplicated, the same
+    /// guarantee `quadraui::apply_selection_gesture` already returns.
+    /// Additive to (never a replacement for) the single-row cursor
+    /// `Engine::plugin_view_selected` tracks: both update on every click, so
+    /// a plugin that ignores `multi_select` sees exactly the behaviour it
+    /// always has. Keyed by view name and not split into a sidebar/tab twin
+    /// pair for the same reason `plugin_view_table_col_overrides` isn't — a
+    /// multi-selection is a property of the table the plugin declared, shared
+    /// by whichever host displays it.
+    pub plugin_view_table_multi_selected: HashMap<String, Vec<usize>>,
+    /// The anchor row a `Shift`-extended range selection is measured from,
+    /// keyed by view name alongside `plugin_view_table_multi_selected`. Set
+    /// to the clicked row's *display* position (not its declared index) on
+    /// every non-range gesture (`Replace`/`Toggle`) so the next
+    /// `Shift`-click always ranges contiguously over the rows the user can
+    /// see on screen — the only space `quadraui::SelectionGesture::Range`'s
+    /// `lo..=hi` can safely span once a header sort has reordered the rows.
+    /// The resulting display-position range is mapped through the active
+    /// row order back to declared indices before it's stored or dispatched.
+    /// A stored position can outlive the rows it indexed — a plugin may
+    /// `ui.refresh` a shorter row set between two gesture clicks — so
+    /// readers clamp it to the current row count.
+    pub plugin_view_table_selection_anchor: HashMap<String, usize>,
+    /// The in-progress header-divider drag on a `ViewBody::Table`-kind view,
+    /// if any — see `PluginTableColumnDrag`'s doc for its fields' meaning.
+    pub(crate) plugin_view_table_resize_drag: Option<PluginTableColumnDrag>,
     /// The selected *column* within a `ViewBody::Table`-kind view's selected
     /// row, in the sidebar. Separate from `ext_panel_selected` (which is the
     /// row) because a table author may mark more than one column `editable`
@@ -4819,6 +5166,100 @@ pub struct Engine {
     /// Tab twin of `ext_panel_table_col`, kept separate for the same reason
     /// `plugin_view_tab_selected` is kept separate from `ext_panel_selected`.
     pub plugin_view_tab_table_col: usize,
+    /// Flat selection index for a `vimcode.ui.register_view` view docked into
+    /// the bottom panel (`Engine::open_plugin_view_dock`) — the dock twin of
+    /// `plugin_view_tab_selected`, kept separate for the same reason: the
+    /// sidebar, an editor tab and the dock can each be showing a different
+    /// view at once.
+    pub plugin_view_dock_selected: usize,
+    /// Scroll offset for a dock-hosted plugin view — the dock twin of
+    /// `plugin_view_tab_scroll_top`.
+    pub plugin_view_dock_scroll_top: usize,
+    /// The `quadraui::ScrolledForm` a dock-hosted plugin view is painted
+    /// through — the dock twin of `plugin_view_tab_form_controller`, kept
+    /// separate so a simultaneously-visible tab/sidebar view and the dock
+    /// view don't overwrite each other's cached click-routing geometry.
+    pub plugin_view_dock_form_controller: std::cell::RefCell<crate::render::FormHost>,
+    /// The exact rect the last frame painted the dock-hosted plugin view's
+    /// form into (dock twin of `plugin_view_tab_form_rect`).
+    pub plugin_view_dock_form_rect: std::cell::Cell<quadraui::Rect>,
+    /// Dock twin of `plugin_view_tab_table_col`. The dock does not yet paint
+    /// `Table`-kind views (only `Form` and `TextView` are wired), so this
+    /// is only reachable in practice via the generic per-host accessor
+    /// below — it exists purely to keep that accessor exhaustive over every
+    /// `PluginViewHost`.
+    pub plugin_view_dock_table_col: usize,
+    /// Which item (within its own `buttons`/`toggles` list) the keyboard
+    /// would activate next, when the sidebar's currently-focused field
+    /// (`ext_panel_selected`) is a `ViewFieldKind::Buttons`/`Toggles` row —
+    /// `Left`/`Right`/`h`/`l` move it, `Enter`/`Space` activates it.
+    /// `Engine::plugin_view_focus_field` reseeds this to the row's first
+    /// enabled item every time field-level focus moves, including onto the
+    /// same row again, so leaving and re-entering a row never remembers a
+    /// stale position. Meaningless (and never read) while the focused
+    /// field isn't one of those two kinds — same "only valid for its own
+    /// field kind" contract `ext_panel_table_col` already has for `Table`.
+    pub ext_panel_row_focus: usize,
+    /// Tab twin of `ext_panel_row_focus`, kept separate for the same reason
+    /// `plugin_view_tab_selected` is kept separate from `ext_panel_selected`.
+    pub plugin_view_tab_row_focus: usize,
+    /// Dock twin of `ext_panel_row_focus`.
+    pub plugin_view_dock_row_focus: usize,
+    /// The `vimcode.ui.register_view` view currently shown as a centred
+    /// modal over the editor (`Engine::open_plugin_view_modal`), if any.
+    /// There is a single modal slot: opening another view replaces it, and
+    /// opening the same view again just re-focuses it. While `Some`, the
+    /// modal owns every key (`Engine::handle_key`) and every click
+    /// (`App::handle_mouse_click_msg`) until `Escape`, an outside click or
+    /// `vimcode.ui.close_view` dismisses it.
+    pub plugin_view_modal: Option<String>,
+    /// Flat selection index for the modal-hosted plugin view — the modal
+    /// twin of `plugin_view_dock_selected`.
+    pub plugin_view_modal_selected: usize,
+    /// Scroll offset for the modal-hosted plugin view.
+    pub plugin_view_modal_scroll_top: usize,
+    /// The `quadraui::ScrolledForm` the modal-hosted plugin view is
+    /// painted through, kept separate from the tab/dock/sidebar controllers
+    /// so a view painted beneath the modal can't clobber its click geometry.
+    pub plugin_view_modal_form_controller: std::cell::RefCell<crate::render::FormHost>,
+    /// The exact rect the last frame painted the modal-hosted view's body
+    /// into — the click router hit-tests against this.
+    pub plugin_view_modal_form_rect: std::cell::Cell<quadraui::Rect>,
+    /// The whole rect (title bar included) the last frame painted the
+    /// plugin-view modal into — a click inside it never dismisses the modal.
+    pub plugin_view_modal_rect: std::cell::Cell<quadraui::Rect>,
+    /// Modal twin of `plugin_view_dock_table_col` (kept for the per-host
+    /// accessor's exhaustiveness; the modal paints `Form` and `TextView`).
+    pub plugin_view_modal_table_col: usize,
+    /// Modal twin of `ext_panel_row_focus`.
+    pub plugin_view_modal_row_focus: usize,
+    /// Who owned the keyboard when the plugin-view modal took it, so
+    /// dismissing the modal hands focus back there instead of to the
+    /// editor. `None` whenever no modal is open.
+    pub(crate) plugin_view_modal_prev_focus: Option<PluginViewModalFocus>,
+    /// Every currently-open `location = "float"` view, keyed by name — see
+    /// `vimcode.ui.open_view`'s `"float"` location and
+    /// `crate::core::plugin_ui::PluginViewFloatSpec`'s doc. Unlike the
+    /// dock/modal's single reusable slot, any number of floats may be open
+    /// at once under different names (e.g. a completion popup and a
+    /// signature-help popup together), so this is a map rather than flat
+    /// `Engine` fields the way `plugin_view_modal_*`/`bottom_panel_kind`
+    /// are. Populated by `Engine::open_plugin_view_float`, removed by
+    /// `Engine::close_plugin_view_float` and by `Engine::close_plugin_view`
+    /// when its `name` argument matches.
+    pub(crate) plugin_views_float: HashMap<String, crate::core::plugin_ui::PluginViewFloatSpec>,
+    /// The `quadraui::ScrolledForm` a `location = "float"` view's
+    /// field-stack `Form` default is painted through — the float twin of
+    /// `plugin_view_modal_form_controller`. Any number of floats may be
+    /// open at once (`Self::plugin_views_float`'s doc), but they paint
+    /// sequentially within one frame, so one shared, repeatedly-repopulated
+    /// controller is enough: the same "one long-lived object reused by
+    /// whichever view is current" precedent `plugin_view_tab_form_controller`
+    /// already relies on for simultaneously-visible tab windows. A float
+    /// never holds keyboard focus today (`PluginViewHost::Float`'s doc), so
+    /// nothing reads this controller's cached click-routing geometry back —
+    /// only its paint output is observed.
+    pub plugin_view_float_form_controller: std::cell::RefCell<crate::render::FormHost>,
     /// Per-panel section expanded state.
     pub ext_panel_sections_expanded: HashMap<String, Vec<bool>>,
     /// Per-panel tree item expand state: (panel_name, item_id) → expanded.
@@ -4831,16 +5272,32 @@ pub struct Engine {
     /// Signals backends to switch the sidebar to this extension panel on the next frame.
     /// Set by `panel.reveal()` — backends check + clear each frame.
     pub ext_panel_focus_pending: Option<String>,
+    /// Items a plugin declared via `vimcode.panel.set_context_menu` while
+    /// handling the `panel_context_menu` event this call turn — `(panel_name,
+    /// items)`. `Engine::open_ext_panel_context_menu` reads this right after
+    /// firing that event and clears it either way, so a stale menu from an
+    /// earlier right-click can never leak into a later one.
+    pub ext_panel_context_menu_pending: Option<(String, Vec<ContextMenuItem>)>,
     /// Extension panel help popup state
     pub ext_panel_help_open: bool,
     /// Extension panel help bindings: panel_name -> [(key, description)]
     pub ext_panel_help_bindings: HashMap<String, Vec<(String, String)>>,
-    /// The `AppShellLayout::sidebar_content_bounds` rect `render_ext_panel` was
+    /// Plugin (file-stem) names loaded from each installed extension's
+    /// directory, keyed by extension name — e.g. `"sql-tool" ->
+    /// ["sql_tool"]`. Captured by `Engine::plugin_init` as the exact slice
+    /// of `PluginManager::plugins` that one extension's
+    /// `mgr.load_plugins_dir(&ext_dir, ...)` call appended, so it is
+    /// correct regardless of whether a script's file-stem matches the
+    /// extension's own name. Used by `Engine::ext_contributions_markdown`
+    /// to attribute commands/keymaps/panels/views back to the extension
+    /// that declared them.
+    pub ext_plugin_names: HashMap<String, Vec<String>>,
+    /// The `ShellLayout::sidebar_content_bounds` rect `render_ext_panel` was
     /// last painted into — i.e. its own `area` parameter, verbatim, *before*
     /// subtracting the panel's own header/search chrome. Originally read by click
     /// routing to avoid re-deriving the sidebar content's top row from the
     /// menu-bar row count by hand — that hand-rolled arithmetic never budgeted
-    /// for `AppShellLayout`'s own one-row sidebar header *above*
+    /// for `ShellLayout`'s own one-row sidebar header *above*
     /// `sidebar_content_bounds`, landing every click one row low. Click and
     /// hover routing moved onto `ext_panel_tree_layout` below (a real
     /// multi-section panel has no single row height for this field's rect to
@@ -4849,7 +5306,7 @@ pub struct Engine {
     /// machinery. Mirrors `explorer_tree_rect` / `dap_sidebar_body_rect`'s
     /// "cache what was actually painted" pattern.
     pub ext_panel_content_rect: std::cell::Cell<quadraui::Rect>,
-    /// The `Backend::tree_layout` result for the plugin panel's tree body,
+    /// The `DrawsPrimitives::layout_primitive` result for the plugin panel's tree body,
     /// paired with the body rect (chrome excluded) it was computed
     /// against — cached by whichever paint arm ran this frame
     /// (`tui_main::panels::render_ext_panel` or `App::
@@ -4862,12 +5319,19 @@ pub struct Engine {
     /// `line_height * 1.4` (`quadraui::TreeStyle::row_height`'s own doc).
     /// Every real plugin panel has more than one section, so it has no
     /// single row height a linear formula could hit-test against on those
-    /// backends — only `Backend::tree_layout`'s own per-row bounds (the
-    /// same ones `Backend::draw_tree` painted with) resolve correctly.
+    /// backends — only `DrawsPrimitives::layout_primitive`'s own per-row bounds (the
+    /// same ones `DrawsPrimitives::draw_primitive` painted with) resolve correctly.
     /// `None` when nothing is currently painted (no live registration, or
     /// the panel's body has zero height this frame).
     pub ext_panel_tree_layout:
         std::cell::RefCell<Option<(quadraui::Rect, quadraui::TreeViewLayout)>>,
+    /// Hit regions for the active plugin panel's `toolbar` button row
+    /// (`vimcode.panel.register`'s `toolbar` option) — populated from
+    /// `SidebarPanelBodyLayout::status_bar_hit_regions` when that panel's
+    /// chrome includes a toolbar bar. Mirrors `explorer_toolbar_hits`: paint
+    /// writes the rect/hit regions, `render::ext_panel_toolbar_hit_at` reads
+    /// them. Empty when the active panel registers no `toolbar`.
+    pub ext_panel_toolbar_hits: std::cell::RefCell<Vec<(quadraui::Rect, quadraui::StatusBarHit)>>,
 
     // --- Notifications (background operation progress) ---
     /// Active notifications (spinner/bell indicators in status bar).
@@ -4957,6 +5421,16 @@ pub struct Engine {
     /// ctx.open_urls { self.open_url(&url); }` loop.
     pub pending_platform_actions: Vec<PendingPlatformAction>,
 
+    /// The runner's `quadraui::BackendCaps`, cached once at startup —
+    /// mirrors `App::keyboard_enhanced`'s pattern (`src/app/shell.rs`'s
+    /// `ShellApp::setup`) but keeps the whole struct rather than a single
+    /// bool, since `vimcode.platform.has(...)` needs to answer for several
+    /// capabilities and `Engine` (unlike `App`) is reachable from Lua
+    /// bindings via `with_live_engine`. Defaulted to `BackendCaps::empty()`
+    /// until `setup` runs, so a check made before then degrades to "no
+    /// capability", never a stale guess.
+    pub backend_caps: quadraui::BackendCaps,
+
     /// Inline rename state for the explorer sidebar.  When `Some`, the
     /// sidebar row matching `path` should render an editable text input
     /// instead of the plain filename.
@@ -4966,8 +5440,8 @@ pub struct Engine {
     /// a temporary editable row is inserted in the tree under `parent_dir`.
     pub explorer_new_entry: Option<ExplorerNewEntryState>,
 
-    // --- AppShell (activity bar + sidebar state) ---
-    pub app_shell: quadraui::AppShell,
+    // --- ShellView (activity bar + sidebar state) ---
+    pub app_shell: quadraui::ShellView,
 
     // --- File watching (external modification detection) ---
     /// Cross-platform file watcher (notify crate). Watches open buffer files for changes.
@@ -4990,7 +5464,7 @@ pub struct Engine {
     /// Busy-spinner animation frame, advanced by `poll_idle` once
     /// per tick while any `acp_sessions` entry is `ai_streaming` — the app-
     /// owned counter `quadraui::Spinner`'s own doc says a host must drive
-    /// (`ChatController::set_spinner_frame`, painted by
+    /// (`Chat::set_spinner_frame`, painted by
     /// `render::populate_ai_chat_controller`). Left unchanged while idle,
     /// same "app decides when frames advance, primitive has no timer of its
     /// own" contract every other quadraui `Spinner` adopter follows.
@@ -5035,7 +5509,7 @@ impl Engine {
     /// state in the first place, including `settings_mtime` (also an ambient
     /// disk read via `Settings::settings_file_path()` + `fs::metadata`, left
     /// as `None` here rather than snuck back in).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn new_for_test() -> Self {
         Self::new_from_state(
             Settings::default(),
@@ -5079,7 +5553,7 @@ impl Engine {
             next_group_id: 1,
             next_window_id: 2,
             next_tab_id: 2,
-            preview_tab: WorkspaceController::new("vimcode:preview"),
+            preview_tab: Workspace::new("vimcode:preview"),
             preview_buffer_id: None,
             mode: Mode::Normal,
             command_buffer: String::new(),
@@ -5227,16 +5701,20 @@ impl Engine {
             confirm_sub: None,
             workspace_file: None,
             workspace_root: Some(cwd.clone()),
+            file_argument_startup: false,
             base_settings: None,
             explorer_has_focus: false,
             search_has_focus: false,
-            search_sidebar_system: {
-                let mut s = quadraui::SidebarSystem::new(vec![
-                    quadraui::SidebarSectionDef::form("chrome", "SEARCH"),
-                    quadraui::SidebarSectionDef::new("results", "RESULTS"),
-                ]);
-                s.set_navigation_mode(quadraui::NavigationMode::Selection);
-                s.set_allow_collapse(false);
+            search_sidebar: {
+                let mut s = crate::render::SidebarHost::new(
+                    "search-sidebar",
+                    &[
+                        quadraui::SidebarSectionDef::form("chrome", "SEARCH"),
+                        quadraui::SidebarSectionDef::new("results", "RESULTS"),
+                    ],
+                );
+                s.sidebar.navigation_mode = quadraui::NavigationMode::Selection;
+                s.sidebar.allow_collapse = false;
                 std::rc::Rc::new(std::cell::RefCell::new(s))
             },
             search_sidebar_body_rect: std::cell::Cell::new(quadraui::Rect::new(0.0, 0.0, 0.0, 0.0)),
@@ -5245,20 +5723,23 @@ impl Engine {
             sc_selected: 0,
             sc_sections_expanded: [true; SC_SECTION_COUNT],
             sc_has_focus: false,
-            sc_sidebar_system: {
+            sc_sidebar: {
                 // Order matters — it is the painted order, and the
                 // `SC_SECTION_*` constants index it. MERGE CHANGES sits
                 // above STAGED CHANGES, matching VS Code.
-                let mut s = quadraui::SidebarSystem::new(vec![
-                    quadraui::SidebarSectionDef::new("merge", "MERGE CHANGES"),
-                    quadraui::SidebarSectionDef::new("staged", "STAGED CHANGES"),
-                    quadraui::SidebarSectionDef::new("changes", "CHANGES"),
-                    quadraui::SidebarSectionDef::new("worktrees", "WORKTREES"),
-                    quadraui::SidebarSectionDef::new("log", "RECENT COMMITS"),
-                ]);
-                s.set_navigation_mode(quadraui::NavigationMode::Selection);
-                s.set_scroll_mode(quadraui::ScrollMode::WholePanel);
-                s.set_allow_collapse(true);
+                let mut s = crate::render::SidebarHost::new(
+                    "sc-sidebar",
+                    &[
+                        quadraui::SidebarSectionDef::new("merge", "MERGE CHANGES"),
+                        quadraui::SidebarSectionDef::new("staged", "STAGED CHANGES"),
+                        quadraui::SidebarSectionDef::new("changes", "CHANGES"),
+                        quadraui::SidebarSectionDef::new("worktrees", "WORKTREES"),
+                        quadraui::SidebarSectionDef::new("log", "RECENT COMMITS"),
+                    ],
+                );
+                s.sidebar.navigation_mode = quadraui::NavigationMode::Selection;
+                s.sidebar.scroll_mode = quadraui::ScrollMode::WholePanel;
+                s.sidebar.allow_collapse = true;
                 std::rc::Rc::new(std::cell::RefCell::new(s))
             },
             sc_sidebar_body_rect: std::cell::Cell::new(quadraui::Rect::new(0.0, 0.0, 0.0, 0.0)),
@@ -5301,6 +5782,7 @@ impl Engine {
             picker_open: false,
             picker_source: PickerSource::Files,
             picker_query: String::new(),
+            picker_query_cursor: 0,
             picker_all_items: Vec::new(),
             picker_items: Vec::new(),
             picker_selected: 0,
@@ -5351,31 +5833,40 @@ impl Engine {
             terminal_maximized: false,
             menu_bar_visible: false,
             menu_bar_toggleable: false,
-            menu_system: std::rc::Rc::new(std::cell::RefCell::new(quadraui::MenuSystem::new(
-                Vec::new(),
-            ))),
+            // A printable key in an open dropdown reaches the editor (the
+            // dropdown closes on it) rather than jumping the highlight.
+            app_menu: {
+                let mut menus =
+                    quadraui::AppMenu::new(quadraui::WidgetId::new("menu-system-bar"), Vec::new());
+                menus.typeahead = false;
+                std::rc::Rc::new(std::cell::RefCell::new(menus))
+            },
+            app_menu_state: std::rc::Rc::new(std::cell::RefCell::new(
+                quadraui::AppMenuState::default(),
+            )),
             menu_bar_rect: std::cell::Cell::new(quadraui::Rect::default()),
             hamburger_stale_click_guard: false,
             global_status_rect: std::cell::Cell::new(quadraui::Rect::default()),
             command_line_rect: std::cell::Cell::new(quadraui::Rect::default()),
             cmd_sel: std::cell::Cell::new(None),
             cmd_dragging: std::cell::Cell::new(false),
-            dap_sidebar_system: {
-                let mut s = quadraui::SidebarSystem::new(vec![
-                    quadraui::SidebarSectionDef::new("vars", "VARIABLES"),
-                    quadraui::SidebarSectionDef::new("watch", "WATCH"),
-                    quadraui::SidebarSectionDef::new("stack", "CALL STACK"),
-                    quadraui::SidebarSectionDef::new("bps", "BREAKPOINTS"),
-                ]);
-                s.set_navigation_mode(quadraui::NavigationMode::Selection);
+            dap_sidebar: {
+                let mut s = crate::render::SidebarHost::new(
+                    "dap-sidebar",
+                    &[
+                        quadraui::SidebarSectionDef::new("vars", "VARIABLES"),
+                        quadraui::SidebarSectionDef::new("watch", "WATCH"),
+                        quadraui::SidebarSectionDef::new("stack", "CALL STACK"),
+                        quadraui::SidebarSectionDef::new("bps", "BREAKPOINTS"),
+                    ],
+                );
+                s.sidebar.navigation_mode = quadraui::NavigationMode::Selection;
                 std::rc::Rc::new(std::cell::RefCell::new(s))
             },
             dap_sidebar_body_rect: std::cell::Cell::new(quadraui::Rect::new(0.0, 0.0, 0.0, 0.0)),
-            explorer_tree: {
-                let mut tc = quadraui::TreeController::new("explorer-tree");
-                tc.set_vim_keys(true);
-                std::rc::Rc::new(std::cell::RefCell::new(tc))
-            },
+            explorer_tree: std::rc::Rc::new(std::cell::RefCell::new(crate::render::TreeHost::new(
+                "explorer-tree",
+            ))),
             explorer_rows: Vec::new(),
             explorer_expanded: {
                 let mut set = std::collections::HashSet::new();
@@ -5510,14 +6001,17 @@ impl Engine {
             ext_scripts_fetch_rx: Vec::new(),
             tool_acquire_tasks: HashMap::new(),
             tool_acquire_groups: HashMap::new(),
-            ext_sidebar_system: {
-                let mut s = quadraui::SidebarSystem::new(vec![
-                    quadraui::SidebarSectionDef::new("installed", "INSTALLED"),
-                    quadraui::SidebarSectionDef::new("available", "AVAILABLE"),
-                ]);
-                s.set_navigation_mode(quadraui::NavigationMode::Selection);
-                s.set_scroll_mode(quadraui::ScrollMode::WholePanel);
-                s.set_allow_collapse(true);
+            ext_sidebar: {
+                let mut s = crate::render::SidebarHost::new(
+                    "ext-sidebar",
+                    &[
+                        quadraui::SidebarSectionDef::new("installed", "INSTALLED"),
+                        quadraui::SidebarSectionDef::new("available", "AVAILABLE"),
+                    ],
+                );
+                s.sidebar.navigation_mode = quadraui::NavigationMode::Selection;
+                s.sidebar.scroll_mode = quadraui::ScrollMode::WholePanel;
+                s.sidebar.allow_collapse = true;
                 std::rc::Rc::new(std::cell::RefCell::new(s))
             },
             ext_sidebar_body_rect: std::cell::Cell::new(quadraui::Rect::new(0.0, 0.0, 0.0, 0.0)),
@@ -5546,8 +6040,8 @@ impl Engine {
             settings_has_focus: false,
             settings_selected: 1,
             settings_scroll_top: 0,
-            settings_form_controller: std::cell::RefCell::new(quadraui::FormController::new(
-                "settings".to_string(),
+            settings_form_controller: std::cell::RefCell::new(crate::render::FormHost::new(
+                "settings",
             )),
             settings_form_rect: std::cell::Cell::new(quadraui::Rect::new(0.0, 0.0, 0.0, 0.0)),
             settings_modal_open: false,
@@ -5570,6 +6064,7 @@ impl Engine {
             plugin_timer_seq: 0,
             plugin_spawns: HashMap::new(),
             plugin_pickers: HashMap::new(),
+            plugin_terminals: HashMap::new(),
             plugin_http_requests: HashMap::new(),
             plugin_fs_ops: HashMap::new(),
             ai_ghost_text: None,
@@ -5581,9 +6076,10 @@ impl Engine {
             ai_has_focus: false,
             ai_leader_toggle_pending: String::new(),
             ai_rx: None,
-            ai_chat: std::rc::Rc::new(std::cell::RefCell::new(quadraui::ChatController::new(
-                "vimcode:ai",
-            ))),
+            ai_chat: std::rc::Rc::new(std::cell::RefCell::new(quadraui::Chat::new("vimcode:ai"))),
+            ai_chat_state: std::rc::Rc::new(
+                std::cell::RefCell::new(quadraui::ChatState::default()),
+            ),
             ai_chat_rect: std::cell::Cell::new(quadraui::Rect::new(0.0, 0.0, 0.0, 0.0)),
             ai_plan_expanded: false,
             ai_plan_rect: std::cell::Cell::new(quadraui::Rect::new(0.0, 0.0, 0.0, 0.0)),
@@ -5592,6 +6088,7 @@ impl Engine {
             swap_write_needed: HashSet::new(),
             swap_last_write: std::time::Instant::now(),
             pending_swap_recovery: None,
+            pending_crash_report: None,
             dialog: None,
             spell_checker: None,
             spell_suggestions: None,
@@ -5605,42 +6102,89 @@ impl Engine {
             ext_panel_selected: 0,
             ext_panel_scroll_top: 0,
             plugin_views: HashMap::new(),
-            plugin_view_form_controller: std::cell::RefCell::new(quadraui::FormController::new(
-                "plugin-view".to_string(),
+            plugin_view_form_controller: std::cell::RefCell::new(crate::render::FormHost::new(
+                "plugin-view",
             )),
             plugin_view_form_rect: std::cell::Cell::new(quadraui::Rect::new(0.0, 0.0, 0.0, 0.0)),
             plugin_view_render_depth: 0,
             plugin_view_text_edit: None,
+            plugin_view_combo_edit: None,
+            plugin_view_combo_dropdown_layout: std::cell::RefCell::new(None),
+            plugin_view_number_edit: None,
             plugin_view_tab_selected: 0,
             plugin_view_tab_scroll_top: 0,
-            plugin_view_tab_form_controller: std::cell::RefCell::new(
-                quadraui::FormController::new("plugin-view-tab".to_string()),
-            ),
+            plugin_view_tab_form_controller: std::cell::RefCell::new(crate::render::FormHost::new(
+                "plugin-view-tab",
+            )),
             plugin_view_tab_form_rect: std::cell::Cell::new(quadraui::Rect::new(
                 0.0, 0.0, 0.0, 0.0,
             )),
             plugin_view_tab_pending_refresh: Vec::new(),
             plugin_view_tree_controller: std::rc::Rc::new(std::cell::RefCell::new(
-                quadraui::TreeController::new("plugin-view-tree"),
+                crate::render::TreeHost::new("plugin-view-tree"),
             )),
             plugin_view_tab_tree_controller: std::rc::Rc::new(std::cell::RefCell::new(
-                quadraui::TreeController::new("plugin-view-tab-tree"),
+                crate::render::TreeHost::new("plugin-view-tab-tree"),
             )),
             plugin_view_list_layout: std::cell::RefCell::new(None),
             plugin_view_tab_list_layout: std::cell::RefCell::new(None),
+            welcome_list_layout: std::cell::RefCell::new(None),
+            welcome_button_layout: std::cell::RefCell::new(None),
+            welcome_focus: WelcomeFocus::default(),
+            plugin_view_chart_layout: std::cell::RefCell::new(None),
+            plugin_view_tab_chart_layout: std::cell::RefCell::new(None),
+            plugin_view_message_list_line_height: std::cell::Cell::new(0.0),
+            plugin_view_tab_message_list_line_height: std::cell::Cell::new(0.0),
             plugin_view_table_layout: std::cell::RefCell::new(None),
             plugin_view_tab_table_layout: std::cell::RefCell::new(None),
+            plugin_view_table_col_overrides: HashMap::new(),
+            plugin_view_table_sort: HashMap::new(),
+            plugin_view_table_multi_selected: HashMap::new(),
+            plugin_view_table_selection_anchor: HashMap::new(),
+            plugin_view_table_resize_drag: None,
             ext_panel_table_col: 0,
             plugin_view_tab_table_col: 0,
+            plugin_view_dock_selected: 0,
+            plugin_view_dock_scroll_top: 0,
+            plugin_view_dock_form_controller: std::cell::RefCell::new(
+                crate::render::FormHost::new("plugin-view-dock"),
+            ),
+            plugin_view_dock_form_rect: std::cell::Cell::new(quadraui::Rect::new(
+                0.0, 0.0, 0.0, 0.0,
+            )),
+            plugin_view_dock_table_col: 0,
+            ext_panel_row_focus: 0,
+            plugin_view_tab_row_focus: 0,
+            plugin_view_dock_row_focus: 0,
+            plugin_view_modal: None,
+            plugin_view_modal_selected: 0,
+            plugin_view_modal_scroll_top: 0,
+            plugin_view_modal_form_controller: std::cell::RefCell::new(
+                crate::render::FormHost::new("plugin-view-modal"),
+            ),
+            plugin_view_modal_form_rect: std::cell::Cell::new(quadraui::Rect::new(
+                0.0, 0.0, 0.0, 0.0,
+            )),
+            plugin_view_modal_rect: std::cell::Cell::new(quadraui::Rect::new(0.0, 0.0, 0.0, 0.0)),
+            plugin_view_modal_table_col: 0,
+            plugin_view_modal_row_focus: 0,
+            plugin_view_modal_prev_focus: None,
+            plugin_views_float: HashMap::new(),
+            plugin_view_float_form_controller: std::cell::RefCell::new(
+                crate::render::FormHost::new("plugin-view-float"),
+            ),
             ext_panel_sections_expanded: HashMap::new(),
             ext_panel_tree_expanded: HashMap::new(),
             ext_panel_input_text: HashMap::new(),
             ext_panel_input_active: false,
             ext_panel_focus_pending: None,
+            ext_panel_context_menu_pending: None,
             ext_panel_help_open: false,
             ext_panel_help_bindings: HashMap::new(),
+            ext_plugin_names: HashMap::new(),
             ext_panel_content_rect: std::cell::Cell::new(quadraui::Rect::new(0.0, 0.0, 0.0, 0.0)),
             ext_panel_tree_layout: std::cell::RefCell::new(None),
+            ext_panel_toolbar_hits: std::cell::RefCell::new(Vec::new()),
             notifications: Vec::new(),
             next_notification_id: 1,
             toasts: Vec::new(),
@@ -5666,18 +6210,22 @@ impl Engine {
             pending_delete: None,
             explorer_needs_refresh: false,
             pending_platform_actions: Vec::new(),
+            backend_caps: quadraui::BackendCaps::empty(),
             explorer_rename: None,
             explorer_new_entry: None,
             // The panel list — order, ids, titles, tooltips — is built from
             // `sidebar::engine_app_shell_panel_definitions` rather than a
-            // hand-transcribed literal, so this shadow `AppShell` (which
+            // hand-transcribed literal, so this shadow `ShellView` (which
             // `App::shell_config` reads through `app_shell.panels()` on every GUI
             // backend) can no longer silently drift out of order with
             // `sidebar::FIXED_ACTIVITY_PANEL_IDS` — the same constant the TUI
             // shell's `build_shell_config` iterates directly. Both sources of
             // truth must stay synchronized.
-            app_shell: quadraui::AppShell::new(sidebar::engine_app_shell_panel_definitions(), 30.0)
-                .with_status_bar_under_main_column(),
+            app_shell: quadraui::ShellView::new(
+                sidebar::engine_app_shell_panel_definitions(),
+                30.0,
+            )
+            .with_status_bar_under_main_column(),
             file_watcher: None,
             file_watcher_rx: None,
             file_watcher_pending: HashSet::new(),
@@ -5685,7 +6233,7 @@ impl Engine {
             idle_last_file_check: std::time::Instant::now(),
             ai_spinner_frame: 0,
         };
-        // A freshly-built `AppShell` (above) defaults `sidebar_visible: true`,
+        // A freshly-built `ShellView` (above) defaults `sidebar_visible: true`,
         // so this only ever needs to *hide* it here — but it's expressed via the
         // same bidirectional `Engine::sync_app_shell_sidebar_visibility` every
         // other caller uses rather than a second copy of the `autohide_panels` /
@@ -5768,6 +6316,55 @@ impl Engine {
     /// whatever the developer happens to have installed.
     pub fn startup_without_session_restore(&mut self, file_path: Option<&Path>) {
         self.startup_inner(file_path, false, false);
+    }
+
+    /// `true` once the engine has entered the explicit no-workspace state
+    /// (see [`Engine::startup_into_no_workspace`]): no folder or file was
+    /// opened at startup, the process cwd was not adopted as the workspace,
+    /// and no previous session was restored.
+    ///
+    /// `workspace_root` is the existing sentinel for "no workspace open" —
+    /// [`Engine::open_branch_review`]'s own "no workspace open" error already
+    /// treats a `None` the same way. [`Engine::new_from_state`] always seeds
+    /// `workspace_root` from the process cwd, so outside of
+    /// `startup_into_no_workspace` this is `false` for every real launch.
+    pub fn has_no_workspace(&self) -> bool {
+        self.workspace_root.is_none()
+    }
+
+    /// Entry point for a no-arg GUI launch: unlike [`Engine::startup`], this
+    /// does **not** adopt the process cwd as the workspace and does **not**
+    /// restore the previous session. The editor opens with an empty region,
+    /// the explorer forced collapsed (see
+    /// [`Engine::derived_sidebar_visible`]), and zero files open.
+    ///
+    /// Still performs the two ambient startup reads `startup` does
+    /// (`plugin_init`/`ext_refresh_quiet`, i.e. `load_ambient_state = true`
+    /// below) — only the file-vs-session branch of [`Engine::startup_inner`]
+    /// is skipped, by clearing `workspace_root` first and passing neither a
+    /// path nor `restore_session`.
+    ///
+    /// `vimcode <dir>`/`vimcode <file>` launches never call this — they keep
+    /// calling [`Engine::startup`] exactly as before, so passing a path on
+    /// the command line is unaffected by this state.
+    pub fn startup_into_no_workspace(&mut self) {
+        self.startup_into_no_workspace_inner(true);
+    }
+
+    /// [`Engine::startup_into_no_workspace`] minus the two ambient startup
+    /// reads — the deterministic test entry point must use, for the same
+    /// reason [`Engine::startup_without_session_restore`] skips them (see its
+    /// doc): a real `~/.config/vimcode/plugins/*.lua` or a live network fetch
+    /// would make a driver-tier test depend on the machine it runs on.
+    #[cfg(test)]
+    pub(crate) fn startup_into_no_workspace_for_test(&mut self) {
+        self.startup_into_no_workspace_inner(false);
+    }
+
+    fn startup_into_no_workspace_inner(&mut self, load_ambient_state: bool) {
+        self.workspace_root = None;
+        self.startup_inner(None, false, load_ambient_state);
+        self.sync_app_shell_sidebar_visibility();
     }
 
     /// Before opening a *file* at startup (as opposed to a folder, which
@@ -5871,9 +6468,26 @@ impl Engine {
             } else {
                 self.adopt_cwd_for_startup_file(path);
                 let _ = self.open_file_with_mode(path, OpenMode::Permanent);
+                // A launch argument names one specific file to edit, so the
+                // explorer side panel starts collapsed (matching `nvim
+                // <file>` / `code <file>`) rather than showing whatever the
+                // ambient `explorer_visible_on_startup` setting would
+                // otherwise display. `file_argument_startup` makes
+                // `derived_sidebar_visible` return `false` for this launch;
+                // the `sync_app_shell_sidebar_visibility()` call below
+                // pushes that onto the shadow `app_shell` immediately, and
+                // `App::shell_config()` reads the same formula to seed the
+                // real runner before its first frame — see that field's own
+                // doc for where it gets cleared again once an explicit
+                // sidebar action consumes the force.
+                self.file_argument_startup = true;
+                self.sync_app_shell_sidebar_visibility();
             }
         } else if restore_session {
             self.restore_session_files();
+        }
+        if load_ambient_state {
+            self.offer_crash_report_if_pending();
         }
     }
 
@@ -5884,7 +6498,7 @@ impl Engine {
     /// - `format_save_quit_ready` — backends must check and trigger exit
     /// - `pending_terminal_command` — needs backend-supplied terminal size
     /// - `ext_panel_focus_pending` — extension panel reveals (needs dynamic
-    ///   AppShell panels)
+    ///   ShellView panels)
     /// - `explorer_needs_refresh` — GTK calls `App::refresh_file_tree`
     /// - SC/explorer periodic auto-refresh — gated on sidebar visibility
     /// - Settings file auto-reload
@@ -6140,6 +6754,7 @@ impl Engine {
             created_at: std::time::Instant::now(),
             actions,
             sticky,
+            progress_label: String::new(),
         });
         id
     }
@@ -6152,6 +6767,108 @@ impl Engine {
         let before = self.toasts.len();
         self.toasts
             .retain(|t| t.sticky || t.created_at.elapsed() < TOAST_LIFETIME);
+        self.toasts.len() != before
+    }
+
+    /// Width of the `format_progress_body` block-character bar, in cells.
+    ///
+    /// quadraui's TUI toast box is sized from the *title* alone
+    /// (`tui_toast_width`), then the body is word-wrapped/hard-truncated
+    /// into whatever's left — as little as 10 columns at the 12-cell width
+    /// floor (a 1-char title). The bar is one whitespace-free "word", so
+    /// if it's wider than the narrowest body width, `wrap_text_lines`
+    /// hard-truncates it with a trailing `…` and *every* fraction above
+    /// the truncation point paints the same glyphs. Sizing the bar to fit
+    /// the floor means it always renders in full, on its own wrapped line,
+    /// regardless of title length.
+    const PROGRESS_BAR_WIDTH: usize = 10;
+
+    /// Render a progress/spinner state as plain toast body text: a
+    /// percentage + block-character bar when `fraction` is known, or an
+    /// indeterminate "Working…" message otherwise. Both backends already
+    /// paint a toast body as plain text, so a progress toast needs no
+    /// new overlay primitive or paint path — it degrades identically on
+    /// TUI and GTK.
+    ///
+    /// The percentage is placed *before* the bar: on a narrow TUI toast
+    /// the two wrap onto separate lines (the bar is `PROGRESS_BAR_WIDTH`
+    /// cells, sized to fit even the narrowest box — see its doc), and
+    /// leading with the percentage means the first body line always
+    /// differs between fractions even if a future change widens the bar
+    /// again and reintroduces truncation.
+    fn format_progress_body(fraction: Option<f32>, label: &str) -> String {
+        match fraction {
+            Some(f) => {
+                let f = f.clamp(0.0, 1.0);
+                let pct = (f * 100.0).round() as u32;
+                let filled = (f * Self::PROGRESS_BAR_WIDTH as f32).round() as usize;
+                let bar: String =
+                    "█".repeat(filled) + &"░".repeat(Self::PROGRESS_BAR_WIDTH - filled);
+                if label.is_empty() {
+                    format!("{pct}% {bar}")
+                } else {
+                    format!("{pct}% {bar} — {label}")
+                }
+            }
+            None => {
+                if label.is_empty() {
+                    "Working…".to_string()
+                } else {
+                    format!("Working… {label}")
+                }
+            }
+        }
+    }
+
+    /// Push a sticky progress/spinner toast and return its id. `fraction`
+    /// is `0.0..=1.0` for a determinate progress bar, `None` for an
+    /// indeterminate spinner. The toast is sticky (never auto-expires via
+    /// `prune_toasts`) since a plugin drives its lifetime explicitly via
+    /// `update_progress_toast`/`dismiss_toast`.
+    pub fn push_progress_toast(&mut self, title: &str, fraction: Option<f32>, label: &str) -> u64 {
+        let body = Self::format_progress_body(fraction, label);
+        let id = self.push_toast_inner(
+            title,
+            &body,
+            quadraui::ToastSeverity::Info,
+            Vec::new(),
+            true,
+        );
+        if let Some(toast) = self.toasts.iter_mut().find(|t| t.id == id) {
+            toast.progress_label = label.to_string();
+        }
+        id
+    }
+
+    /// Update an in-flight progress/spinner toast's body in place.
+    /// Returns false if `id` does not match any live toast (e.g. the
+    /// user dismissed it). `label = None` keeps the label last set by
+    /// `push_progress_toast`/a previous call — only `Some("")` clears it —
+    /// so redrawing just the bar (`progress_update(id, fraction)` with no
+    /// label argument) can't silently wipe a label it was never told to
+    /// change.
+    pub fn update_progress_toast(
+        &mut self,
+        id: u64,
+        fraction: Option<f32>,
+        label: Option<&str>,
+    ) -> bool {
+        let Some(toast) = self.toasts.iter_mut().find(|t| t.id == id) else {
+            return false;
+        };
+        if let Some(label) = label {
+            toast.progress_label = label.to_string();
+        }
+        let label = toast.progress_label.clone();
+        toast.body = Self::format_progress_body(fraction, &label);
+        true
+    }
+
+    /// Remove a toast by its plugin-visible id, regardless of `sticky`.
+    /// Returns false if `id` does not match any live toast.
+    pub fn dismiss_toast(&mut self, id: u64) -> bool {
+        let before = self.toasts.len();
+        self.toasts.retain(|t| t.id != id);
         self.toasts.len() != before
     }
 
@@ -6187,9 +6904,8 @@ impl Engine {
     /// job, run through `run_toast_action` instead).
     fn dismiss_toast_by_widget(&mut self, widget_id: &quadraui::WidgetId) {
         let key = widget_id.as_str();
-        let target_id: Option<u64> = key.strip_prefix("toast-").and_then(|s| s.parse().ok());
-        if let Some(id) = target_id {
-            self.toasts.retain(|t| t.id != id);
+        if let Some(id) = key.strip_prefix("toast-").and_then(|s| s.parse().ok()) {
+            self.dismiss_toast(id);
         }
     }
 
@@ -6251,10 +6967,11 @@ impl Engine {
     /// should stop and redraw), `false` if it should fall through to normal
     /// key handling.
     ///
-    /// Cheap to call unconditionally: `ToastStackController::handle` only
-    /// ever consumes a key when the stack has focus (given explicitly via
-    /// `focus_toast_stack`) — every other key, and every key while unfocused,
-    /// comes back `Ignored` untouched, so this can never steal a vim key.
+    /// Cheap to call unconditionally: `ToastStackController::handle_event`
+    /// only ever consumes a key when the stack has focus (given explicitly
+    /// via `focus_toast_stack`) — every other key, and every key while
+    /// unfocused, comes back `Handled::Ignored` untouched, so this can never
+    /// steal a vim key.
     pub fn handle_toast_focus_key(&mut self, ui_event: &quadraui::UiEvent) -> bool {
         if !self.toast_focus.is_focused() {
             return false;
@@ -6265,18 +6982,18 @@ impl Engine {
             self.toast_focus.take_focus();
             return false;
         };
-        match self.toast_focus.handle(ui_event, &stack) {
-            quadraui::compose::ToastStackEvent::Action(id) => {
+        match self.toast_focus.handle_event(ui_event, &stack) {
+            quadraui::Handled::Event(quadraui::compose::ToastStackAction::Action(id)) => {
                 self.handle_toast_hit(quadraui::ToastHit::Action(id));
                 true
             }
-            quadraui::compose::ToastStackEvent::Dismiss(id) => {
+            quadraui::Handled::Event(quadraui::compose::ToastStackAction::Dismiss(id)) => {
                 self.handle_toast_hit(quadraui::ToastHit::Dismiss(id));
                 true
             }
-            quadraui::compose::ToastStackEvent::Consumed
-            | quadraui::compose::ToastStackEvent::FocusReturned => true,
-            quadraui::compose::ToastStackEvent::Ignored => false,
+            quadraui::Handled::Event(quadraui::compose::ToastStackAction::FocusReturned)
+            | quadraui::Handled::Consumed => true,
+            quadraui::Handled::Ignored => false,
         }
     }
 
@@ -6864,7 +7581,7 @@ mod motions;
 mod panels;
 mod picker;
 mod plugins;
-pub(crate) use plugins::PluginViewHost;
+pub(crate) use plugins::{PluginViewHost, PluginViewModalFocus};
 mod search;
 pub use search::{find_word_boundaries, SearchKeyResult};
 mod review_comment_ops;

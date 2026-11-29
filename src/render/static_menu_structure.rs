@@ -608,7 +608,7 @@ pub static MENU_STRUCTURE: &[(&str, char, &[MenuItemData])] = &[
     ),
 ];
 
-/// Build `Vec<MenuDef>` from `MENU_STRUCTURE` for `quadraui::MenuSystem`.
+/// Build `Vec<MenuDef>` from `MENU_STRUCTURE` for `quadraui::AppMenu`.
 /// `is_vscode_mode` selects which shortcut variant to display.
 pub fn build_menu_defs(is_vscode_mode: bool) -> Vec<quadraui::MenuDef> {
     MENU_STRUCTURE
@@ -676,7 +676,7 @@ pub fn build_menu_defs(is_vscode_mode: bool) -> Vec<quadraui::MenuDef> {
 /// Pure and backend-neutral: any backend that declares
 /// `BackendCaps::native_menu` (macOS's `MacBackend` today) can hand its
 /// result straight to `install_menu_bar` instead of the app drawing its own
-/// in-window `MenuSystem` row. Each top-level `MenuDef` becomes a
+/// in-window `AppMenu` row. Each top-level `MenuDef` becomes a
 /// `MenuBarItem` whose `submenu` is the *same* `ContextMenuItem` list the
 /// drawn dropdown already uses — including the `key_equivalent` populated
 /// above — so the native menu and the in-window one can never drift apart
@@ -701,6 +701,48 @@ pub fn menu_defs_to_menu_bar(defs: &[quadraui::MenuDef]) -> quadraui::MenuBar {
             .collect(),
         open_item: None,
         focused_item: None,
+    }
+}
+
+/// Fold extension-registered commands declaring `menu = "<name>"` (via
+/// `vimcode.command(name, fn, { menu = "File", ... })`) into `defs`, the
+/// output of [`build_menu_defs`]. Each entry becomes a `ContextMenuItem`
+/// appended to the matching top-level menu (matched by label, case-
+/// sensitive, e.g. `"File"`); a `menu` name with no matching built-in menu
+/// gets its own new top-level `MenuDef` appended at the end, so a plugin can
+/// introduce an entirely new menu-bar menu, not just extend an existing one.
+///
+/// Selecting a plugin menu item dispatches through the same
+/// `quadraui::AppMenuEvent::Activated(id)` → `Engine::dispatch_menu_action` →
+/// `Engine::execute_command` path every built-in menu item already uses —
+/// `id` is just the registered command name, so no new dispatch code is
+/// needed.
+pub fn append_plugin_menu_entries(
+    defs: &mut Vec<quadraui::MenuDef>,
+    entries: &[crate::core::plugin::PluginCommandEntry],
+) {
+    for entry in entries {
+        let Some(menu_name) = entry.menu.as_ref() else {
+            continue;
+        };
+        let label = entry.title.clone().unwrap_or_else(|| entry.name.clone());
+        let item = quadraui::ContextMenuItem {
+            id: Some(quadraui::WidgetId::new(&entry.name)),
+            label: quadraui::StyledText::plain(label),
+            detail: None,
+            disabled: false,
+            key_equivalent: None,
+            ..Default::default()
+        };
+        match defs.iter_mut().find(|def| &def.label == menu_name) {
+            Some(def) => def.items.push(item),
+            None => defs.push(quadraui::MenuDef {
+                id: quadraui::WidgetId::new(menu_name.as_str()),
+                label: menu_name.clone(),
+                disabled: false,
+                items: vec![item],
+            }),
+        }
     }
 }
 

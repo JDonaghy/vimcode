@@ -13,8 +13,8 @@ use crate::core::settings::ExplorerAction;
 /// cost the *split* pays once, not each window individually — so a single
 /// window's own `raw_axis_extent` still round-trips through `viewport_cols`
 /// unchanged; only the *pair's* total is one column short of the bounds
-/// width. Used by `split_window_with_new_first` and `resize_window_split` to
-/// convert between the two spaces when recovering or redistributing a
+/// width. Used by `split_active_window_for_buffer` and `resize_window_split`
+/// to convert between the two spaces when recovering or redistributing a
 /// split's axis size.
 fn raw_axis_extent(view: &View, direction: SplitDirection) -> f64 {
     match direction {
@@ -181,7 +181,6 @@ impl Engine {
         new_first: bool,
     ) {
         let current_buffer_id = self.active_buffer_id();
-        let current_window_id = self.active_window_id();
 
         let new_buffer_id = if let Some(path) = file_path {
             match self.buffer_manager.open_file(path) {
@@ -215,10 +214,35 @@ impl Engine {
             self.push_jump_location();
         }
 
-        let new_window_id = self.new_window_id();
-        let mut new_window = Window::new(new_window_id, new_buffer_id);
+        self.split_active_window_for_buffer(new_buffer_id, direction, new_first);
 
-        if new_buffer_id == current_buffer_id {
+        if file_path.is_some() {
+            self.message = String::new();
+            self.lsp_did_open(new_buffer_id);
+        }
+    }
+
+    /// Split the active window, inserting a fresh [`Window`] for
+    /// `buffer_id` as `direction`'s sibling (`new_first` picks which side)
+    /// of the window being left. Shared by `split_window_with_new_first`
+    /// (file/current-buffer splits, `<C-w>s`/`<C-w>v`/`:split`) and
+    /// `Engine::open_plugin_view_split` (`vimcode.ui.open_view(name,
+    /// {location = "split"/"vsplit"})`) — both need the same "new window,
+    /// `split_at`, give both siblings an accurate initial viewport size"
+    /// dance (see the inline comment below for why the sizing matters);
+    /// only how `buffer_id` itself was produced differs between the two
+    /// callers.
+    pub(crate) fn split_active_window_for_buffer(
+        &mut self,
+        buffer_id: BufferId,
+        direction: SplitDirection,
+        new_first: bool,
+    ) {
+        let current_window_id = self.active_window_id();
+        let new_window_id = self.new_window_id();
+        let mut new_window = Window::new(new_window_id, buffer_id);
+
+        if buffer_id == self.active_buffer_id() {
             new_window.view = self.active_window().view.clone();
         }
 
@@ -269,11 +293,6 @@ impl Engine {
             if let Some(w) = self.windows.get_mut(&new_window_id) {
                 set_raw_axis_extent(&mut w.view, direction, new_raw);
             }
-        }
-
-        if file_path.is_some() {
-            self.message = String::new();
-            self.lsp_did_open(new_buffer_id);
         }
     }
 
@@ -1221,6 +1240,30 @@ impl Engine {
             .push(PendingPlatformAction::Reveal(path.to_path_buf()));
     }
 
+    /// Open a path with the platform's default handler for it (the
+    /// associated application for a file, the default file manager for a
+    /// directory). Queues a [`PendingPlatformAction::OpenPath`] — see
+    /// `reveal_in_file_manager`'s doc for why this can't shell out directly.
+    pub fn open_path(&mut self, path: &Path) {
+        self.pending_platform_actions
+            .push(PendingPlatformAction::OpenPath(path.to_path_buf()));
+    }
+
+    /// Send a desktop notification via `PlatformServices::send_notification`.
+    /// Queues a [`PendingPlatformAction::Notify`] — see
+    /// `reveal_in_file_manager`'s doc for why this can't shell out directly.
+    /// `urgent` maps to `quadraui::Notification::urgent`, a hint backends may
+    /// use to request the notification stay visible or interrupt do-not-
+    /// disturb.
+    pub fn send_notification(&mut self, title: String, body: String, urgent: bool) {
+        self.pending_platform_actions
+            .push(PendingPlatformAction::Notify {
+                title,
+                body,
+                urgent,
+            });
+    }
+
     /// Return the path relative to cwd.
     pub fn copy_relative_path(&self, path: &Path) -> String {
         let clean_path = crate::core::paths::strip_unc_prefix(path);
@@ -2060,11 +2103,25 @@ impl Engine {
             }
             ContextMenuTarget::ExtPanel {
                 panel_name,
+                section,
                 item_id,
+                index,
             } => {
-                // Fire panel_context_menu event — Lua plugins handle all actions.
-                let arg = format!("{}||{}|{}|", panel_name, item_id, action);
-                self.plugin_event("panel_context_menu", &arg);
+                // Confirming a menu entry is just another panel action, so it
+                // goes out in the same canonical 5-field format
+                // `panel_select`/`panel_double_click`/etc. use —
+                // `vimcode.panel.parse_event` decodes it identically on the
+                // Lua side, with `key` carrying the chosen menu item's id
+                // (the same `id` the plugin passed to
+                // `vimcode.panel.set_context_menu`) rather than a pressed
+                // key name — see `Engine::handle_ext_panel_key`'s
+                // `panel_action` doc comment for the shared-slot convention
+                // plugin authors should follow to tell the two sources apart.
+                let arg = format!(
+                    "{}|{}|{}|{}|{}",
+                    panel_name, section, item_id, action, index
+                );
+                self.plugin_event("panel_action", &arg);
             }
             ContextMenuTarget::Board { card_id } => {
                 // `action` is one of the provider-declared action
@@ -2075,6 +2132,13 @@ impl Engine {
                 // lookup as the single source of truth.
                 let card_id = *card_id;
                 self.run_board_action_by_name(&action, card_id);
+            }
+            ContextMenuTarget::PluginView { .. } => {
+                // `action` is the registered command name
+                // `open_plugin_view_context_menu` populated the menu from,
+                // so confirming it is just running that command — the same
+                // dispatch path `:name` and the command palette use.
+                self.execute_command(&action);
             }
         }
 
@@ -2509,6 +2573,19 @@ impl Engine {
     }
 
     /// Set `active_group` to the group that owns the given window.
+    ///
+    /// When this actually switches the active group (as opposed to a click
+    /// landing back inside the already-active group), reveal the new
+    /// group's active file in the Explorer — the same auto-reveal
+    /// `goto_tab` performs for a tab-bar click. This is the only
+    /// non-test caller of this function other than `src/click.rs`'s
+    /// `ScreenZone::Window` arm, which runs it unconditionally before
+    /// resolving which sub-zone (gutter, text area, status row, minimap,
+    /// scrollbar) was actually clicked — so every one of those pane-body
+    /// click paths gets the reveal here, without needing a reveal call at
+    /// each of their own call sites, and a click that lands back inside
+    /// the already-active group's pane never disturbs an Explorer
+    /// selection/scroll position the user set by hand.
     pub fn activate_group_for_window(&mut self, window_id: WindowId) {
         for (&gid, group) in &self.editor_groups {
             if group
@@ -2516,7 +2593,11 @@ impl Engine {
                 .iter()
                 .any(|t| t.window_ids().contains(&window_id))
             {
+                let changed = self.active_group != gid;
                 self.active_group = gid;
+                if changed {
+                    self.explorer_reveal_active_file();
+                }
                 return;
             }
         }
@@ -3164,7 +3245,7 @@ impl Engine {
             .apply_language_map(buffer_id, &self.settings.language_map);
 
         // If this buffer is the current preview, just promote it in-place.
-        if self.preview_tab.is_preview(&buffer_id.to_string()) {
+        if self.preview_tab.is_preview(buffer_id.to_string()) {
             self.preview_tab_promote(buffer_id);
             self.refresh_git_diff(buffer_id);
             self.message = format!("\"{}\"", path.display());
@@ -3528,7 +3609,14 @@ impl Engine {
     /// Restore open files from session state (called at startup when no CLI file is given).
     /// Each file gets its own tab; the previously-active file's tab is focused.
     /// Skips files that no longer exist. Removes the initial empty scratch buffer.
+    ///
+    /// No-op in the no-workspace state ([`Engine::has_no_workspace`]): that
+    /// state must not restore any previous session, regardless of which
+    /// per-workspace session file `self.cwd` happens to key into.
     pub fn restore_session_files(&mut self) {
+        if self.has_no_workspace() {
+            return;
+        }
         // Prefer per-workspace session if one exists for cwd
         let ws_session = SessionState::load_for_workspace(&self.cwd.clone());
 
@@ -3783,7 +3871,7 @@ impl Engine {
 
         // Drop the deleted buffer from the shared preview tier — clears its
         // preview flag if it held one, and stops its doc entry from lingering.
-        self.preview_tab.close(&id.to_string());
+        self.preview_tab.close(id.to_string());
         self.sync_preview_buffer_id();
 
         self.lsp_did_close(id);
@@ -4686,7 +4774,12 @@ impl Engine {
                         self.message = format!("Filter error: {}", stderr.trim());
                         return Some(EngineAction::None);
                     }
-                    stdout
+                    let line_ending = self
+                        .buffer_manager
+                        .get(self.active_buffer_id())
+                        .map(|s| s.line_ending)
+                        .unwrap_or(crate::core::buffer_manager::LineEnding::LF);
+                    filter_output_for_buffer(&stdout, line_ending)
                 }
                 Err(e) => {
                     self.message = format!("Filter error: {}", e);
@@ -4760,5 +4853,54 @@ impl Engine {
             return None;
         }
         Some((n - 1).min(last))
+    }
+}
+
+/// A filter command's stdout, re-ended to match the buffer it replaces.
+///
+/// Windows tools (`sort.exe`, anything run through `cmd /C`) end their
+/// output lines with `\r\n` even when fed `\n` lines; inserted verbatim
+/// into an LF buffer that leaves a stray `\r` on every filtered line. The
+/// buffer's own rope holds `\r\n` only for a CRLF buffer, so the output is
+/// normalised to LF and then converted to the buffer's line ending.
+fn filter_output_for_buffer(
+    stdout: &str,
+    line_ending: crate::core::buffer_manager::LineEnding,
+) -> String {
+    let lf = stdout.replace("\r\n", "\n");
+    match line_ending {
+        crate::core::buffer_manager::LineEnding::LF => lf,
+        crate::core::buffer_manager::LineEnding::Crlf => lf.replace('\n', "\r\n"),
+    }
+}
+
+#[cfg(test)]
+mod filter_output_tests {
+    use super::filter_output_for_buffer;
+    use crate::core::buffer_manager::LineEnding;
+
+    #[test]
+    fn crlf_output_into_an_lf_buffer_loses_the_carriage_returns() {
+        assert_eq!(
+            filter_output_for_buffer("apple\r\nbanana\r\n", LineEnding::LF),
+            "apple\nbanana\n"
+        );
+    }
+
+    #[test]
+    fn lf_output_into_a_crlf_buffer_gains_them() {
+        assert_eq!(
+            filter_output_for_buffer("apple\nbanana\n", LineEnding::Crlf),
+            "apple\r\nbanana\r\n"
+        );
+        assert_eq!(
+            filter_output_for_buffer("apple\r\nbanana\r\n", LineEnding::Crlf),
+            "apple\r\nbanana\r\n"
+        );
+    }
+
+    #[test]
+    fn lf_output_into_an_lf_buffer_is_unchanged() {
+        assert_eq!(filter_output_for_buffer("a\nb\n", LineEnding::LF), "a\nb\n");
     }
 }

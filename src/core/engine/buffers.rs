@@ -2864,18 +2864,68 @@ impl Engine {
     /// Show a confirmation dialog before deleting a file/folder.
     ///
     /// Stores the pending delete path and displays a Yes/No dialog.  The actual
-    /// deletion happens when the user confirms via the dialog.
+    /// deletion happens when the user confirms via the dialog
+    /// (`Engine::process_dialog_action`'s `"confirm_delete"` arm), which
+    /// moves the path to the platform trash and closes every buffer open
+    /// under it.
+    ///
+    /// For a folder, the dialog body also lists every buffer open under
+    /// `path` that would be closed, flagging the dirty ones — so a folder
+    /// delete can never silently orphan an unsaved buffer. Confirming here
+    /// is still a single Delete/Cancel choice (no separate "are you sure
+    /// about the unsaved changes" step): the listing itself is the warning.
     pub fn confirm_delete_file(&mut self, path: &Path) {
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| path.to_string_lossy().to_string());
-        let item_type = if path.is_dir() { "folder" } else { "file" };
+        let is_dir = path.is_dir();
+        let item_type = if is_dir { "folder" } else { "file" };
         self.pending_delete = Some(path.to_path_buf());
+        let mut body = vec![format!("Delete {} '{}'?", item_type, name)];
+        if is_dir {
+            let affected: Vec<(String, bool)> = self
+                .buffer_manager
+                .list()
+                .into_iter()
+                .filter_map(|id| {
+                    let state = self.buffer_manager.get(id)?;
+                    let p = state.file_path.as_ref()?;
+                    if !p.starts_with(path) {
+                        return None;
+                    }
+                    let fname = p
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| p.to_string_lossy().to_string());
+                    Some((fname, state.dirty))
+                })
+                .collect();
+            if !affected.is_empty() {
+                let dirty_count = affected.iter().filter(|(_, dirty)| *dirty).count();
+                body.push(format!(
+                    "{} open buffer{} under this folder will be closed{}:",
+                    affected.len(),
+                    if affected.len() == 1 { "" } else { "s" },
+                    if dirty_count > 0 {
+                        format!(" ({} with unsaved changes)", dirty_count)
+                    } else {
+                        String::new()
+                    }
+                ));
+                for (fname, dirty) in &affected {
+                    body.push(if *dirty {
+                        format!("  {} (modified)", fname)
+                    } else {
+                        format!("  {}", fname)
+                    });
+                }
+            }
+        }
         self.show_dialog(
             "confirm_delete",
             "Confirm Delete",
-            vec![format!("Delete {} '{}'?", item_type, name)],
+            body,
             vec![
                 DialogButton {
                     label: "Delete".into(),
@@ -3538,7 +3588,7 @@ impl Engine {
     pub(super) fn sync_preview_buffer_id(&mut self) {
         self.preview_buffer_id = self
             .preview_tab
-            .docs()
+            .docs
             .iter()
             .find(|d| self.preview_tab.is_preview(&d.id))
             .and_then(|d| d.id.parse::<usize>().ok())
@@ -3549,7 +3599,7 @@ impl Engine {
     /// shared preview tier, then sync buffer/tab state to match. A no-op
     /// when `buffer_id` isn't currently the preview.
     pub(super) fn preview_tab_promote(&mut self, buffer_id: BufferId) {
-        if self.preview_tab.promote(&buffer_id.to_string()).is_some() {
+        if self.preview_tab.promote(buffer_id.to_string()).is_some() {
             if let Some(state) = self.buffer_manager.get_mut(buffer_id) {
                 state.preview = false;
             }
@@ -3641,7 +3691,7 @@ impl Engine {
         }
 
         // If buffer already exists as permanent, just switch to it
-        if is_already_permanent && !self.preview_tab.is_preview(&buffer_id.to_string()) {
+        if is_already_permanent && !self.preview_tab.is_preview(buffer_id.to_string()) {
             if current != buffer_id {
                 self.buffer_manager.alternate_buffer = Some(current);
             }
@@ -3909,6 +3959,18 @@ impl Engine {
     pub fn open_folder(&mut self, path: &Path) {
         let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
 
+        // Opening a folder — a directory launch's own first call into
+        // this method, or a later explicit switch (Open Folder, a recent
+        // workspace, ...) — consumes any still-set file-argument launch
+        // force: see `file_argument_startup`'s own doc for why leaving it
+        // set here would otherwise pin a *later* `sync_app_shell_sidebar_
+        // visibility()` call (e.g. `Engine::open_recent_workspace`'s own,
+        // right after this method returns) to re-derive the sidebar
+        // hidden regardless of the new workspace's own settings/session.
+        // A no-op for the directory-launch call, since the flag is never
+        // set on that path in the first place.
+        self.file_argument_startup = false;
+
         // Save current per-workspace session before switching
         if let Some(ref root) = self.workspace_root.clone() {
             self.save_session_for_workspace(root);
@@ -3971,7 +4033,13 @@ impl Engine {
         // Update cwd + workspace root + process working directory
         self.cwd = canonical.clone();
         self.workspace_root = Some(canonical.clone());
-        let _ = std::env::set_current_dir(&canonical);
+        #[cfg(test)]
+        let move_process_cwd = !crate::test_cwd::process_chdir_suppressed();
+        #[cfg(not(test))]
+        let move_process_cwd = true;
+        if move_process_cwd {
+            let _ = std::env::set_current_dir(&canonical);
+        }
 
         // Reset explorer state for the new workspace. The old
         // workspace's `explorer_expanded` paths don't apply here, and the
@@ -4011,6 +4079,98 @@ impl Engine {
         }
 
         self.message = format!("Opened folder: {}", canonical.display());
+    }
+
+    /// Open `path` as the new workspace from a recent-workspaces entry
+    /// (the welcome panel's recent list, or the `:AiSessions`-style recent
+    /// workspace picker): switches via [`Engine::open_folder`], then focuses
+    /// the explorer on the active file so its row renders with the focused
+    /// selection background (inactive_selected_bg is too close to surface_bg
+    /// to read in GTK), re-reveals the active file (`open_file_in_tab`
+    /// already did it once during session restore, but the
+    /// `explorer_needs_refresh` below triggers a backend rebuild that can
+    /// desync the cached row index, so the re-reveal is not redundant), and
+    /// asks the backends to refresh.
+    ///
+    /// `open_folder` leaves `self.app_shell`'s sidebar visibility (and
+    /// `self.session.explorer_visible`) exactly as they were before the
+    /// switch — it never calls [`Self::sync_app_shell_sidebar_visibility`]
+    /// itself. Called from the no-workspace state, that stale value is
+    /// `false` (`derived_sidebar_visible` forces it off while
+    /// `has_no_workspace()`), so claiming `explorer_has_focus` without first
+    /// forcing the sidebar on would land keyboard focus on a sidebar that
+    /// isn't actually painted — every key then silently swallows
+    /// (`handle_key`'s `explorer_has_focus` intercept) with no visible focus
+    /// indicator. Setting `session.explorer_visible` and re-deriving before
+    /// claiming focus keeps the two in agreement.
+    pub fn open_recent_workspace(&mut self, path: &Path) {
+        self.open_folder(path);
+        self.session.explorer_visible = true;
+        self.sync_app_shell_sidebar_visibility();
+        self.explorer_has_focus = true;
+        self.explorer_reveal_active_file();
+        self.explorer_needs_refresh = true;
+    }
+
+    /// Move the welcome panel's keyboard focus to the next widget below
+    /// (`OpenFolderButton` -> `RecentItem(0)` -> `RecentItem(1)` -> ...),
+    /// clamped at the last recent-workspaces row. No-op with no recents.
+    ///
+    /// Also clamps an *existing* `RecentItem` focus back to
+    /// `OpenFolderButton` when `recent_workspaces` is empty: that combination
+    /// is otherwise a dead state — `paint_welcome_panel` returns before
+    /// building the list, so the button loses its highlight and Enter does
+    /// nothing (`welcome_activate_focus`'s `checked_sub` yields `None`).
+    pub fn welcome_focus_down(&mut self) {
+        if self.session.recent_workspaces.is_empty() {
+            self.welcome_focus = WelcomeFocus::OpenFolderButton;
+            return;
+        }
+        let last = self.session.recent_workspaces.len().saturating_sub(1);
+        self.welcome_focus = match self.welcome_focus {
+            WelcomeFocus::OpenFolderButton => WelcomeFocus::RecentItem(0),
+            WelcomeFocus::RecentItem(i) => {
+                WelcomeFocus::RecentItem(i.min(last).saturating_add(1).min(last))
+            }
+        };
+    }
+
+    /// Move the welcome panel's keyboard focus to the widget above,
+    /// clamped at the "Open Folder" button. Same empty-list clamp as
+    /// [`Self::welcome_focus_down`].
+    pub fn welcome_focus_up(&mut self) {
+        if self.session.recent_workspaces.is_empty() {
+            self.welcome_focus = WelcomeFocus::OpenFolderButton;
+            return;
+        }
+        self.welcome_focus = match self.welcome_focus {
+            WelcomeFocus::OpenFolderButton => WelcomeFocus::OpenFolderButton,
+            WelcomeFocus::RecentItem(0) => WelcomeFocus::OpenFolderButton,
+            WelcomeFocus::RecentItem(i) => WelcomeFocus::RecentItem(i - 1),
+        };
+    }
+
+    /// Activate whatever `welcome_focus` currently points at: the Open
+    /// Folder button yields an action the UI layer must dispatch (shows the
+    /// native folder picker); a recent-workspace row is opened directly, no
+    /// picker involved.
+    pub fn welcome_activate_focus(&mut self) -> EngineAction {
+        match self.welcome_focus {
+            WelcomeFocus::OpenFolderButton => EngineAction::OpenFolderDialog,
+            WelcomeFocus::RecentItem(i) => {
+                // Most-recently-opened first, mirroring the `.rev()` the
+                // welcome panel's paint side lists recent workspaces in.
+                let recents = &self.session.recent_workspaces;
+                if let Some(path) = recents
+                    .len()
+                    .checked_sub(1 + i)
+                    .map(|idx| recents[idx].clone())
+                {
+                    self.open_recent_workspace(&path);
+                }
+                EngineAction::None
+            }
+        }
     }
 
     /// Parse and load a `.vimcode-workspace` JSON file.

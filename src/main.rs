@@ -30,7 +30,7 @@
 //! non-Windows stub, which `todo!()`s rather than degrading gracefully the
 //! way the GTK/TUI paths do.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 /// Which GUI backend this binary was compiled with.
@@ -84,9 +84,8 @@ enum GuiBackend {
 ///
 /// Every multi-backend combination here is untested and not a supported
 /// configuration — `App::render_content` still has a few `#[cfg(feature =
-/// "gui")]` blocks that reach for Pango (`click::build_editor_click_context`),
-/// and with `gui` compiled in they would run against a `MacBackend`/
-/// `WinBackend` instead.
+/// "gui")]` blocks that reach for Pango, and with `gui` compiled in they
+/// would run against a `MacBackend`/`WinBackend` instead.
 #[cfg(all(feature = "macos", target_os = "macos"))]
 const COMPILED_GUI_BACKEND: GuiBackend = GuiBackend::MacOs;
 #[cfg(all(feature = "win", target_os = "windows"))]
@@ -204,7 +203,9 @@ fn usage_text() -> String {
 for one extension, no GUI/TUI\n\
          \x20\x20    --json          With --ext-install, print the result as JSON\n\
          \x20\x20    --skin <FILE>   Load chrome proportions and visual tokens from a \
-TOML skin file\n\n\
+TOML skin file\n\
+         \x20\x20    --test-extension <DIR> <SPEC.lua>  Run a headless extension test \
+spec against the extension in DIR (see EXTENSIONS.md)\n\n\
          Arguments:\n\
          \x20\x20[FILE]              File to open on startup\n",
         env!("CARGO_PKG_VERSION"),
@@ -460,8 +461,41 @@ fn run_shell_command(cmd: &str) -> i32 {
         .unwrap_or(1)
 }
 
+/// Convert a plain `i32` process exit code (what
+/// `vimcode_core::test_extension::run`/`run_lua_stub` return) into an
+/// [`ExitCode`]. `ExitCode::from` takes a `u8`, so anything outside that
+/// range is clamped rather than silently truncated.
+fn exit_code_from(code: i32) -> ExitCode {
+    ExitCode::from(code.clamp(0, 255) as u8)
+}
+
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().collect();
+
+    // `--test-extension <ext-dir> <spec.lua>` and the hidden
+    // `--run-lua-stub <file> [args...]` (used only by the shim scripts
+    // `vimcode_core::test_extension::stub_command` writes) are handled
+    // before `Args::parse` rather than folded into its single-positional-
+    // file-argument shape: both take a different, fixed number of
+    // positional arguments of their own, and neither ever touches a GUI/
+    // TUI backend. See `vimcode_core::test_extension`'s module doc.
+    if argv.get(1).map(String::as_str) == Some("--test-extension") {
+        let (Some(ext_dir), Some(spec)) = (argv.get(2), argv.get(3)) else {
+            eprintln!("Usage: vimcode --test-extension <ext-dir> <spec.lua>");
+            return ExitCode::FAILURE;
+        };
+        let code = vimcode_core::test_extension::run(Path::new(ext_dir), Path::new(spec));
+        return exit_code_from(code);
+    }
+    if argv.get(1).map(String::as_str) == Some("--run-lua-stub") {
+        let Some(file) = argv.get(2) else {
+            eprintln!("Usage: vimcode --run-lua-stub <file> [args...]");
+            return ExitCode::FAILURE;
+        };
+        let code = vimcode_core::test_extension::run_lua_stub(Path::new(file), &argv[3..]);
+        return exit_code_from(code);
+    }
+
     let args = Args::parse(&argv);
 
     if args.help {
@@ -614,6 +648,198 @@ mod arg_parsing_tests {
     #[test]
     fn usage_text_documents_the_skin_flag() {
         assert!(usage_text().contains("--skin <FILE>"));
+    }
+
+    /// `--test-extension` is advertised in the usage text — the hidden
+    /// `--run-lua-stub` is deliberately not (see
+    /// `vimcode_core::test_extension`'s module doc for why).
+    #[test]
+    fn usage_text_documents_the_test_extension_flag() {
+        assert!(usage_text().contains("--test-extension <DIR> <SPEC.lua>"));
+    }
+}
+
+/// Black-box, backend-neutral coverage for `vimcode <file>`: driven through
+/// `--tui`'s shared `vimcode_core::tui_main::testing` seam, which runs the
+/// exact same `App::new_portable`/`Engine::startup` path every backend
+/// (GTK, macOS, Windows, TUI) does — so this covers all of them without any
+/// per-backend code.
+#[cfg(test)]
+mod file_argument_launch_tests {
+    use std::path::PathBuf;
+
+    use quadraui::testing::ConformanceDriver;
+    use vimcode_core::icons::{TREE_CHEVRON_DOWN, TREE_CHEVRON_RIGHT};
+    use vimcode_core::tui_main::testing::{tui_driver, tui_driver_with};
+
+    /// Whether the Explorer tree's own expand/collapse chevron is painted
+    /// anywhere on screen — a content-area signal driven by `Engine`'s
+    /// shadow `app_shell` (sidebar visibility + active panel), unlike the
+    /// chrome header text `" EXPLORER "` which only paints after a genuine
+    /// click/dispatch lands on the runner's own separate `ShellView` and so
+    /// never appears on a bare first frame either way. Every directory row
+    /// in the tree paints one of these chevrons regardless of expansion
+    /// state, so this is a reliable "is the tree painted at all" oracle
+    /// that doesn't depend on which files happen to be in the tree.
+    ///
+    /// Checks both the Nerd Font and ASCII-fallback forms of each glyph,
+    /// since `use_nerd_fonts` defaults to `true` on non-Windows TUI.
+    fn explorer_tree_chevron_painted<D: ConformanceDriver>(driver: &D) -> bool {
+        driver.inventory().text_runs().iter().any(|r| {
+            r.text == TREE_CHEVRON_DOWN.nerd
+                || r.text == TREE_CHEVRON_DOWN.fallback
+                || r.text == TREE_CHEVRON_RIGHT.nerd
+                || r.text == TREE_CHEVRON_RIGHT.fallback
+        })
+    }
+
+    /// `vimcode <file>` must open `<file>` for editing whether it names a
+    /// relative path into another directory or an absolute path. A bare
+    /// `vimcode` with no file argument is unaffected and must keep today's
+    /// default sidebar visibility.
+    ///
+    /// The "explorer starts collapsed when a file argument is given" half
+    /// of this same requirement is covered separately by
+    /// [`file_argument_on_launch_collapses_explorer`] below.
+    #[test]
+    fn file_argument_opens_relative_and_absolute_paths_bare_launch_keeps_default() {
+        // This bin's own `#[cfg(test)]` module links `vimcode_core` as an
+        // ordinary dependency (no `cfg(test)` on the lib side), so the
+        // `set_test_home()` thread-local sandbox is unreachable here; opt
+        // out of disk writes the same way a `tests/*.rs` integration test
+        // does instead.
+        vimcode_core::core::session::suppress_disk_saves();
+
+        let unique = format!(
+            "vc2105_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        );
+
+        // (a) Relative path that escapes the crate root via a leading `..`,
+        // so the argument genuinely names a file in another directory,
+        // outside `cargo test`'s process CWD. What this asserts is the
+        // launch plumbing end to end: positional argument → `run` →
+        // `Engine::startup` → buffer → painted frame.
+        //
+        // It deliberately claims nothing about
+        // `adopt_cwd_for_startup_file`'s cwd-repoint tail (`workspace_root`
+        // reassignment + `explorer_expanded` reseed), which no driver-level
+        // test here can reach: that tail is gated on the launch `cwd`
+        // having no git repo above it, while `cargo test`'s process CWD is
+        // this crate's root — itself a git repo root — and the driver does
+        // no chdir for a file argument. A test cannot chdir either (holding
+        // a `CwdGuard` deadlocks against `tui_driver_with`'s own). That
+        // branch is pinned directly instead by the engine-level
+        // `startup_on_a_relative_path_escaping_a_repoless_cwd_adopts_the_files_dir`
+        // test in `src/core/engine/tests.rs`, which assigns `engine.cwd` a
+        // repo-less directory before calling `startup_without_session_restore`.
+        let rel_scratch_root = PathBuf::from("..").join(format!("{unique}_rel"));
+        let rel_dir = rel_scratch_root.join("notes");
+        std::fs::create_dir_all(&rel_dir).expect("create relative scratch dir");
+        const REL_MARKER: &str = "VC2105_RELATIVE_MARKER";
+        std::fs::write(rel_dir.join("todo.txt"), REL_MARKER).expect("write relative scratch file");
+        let rel_path = rel_dir.join("todo.txt");
+
+        {
+            let mut driver = tui_driver(Some(rel_path), 100, 30);
+            driver.render();
+            let screen = driver.screen();
+            assert!(
+                screen.contains(REL_MARKER),
+                "a relative path into another directory must open that \
+                 file's contents; screen:\n{screen}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&rel_scratch_root);
+
+        // (b) Absolute path: same assertion.
+        let abs_dir = std::env::temp_dir().join(format!("{unique}_abs"));
+        std::fs::create_dir_all(&abs_dir).expect("create absolute scratch dir");
+        const ABS_MARKER: &str = "VC2105_ABSOLUTE_MARKER";
+        let abs_path = abs_dir.join("scratch.txt");
+        std::fs::write(&abs_path, ABS_MARKER).expect("write absolute scratch file");
+
+        {
+            let mut driver = tui_driver(Some(abs_path), 100, 30);
+            driver.render();
+            let screen = driver.screen();
+            assert!(
+                screen.contains(ABS_MARKER),
+                "an absolute path must open that file's contents; screen:\n{screen}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&abs_dir);
+
+        // (c) Regression guard: a bare launch with no file argument must
+        // still show the sidebar whenever settings/session say it should.
+        // Forced to a known state via the `setup` hook plus the engine's
+        // own public re-derivation, rather than trusting whatever happens
+        // to be ambient in `~/.config/vimcode` on the machine running this
+        // test.
+        let mut driver = tui_driver_with(None, 100, 30, |engine| {
+            engine.settings.autohide_panels = false;
+            engine.settings.explorer_visible_on_startup = true;
+            engine.session.explorer_visible = false;
+            engine.sync_app_shell_sidebar_visibility();
+        });
+        // The runner's own `ShellView` (what actually paints) only learns
+        // the shadow's sidebar visibility once an event has dispatched
+        // through it (`App::handle`'s `sync_runner_sidebar_visibility`
+        // call, gated on `menu_bar_toggleable` which TUI's `setup` always
+        // sets) — a bare `driver.render()` with no prior dispatch paints
+        // `quadraui::ShellView::new`'s construction-time default
+        // regardless of engine state, which would make this assertion
+        // pass unconditionally and catch nothing. `Escape` is a no-op in
+        // Normal mode, so this dispatch doesn't itself change what should
+        // be on screen.
+        driver.press_named(quadraui::NamedKey::Escape);
+        driver.render();
+        assert!(
+            explorer_tree_chevron_painted(&*driver),
+            "a bare launch with no file argument must keep today's \
+             default sidebar visibility (regression guard), so the \
+             Explorer tree's chevrons must be painted; screen:\n{}",
+            driver.screen()
+        );
+    }
+
+    /// A file argument on launch must start with the explorer collapsed —
+    /// matching `nvim <file>` / `code <file>` rather than showing whatever
+    /// the ambient `explorer_visible_on_startup` setting would otherwise
+    /// display.
+    ///
+    /// `Engine::startup_inner`'s file branch sets `file_argument_startup`
+    /// and syncs the shadow `app_shell` before this test's driver is even
+    /// built; `App::shell_config()` reads the same
+    /// `Engine::derived_sidebar_visible` formula via
+    /// `quadraui::ShellConfig::with_sidebar_visible`, so the real, painting
+    /// runner `ShellView` already starts collapsed on frame 1 — no dispatched
+    /// `UiEvent` is needed to pick it up.
+    #[test]
+    fn file_argument_on_launch_collapses_explorer() {
+        vimcode_core::core::session::suppress_disk_saves();
+
+        let unique = format!(
+            "vc2105_collapse_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        let path = dir.join("scratch.txt");
+        std::fs::write(&path, "x").expect("write scratch file");
+
+        let mut driver = tui_driver(Some(path), 100, 30);
+        driver.render();
+        let screen = driver.screen();
+        assert!(
+            !explorer_tree_chevron_painted(&*driver),
+            "a file argument on launch must start with the explorer \
+             collapsed, so the Explorer tree's chevrons must not be \
+             painted; screen:\n{screen}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

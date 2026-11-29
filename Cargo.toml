@@ -1,6 +1,6 @@
 [package]
 name = "vimcode"
-version = "0.15.5"
+version = "0.16.0"
 edition = "2021"
 description = "Vim-like code editor with GTK4 and tree-sitter"
 license = "MIT"
@@ -219,17 +219,17 @@ test-build-guard = []
 # CHANGELOG addition, so this is a pure source swap with no code-level
 # change.
 #
-# A future bump is now a `version =` edit here: bump to `0.2` for a breaking
-# release, after reading quadraui's CHANGELOG for what moved; a patch release
-# (`0.1.x`) arrives automatically via `cargo update -p quadraui`, no manifest
-# edit required. To build against a local quadraui checkout during
-# co-development, copy `cargo-config-local-quadraui.toml.example` to
-# `.cargo/config.toml` (see that file and CLAUDE.md's "Wrong quadraui
-# checkout" section) — a `paths` override works the same way it did against
-# the git dependency, redirecting the build to the local checkout by package
-# name, as long as the local checkout's own `Cargo.toml` version satisfies
-# `^0.2`.
-quadraui = { version = "0.2.1", features = ["tui", "terminal"] }
+# A future bump is now a `version =` edit here: bump the minor/major for a
+# breaking release, after reading quadraui's CHANGELOG for what moved; a
+# patch release (e.g. `0.4.x`) arrives automatically via `cargo update -p
+# quadraui`, no manifest edit required. To build against a local quadraui
+# checkout during co-development, copy
+# `cargo-config-local-quadraui.toml.example` to `.cargo/config.toml` (see
+# that file and CLAUDE.md's "Wrong quadraui checkout" section) — a `paths`
+# override works the same way it did against the git dependency, redirecting
+# the build to the local checkout by package name, as long as the local
+# checkout's own `Cargo.toml` version satisfies `^0.12`.
+quadraui = { version = "0.12", features = ["tui", "terminal"] }
 # #896: gtk4/pangocairo/gio are ONE version family with quadraui's own
 # gtk4-rs dependency, not three independent bumps. `gtk4-sys` carries
 # `links = "gtk-4"`, so Cargo permits exactly one `gtk4-sys` in the whole
@@ -326,7 +326,16 @@ png = "0.18"
 # `default-features = false` is required: without it, this entry would pull
 # in `default = ["gui"]` (GTK4/pangocairo/gio) even for a
 # `--no-default-features` test run, defeating the point of that flag.
-vimcode = { path = ".", default-features = false, features = ["test-build-guard"] }
+#
+# Also activates `test-support`: Cargo unifies this package's features
+# across every place it appears in the build graph, which includes the
+# `vimcode` bin's own `#[cfg(test)]` module in `src/main.rs` — that module
+# links `vimcode_core` as an ordinary (non-`cfg(test)`) dependency, so
+# without this, `tui_main::testing` (gated `any(test, feature =
+# "test-support")`) would be invisible to it. This is how `src/main.rs`'s
+# own driver-backed test reaches the TUI harness without a separate
+# `--features` flag at the command line.
+vimcode = { path = ".", default-features = false, features = ["test-build-guard", "test-support"] }
 insta = "1.39"
 # #1008: msgpack values for the `tests/nvim_conformance.rs` oracle, which
 # drives `nvim --embed` over msgpack-RPC with a UI attached (`nvim_ui_attach`)

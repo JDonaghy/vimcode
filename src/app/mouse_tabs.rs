@@ -10,14 +10,14 @@ impl App {
     /// mirroring `compute_editor_layout`'s `unit_h = line_height` convention.
     /// Extracted out of `render_content` so that function reads as the
     /// frame's *order* and nothing else. `main` is
-    /// `AppShellLayout::main_content_bounds`.
+    /// `ShellLayout::main_content_bounds`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn compose_bottom_band_rungs(
         &self,
         backend: &mut dyn quadraui::Backend,
         engine: &Engine,
         screen: &render::ScreenLayout,
-        layout: &quadraui::AppShellLayout,
+        layout: &quadraui::ShellLayout,
         theme: &Theme,
         main: quadraui::Rect,
         el: &render::EditorLayout,
@@ -308,18 +308,17 @@ impl App {
         let drag_rc = backend.drag_state_handle();
         let target = pixel_to_click_target(
             &mut engine,
-            backend,
             x,
             y,
             self.cached_line_height,
-            self.cached_char_width,
+            self.painted_char_width(),
             layout,
             &self.cached_group_tab_bar_layouts.borrow(),
-            self.cached_frame_hit_map.borrow().as_ref(),
-            &self.cached_tab_bar_zones.borrow(),
+            self.cached_editor_band_hits.borrow().as_ref(),
             true, // resolving the original tab-bar mouse-down; switching tabs is intended
             &mut drag_rc.borrow_mut(),
             false, // re-resolving a tab-bar press; the minimap rung cannot match here
+            None,  // only a tab hit matters here, never a text column
         );
         if !matches!(target, ClickTarget::TabBar) {
             return None;
@@ -367,7 +366,7 @@ impl App {
         let picker = self.picker_popup_rect.get().map(|rect| {
             render::PickerHitGeometry::new(
                 rect,
-                lh,
+                (self.units.picker)(lh).line_h,
                 engine_ref.picker_preview.is_some(),
                 &(self.units.picker_rows)(lh),
                 &engine_ref,
@@ -378,11 +377,16 @@ impl App {
             .as_ref()
             .and_then(|s| s.find_replace.as_ref())
             .map(|panel| {
-                render::FindReplaceHitGeometry::from_panel(
-                    panel,
-                    (self.painted_char_width() as f32, lh),
-                    &(self.units.find_replace_anchor),
-                )
+                let cell = (self.painted_char_width() as f32, lh);
+                if self.units.find_replace_anchor.snap_to_cells {
+                    render::FindReplaceHitGeometry::from_panel(
+                        panel,
+                        cell,
+                        &(self.units.find_replace_anchor),
+                    )
+                } else {
+                    render::FindReplaceHitGeometry::from_pixel_metrics(panel, cell)
+                }
             });
 
         render::route_modal_overlay_click(
@@ -431,7 +435,7 @@ impl App {
             let engine = self.engine.borrow();
             render::PickerHitGeometry::new(
                 rect,
-                lh,
+                (self.units.picker)(lh).line_h,
                 engine.picker_preview.is_some(),
                 &(self.units.picker_rows)(lh),
                 &engine,
@@ -490,20 +494,16 @@ impl App {
         };
         match route {
             render::ContextMenuRoute::Item(idx) => {
-                let mut engine = self.engine.borrow_mut();
-                if let Some(ref mut cm) = engine.context_menu {
-                    cm.selected = idx;
-                }
-                let _act = engine.context_menu_confirm();
-                let needs_tree_refresh = engine.explorer_needs_refresh;
-                if needs_tree_refresh {
-                    engine.explorer_needs_refresh = false;
-                }
-                drop(engine);
+                let (action, target) = {
+                    let mut engine = self.engine.borrow_mut();
+                    if let Some(ref mut cm) = engine.context_menu {
+                        cm.selected = idx;
+                    }
+                    let target = engine.context_menu_target_path();
+                    (engine.context_menu_confirm(), target)
+                };
                 pop_stack();
-                if needs_tree_refresh {
-                    self.refresh_file_tree();
-                }
+                self.apply_confirmed_context_menu_action(action, target);
             }
             render::ContextMenuRoute::Hover(idx) => {
                 let mut engine = self.engine.borrow_mut();
@@ -538,7 +538,7 @@ impl App {
     /// recompute from the drawing area's raw `width`/`height`, which always
     /// assumes the editor area starts at `x = 0`. That only holds with the
     /// activity bar/sidebar at zero width; with either painted, the real
-    /// left edge is `AppShellLayout::main_content_bounds.x`.
+    /// left edge is `ShellLayout::main_content_bounds.x`.
     pub(crate) fn editor_scrollbar_press(
         &mut self,
         backend: &dyn quadraui::Backend,
@@ -551,10 +551,9 @@ impl App {
         };
         let lh = self.cached_line_height;
         let cw = self.cached_char_width;
-        // Hit-testing must use the backend's own scrollbar-width override
-        // (GTK/macOS/Win's 14px, `None` on TUI) so it agrees with whatever
-        // width paint actually drew.
-        let v_scrollbar_w = backend.editor_v_scrollbar_width();
+        // Hit-testing must use the scrollbar width the painted editors
+        // carry (`None` on TUI) so it agrees with whatever width paint drew.
+        let v_scrollbar_w = self.units.editor_v_scrollbar_w;
         let engine = self.engine.borrow();
         let (rects, _dividers) = engine.calculate_group_window_rects(content_bounds, tab_bar_h);
         let Some((win_id, scroll_at_click)) =
@@ -646,7 +645,7 @@ impl App {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn handle_mouse_click_msg(
         &mut self,
-        backend: &dyn quadraui::Backend,
+        backend: &mut dyn quadraui::Backend,
         x: f64,
         y: f64,
         width: f64,
@@ -679,7 +678,7 @@ impl App {
 
         // ── Settings modal overlay ───────────────────────────────────────
         // When the settings panel is shown as a centred modal, clicks
-        // inside the painted form rect route to the FormController; clicks
+        // inside the painted form rect route to the ScrolledForm; clicks
         // outside dismiss the modal.  Checked before the general modal
         // ladder because the scrim covers the editor band.
         if self.engine.borrow().settings_modal_open {
@@ -693,6 +692,7 @@ impl App {
             if inside {
                 let event = quadraui::UiEvent::DoubleClick {
                     widget: None,
+                    button: quadraui::MouseButton::Left,
                     position: quadraui::Point::new(fx, fy),
                 };
                 render::handle_settings_form_ui_event(
@@ -803,6 +803,75 @@ impl App {
         // hover popup is: the popup paints on top of whatever is under it.
         if self.route_and_apply_panel_hover_popup(x, y) {
             return;
+        }
+
+        // ── Plugin-view float click rung ───────────────────────────────────
+        //
+        // `vimcode.ui.open_view(name, {location = "float"})` overlays are
+        // registered on the same `quadraui::ModalStack` every other modal
+        // surface shares, keyed by name rather than a single engine-state
+        // flag since any number may be open at once
+        // (`Engine::plugin_views_float`). Arbitrated once in
+        // `render::route_plugin_view_float_click`, which walks the stack
+        // itself; checked here, above the scroll-surface dispatch, for the
+        // same "paints on top of the editor" reason the two hover-popup
+        // rungs above are.
+        {
+            let stack_rc = backend.modal_stack_handle();
+            let route = {
+                let stack = stack_rc.borrow();
+                render::route_plugin_view_float_click(&stack, x as f32, y as f32)
+            };
+            match route {
+                render::PluginViewFloatRoute::Hit { name, bounds } => {
+                    let mut engine = self.engine.borrow_mut();
+                    let event = quadraui::UiEvent::MouseDown {
+                        widget: None,
+                        button: quadraui::MouseButton::Left,
+                        position: quadraui::Point::new(x as f32, y as f32),
+                        modifiers: quadraui::Modifiers::default(),
+                    };
+                    let backend_rc = self.backend.clone();
+                    let mut b = backend_rc.borrow_mut();
+                    // `None` means `name` is the field-stack `Form` default
+                    // rather than a body-kind view — no per-field click
+                    // routing exists for this host yet (`PluginViewHost::
+                    // Float`'s doc), so the click is simply swallowed below.
+                    render::route_plugin_view_body_event(
+                        &mut engine,
+                        &name,
+                        PluginViewHost::Float,
+                        &event,
+                        bounds,
+                        &mut **b,
+                    );
+                    drop(b);
+                    drop(engine);
+                    self.draw_needed.set(true);
+                    return;
+                }
+                render::PluginViewFloatRoute::DismissAndFallThrough => {
+                    let mut engine = self.engine.borrow_mut();
+                    let names: Vec<String> = engine.plugin_views_float.keys().cloned().collect();
+                    for name in &names {
+                        engine.close_plugin_view_float(name);
+                    }
+                    drop(engine);
+                    // Pop each closed float's own `ModalStack` entry here
+                    // rather than leaving it for the next paint to notice
+                    // it's gone stale — a redraw always follows this click,
+                    // but nothing should rely on that ordering for
+                    // correctness (e.g. a second click arriving before a
+                    // frame renders).
+                    let mut stack = stack_rc.borrow_mut();
+                    for name in &names {
+                        stack.pop(&render::plugin_view_float_widget_id(name));
+                    }
+                    drop(stack);
+                    self.draw_needed.set(true);
+                }
+                render::PluginViewFloatRoute::None => {}
+            }
         }
 
         // ── Scroll-surface click dispatch (scrollbar thumb-drag + track-page). ──
@@ -1076,17 +1145,16 @@ impl App {
                             let mut drag = drag_rc.borrow_mut();
                             handle_mouse_click(
                                 &mut engine,
-                                backend,
                                 x,
                                 y,
                                 alt,
                                 self.cached_line_height,
-                                self.cached_char_width,
+                                self.painted_char_width(),
                                 layout,
                                 &self.cached_group_tab_bar_layouts.borrow(),
-                                self.cached_frame_hit_map.borrow().as_ref(),
-                                &self.cached_tab_bar_zones.borrow(),
+                                self.cached_editor_band_hits.borrow().as_ref(),
                                 &mut drag,
+                                backend.paint_surface(),
                             )
                         } else {
                             (None, None)
@@ -1108,6 +1176,16 @@ impl App {
                             let rows = engine.session.terminal_panel_rows;
                             engine.terminal_new_tab(cols, rows);
                             drop(engine);
+                            self.draw_needed.set(true);
+                            return;
+                        }
+                        Some(core::engine::EngineAction::OpenFolderDialog) => {
+                            // The welcome panel's "Open Folder" button —
+                            // `click::handle_mouse_click` can't drive a
+                            // native file-chooser itself (that lives on
+                            // `App`, not `Engine`), so it hands this back.
+                            drop(engine);
+                            self.open_folder_dialog_native();
                             self.draw_needed.set(true);
                             return;
                         }
@@ -1176,7 +1254,7 @@ impl App {
     ///
     /// Every rect fed in here is a *painted* one — `status_segment_map` and
     /// `separated_status_bar_rect` are filled by `render_content` from the
-    /// same `Surface::StatusBar` rects it draws, `global_status_rect` likewise,
+    /// same status-bar rects it paints through `render::draw_status_bar`, `global_status_rect` likewise,
     /// and the breadcrumb bars carry their own draw-time layout. Never hit-test
     /// against freshly recomputed geometry.
     ///
@@ -1313,6 +1391,81 @@ impl App {
         quadraui::Rect::new(geo.popup_x, geo.popup_y, geo.popup_w, geo.popup_h)
     }
 
+    /// Continue or end an editor-tab-hosted plugin table's header-divider
+    /// drag, called before the generic dispatch match (mirrors
+    /// `try_route_sidebar_mouse_event`'s early-intercept position in
+    /// `dispatch.rs`) so `MouseMoved`/`MouseUp` reach the drag even once the
+    /// pointer has strayed outside the view's window rect.
+    ///
+    /// Unlike the sidebar's `sidebar_pointer_captured` flag (which gates many
+    /// different interactions, not just table resize), a Tab-hosted drag
+    /// needs no separate capture flag: `Engine::plugin_view_table_resize_drag`
+    /// being armed for `PluginViewHost::Tab` *is* the capture state, and
+    /// `continue_plugin_view_table_resize_drag`/`end_plugin_view_table_resize_drag`
+    /// already check the drag's own `host`/`view` before acting on it.
+    ///
+    /// The rect from `plugin_view_tab_window_rect` is the view's *window* rect,
+    /// not the inner body rect the table paints into, and that is deliberate:
+    /// it serves only as "the view is still on screen" evidence. The follow-
+    /// through arms of `render::route_plugin_view_body_event`'s `table` branch
+    /// ignore the rect they are handed and put the pointer into table space
+    /// with the drag's own snapshotted
+    /// [`crate::core::engine::PluginTableColumnDrag::rect`] instead, so the
+    /// coordinate space is the one the gesture was armed in either way.
+    ///
+    /// Returns `false` (so the caller falls through to its usual handling)
+    /// when there is no active Tab-hosted drag, or the event isn't a
+    /// `MouseUp`/a left-button-held `MouseMoved`. A move with no button down
+    /// is plain hover and must stay available to the rest of the dispatch
+    /// (mirroring the sidebar's `ButtonMask { left: true, .. }` gate).
+    pub(crate) fn try_route_tab_plugin_table_drag(
+        &mut self,
+        backend: &mut dyn quadraui::Backend,
+        event: &quadraui::UiEvent,
+    ) -> bool {
+        use quadraui::UiEvent;
+        let follow_through = matches!(
+            event,
+            UiEvent::MouseUp { .. }
+                | UiEvent::MouseMoved {
+                    buttons: quadraui::ButtonMask { left: true, .. },
+                    ..
+                }
+        );
+        if !follow_through {
+            return false;
+        }
+        let mut engine = self.engine.borrow_mut();
+        let Some(drag) = engine.plugin_view_table_resize_drag.as_ref() else {
+            return false;
+        };
+        if drag.host != PluginViewHost::Tab {
+            return false;
+        }
+        let name = drag.view.clone();
+        let Some(rect) = self.plugin_view_tab_window_rect(&name) else {
+            // The view's tab is gone (closed, or replaced by another buffer)
+            // mid-gesture, so there is nothing left to resize and no later
+            // `MouseUp` would be routed to this view to clear the drag.
+            engine.plugin_view_table_resize_drag = None;
+            return false;
+        };
+        let consumed = render::route_plugin_view_body_event(
+            &mut engine,
+            &name,
+            PluginViewHost::Tab,
+            event,
+            rect,
+            backend,
+        )
+        .unwrap_or(false);
+        drop(engine);
+        if consumed {
+            self.draw_needed.set(true);
+        }
+        consumed
+    }
+
     // ── Drag-follow-through rung ──────────────────────────────────────
     //
     // Which gesture owns a move-with-the-button-held is
@@ -1320,7 +1473,7 @@ impl App {
     // `handle_mouse`. See the rung's banner in `render.rs`.
     pub(crate) fn handle_mouse_drag_msg(
         &mut self,
-        backend: &dyn quadraui::Backend,
+        backend: &mut dyn quadraui::Backend,
         x: f64,
         y: f64,
         viewport: quadraui::Rect,
@@ -1580,7 +1733,6 @@ impl App {
                     let drag_rc = backend.drag_state_handle();
                     handle_mouse_drag(
                         &mut engine,
-                        backend,
                         x,
                         y,
                         // Use the real painted metrics: `painted_line_height()` and
@@ -1590,9 +1742,9 @@ impl App {
                         self.painted_char_width(),
                         layout,
                         &self.cached_group_tab_bar_layouts.borrow(),
-                        self.cached_frame_hit_map.borrow().as_ref(),
-                        &self.cached_tab_bar_zones.borrow(),
+                        self.cached_editor_band_hits.borrow().as_ref(),
                         &mut drag_rc.borrow_mut(),
+                        backend.paint_surface(),
                     );
                 }
             }

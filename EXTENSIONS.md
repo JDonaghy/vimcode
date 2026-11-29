@@ -318,7 +318,8 @@ Lua scripts have access to the `vimcode` global object. Scripts run in Lua 5.4.
 applied after it returns. The newer namespaces (`vimcode.buffer.*`, `vimcode.window.*`,
 `vimcode.keymap.set`/`list`, `vimcode.loop.*`, `vimcode.schedule`/`defer`,
 `vimcode.picker.*`, `vimcode.decor.*`, `vimcode.syntax.*`, `vimcode.undo.*`,
-`vimcode.diagnostics.*`, `vimcode.ui.open_view`, `vimcode.http.*`, `vimcode.fire_event`)
+`vimcode.diagnostics.*`, `vimcode.ui.open_view`, `vimcode.ui.close_view`, `vimcode.ui.toast`, `vimcode.http.*`,
+`vimcode.terminal.*`, `vimcode.fire_event`)
 are **immediate**: they act on the live editor at call time.
 
 Immediate calls only work while vimcode is running one of your callbacks (a command,
@@ -335,7 +336,9 @@ Buffers and windows are plain integer **handles**, and `0` always means "current
 Call these at the top level of your script (during load time):
 
 ```lua
--- Register a custom command (callable via :MyCommand args)
+-- Register a custom command (callable via :MyCommand args). Registered
+-- commands also appear in the command palette automatically, filtered by
+-- name alongside the built-ins -- no extra registration step needed.
 vimcode.command("MyCommand", function(args)
     -- args is a string containing everything after the command name
     vimcode.message("Got: " .. args)
@@ -449,6 +452,28 @@ vimcode.window.get_buf(win)           -- Buffer shown in this window
 vimcode.window.set_buf(win, buf)      -- Show `buf` in `win` (fires `BufLeave`, `BufEnter`)
 vimcode.window.get_cursor(win)        -- {line=N, col=M} (also [1]=N, [2]=M), 1-indexed
 vimcode.window.set_cursor(win, pos)   -- pos: {line=N, col=M} or {N, M}, 1-indexed
+
+vimcode.window.focus(win)             -- Focus `win`, switching tabs/groups as needed -> bool
+vimcode.window.split(win, opts)       -- Split `win` -> handle of the new window (0 on failure)
+  -- opts (optional table): direction="split"|"vsplit" (default "split"),
+  --   side="above"/"below" (for "split") or "left"/"right" (for "vsplit");
+  --   omitting side falls back to the splitbelow/splitright settings
+vimcode.window.close(win)             -- Close `win` -> bool; false if it's the last window
+vimcode.window.move_to_group(win, direction) -- Move `win` into a new editor group at
+  -- direction's edge ("left"/"down"/"up"/"right") -> bool
+```
+
+`focus`/`split`/`close`/`move_to_group` are the plugin-facing twins of the
+`<C-w>` family: `split`/`vsplit` mirror `<C-w>s`/`<C-w>v`, and
+`move_to_group` mirrors `<C-w>H`/`<C-w>J`/`<C-w>K`/`<C-w>L`. A plugin that
+wants to lay out its own panes — a file tree in a left group, a log
+viewer below — drives the same window/group machinery these keys do:
+
+```lua
+local tree_win = vimcode.window.current()
+local log_win = vimcode.window.split(tree_win, { direction = "split", side = "below" })
+vimcode.window.move_to_group(tree_win, "left")
+vimcode.window.focus(log_win)
 ```
 
 Conventions, and how they differ from `vimcode.buf.*`:
@@ -692,6 +717,55 @@ local p = vimcode.loop.spawn("rg", { "--line-number", "TODO" }, {
 vimcode.defer(5000, function() p:kill() end)
 ```
 
+### Integrated Terminal (`vimcode.terminal.open`)
+
+`vimcode.loop.spawn` runs a plain child process with no pty attached — fine for
+tools that just read stdin/write stdout, but not for an interactive one that
+needs a real terminal (a shell, `kubectl exec -it`, a REPL, `ssh`).
+`vimcode.terminal.open` runs a command in a real pty and shows it in the
+editor's own integrated terminal panel — the same panel the `` ` `` key opens,
+not a separate hidden surface.
+
+```lua
+local h = vimcode.terminal.open({
+    cmd = { "ssh", "myhost" },     -- required: program + argv, one table
+    cwd = vimcode.cwd(),           -- optional: working directory
+    env = { MY_VAR = "value" },    -- optional
+    title = "My SSH Session",      -- optional, for your own bookkeeping
+    placement = "panel",           -- optional: "panel" | "tab" | "split"
+    on_output = function(chunk) vimcode.message(chunk) end,
+    on_exit = function(code) vimcode.message("exited: " .. code) end,
+})
+
+h:send("echo hello\n")             -- write to its stdin, as if typed
+h:focus()                          -- show the panel and give this pane focus
+h:close()                          -- close the pane outright
+```
+
+- `cmd[1]` is the program; the rest of the table is its argv.
+- `on_output` delivers everything the pty produces once the command starts
+  (its own output, plus the terminal's local echo of anything sent via
+  `h:send(...)` while it's running) in chunks as it arrives — not
+  necessarily whole lines, same caveat as `vimcode.loop.spawn`'s
+  `on_stdout`. It excludes the shell's own prompt and startup banner from
+  before the command started.
+- `on_exit` fires once with the command's exit code. The underlying shell stays
+  open afterwards (it is not auto-closed), so `h:send(...)` still works for an
+  interactive tool that keeps the pane alive past the wrapped command's own exit
+  — e.g. opening with an empty shell command just to get a pty to drive.
+- `placement = "split"` opens the pane into split view alongside whatever else
+  is open; `"panel"` and `"tab"` are equivalent today (there is one terminal
+  panel with tabs, not separate placement surfaces).
+- Every call opens the terminal panel and switches it to the new pane,
+  including a background/scraping-only open — use `h:focus()` to make that
+  intent explicit in your own code, but don't rely on `open` *not* doing it.
+- `title` is stored for your own use; no backend currently paints it into the
+  terminal tab strip.
+- `open` raises an error if the pty could not be started.
+- Unloading a plugin closes every terminal it opened via `vimcode.terminal.open`.
+- This API is allowed by default today. A future manifest `services` allow-list
+  may gate it behind an explicit `terminal` entry — see #2184.
+
 ### Picker API (`vimcode.picker.*`)
 
 Opens the built-in fuzzy picker with items your plugin supplies.
@@ -882,6 +956,9 @@ vimcode.panel.register("my_panel", {
     icon = "X",                          -- Single character for activity bar icon
     fallback_icon = "M",                 -- Used when Nerd Fonts are disabled
     sections = {"Section A", "Section B"}, -- Named collapsible sections
+    toolbar = {                          -- Button row under the panel header
+        {id = "connect", label = "Connect", icon = "+"},
+    },
 })
 
 -- Populate a section with items (typically from a panel_focus hook)
@@ -910,12 +987,27 @@ vimcode.panel.reveal("my_panel", "Section A", "item_id")
 -- Panel input field
 vimcode.panel.get_input("my_panel")         -- Current input text
 vimcode.panel.set_input("my_panel", "text") -- Set input text
+
+-- Native context menu: call from a panel_context_menu handler to show
+-- an anchored menu at the right-click position
+vimcode.on("panel_context_menu", function(arg)
+    local info = vimcode.panel.parse_event(arg)
+    vimcode.panel.set_context_menu(info.panel, {
+        {id = "open", label = "Open"},
+        {id = "delete", label = "Delete", disabled = true},
+    })
+end)
 ```
 
 **Item fields:** `text`, `id`, `hint`, `icon`, `style`, `indent` (number),
 `expandable`, `expanded`, `parent_id` (children are hidden while their parent is
 collapsed), `actions` (`{{label=, key=}}`, drawn as clickable badges), `badges`
 (`{{text=, color=}}`, colour as a name or `"#rrggbb"`), and `is_separator`.
+
+**Toolbar:** the `toolbar` registration option (`{{id=, label=, icon=}, ...}`)
+paints a button row under the panel header, the same kind of toolbar native
+panels like Source Control have. Clicking a button fires `panel_toolbar` with
+`"panel|id"` — it does not go through `panel_select`/`panel_action`.
 
 **Panel navigation keys** (when panel has focus):
 
@@ -931,18 +1023,28 @@ collapsed), `actions` (`{{label=, key=}}`, drawn as clickable badges), `badges`
 
 **Panel input field:** Press `/` to activate an inline input field at the top of the panel. Typing fires `panel_input` events on every keystroke for live filtering. Press `Escape` to deactivate or `Return` to confirm and deactivate. Plugins can read/write the input text via `vimcode.panel.get_input(name)` and `vimcode.panel.set_input(name, text)`.
 
+**Native context menu:** right-clicking an item fires `panel_context_menu` (see
+the events table below). Calling `vimcode.panel.set_context_menu(panel, items)`
+synchronously from inside that handler opens a native anchored menu at the
+click position; it is a no-op outside that handler. Each item is
+`{id=, label=, disabled=}` (`disabled` defaults to `false` and greys the row
+out). Confirming a menu entry fires `panel_action` in the same
+`"panel|section|id|key|index"` format used elsewhere, with `key` set to the
+chosen item's `id`.
+
 **Panel events:**
 
 | Event | Argument | When |
 |-------|----------|------|
 | `panel_focus` | panel name | Panel gains focus in sidebar |
 | `panel_select` | `"panel\|section\|id\|\|index"` | Enter pressed on item |
-| `panel_action` | `"panel\|section\|id\|key\|index"` | Other key pressed on item |
+| `panel_action` | `"panel\|section\|id\|key\|index"` | Other key pressed on item, or a context menu item confirmed (`key` is then the confirmed item's `id`, not a key name) |
 | `panel_expand` | `"panel\|section\|id\|\|index"` | Tree node expanded via Tab |
 | `panel_collapse` | `"panel\|section\|id\|\|index"` | Tree node collapsed via Tab |
 | `panel_double_click` | `"panel\|section\|id\|\|index"` | Double-click on item |
 | `panel_context_menu` | `"panel\|section\|id\|\|index"` | Right-click on item |
 | `panel_input` | `"panel\|\|\|text\|"` | Input field text changed or confirmed |
+| `panel_toolbar` | `"panel\|button_id"` | Toolbar button clicked |
 
 **Item styles:**
 
@@ -958,8 +1060,10 @@ collapsed), `actions` (`{{label=, key=}}`, drawn as clickable badges), `badges`
 `vimcode.panel.*` above paints a **tree of rows**. `vimcode.ui.register_view`
 paints a **form of widgets** (text fields, dropdowns, toggles, buttons) or a single
 **list, tree, table or text view**, from a declarative tree your `render` callback
-returns, and routes widget events back to your `on_event` callback. A view lives in the
-sidebar, and `vimcode.ui.open_view` also opens it as an editor tab.
+returns, and routes widget events back to your `on_event` callback. By default a view
+lives in the sidebar (with an activity-bar icon), and `vimcode.ui.open_view` also opens
+it as an editor tab. Pass `sidebar = false` to register a **tab-only** view instead —
+it has no activity-bar icon, and `open_view` is its only entry point.
 
 ```lua
 local method = 1   -- 0-based index into the options list below
@@ -969,6 +1073,8 @@ vimcode.ui.register_view("my_view", {
     title = "My View",             -- sidebar header + activity-bar tooltip
     icon = "",                    -- single character for the activity bar
     fallback_icon = "M",           -- used when Nerd Fonts are disabled
+    -- sidebar = false,            -- tab-only: no activity-bar icon (default true);
+                                    -- `icon`/`fallback_icon` are ignored when false
 
     -- Called when the panel is focused and after every `on_event`.
     -- Return the widget tree to paint. `ctx.view` is the view's name.
@@ -1006,6 +1112,10 @@ vimcode.ui.refresh("my_view")
 
 -- Open the view as an editor-area tab (from inside a callback):
 vimcode.ui.open_view("my_view", { location = "tab" })
+
+-- ...and close it again — a form's Cancel button, or a successful submit
+-- that should dismiss its own dialog, calls this:
+vimcode.ui.close_view("my_view")
 ```
 
 `register_view` must be called at **load time** (like `vimcode.command` and
@@ -1013,9 +1123,50 @@ vimcode.ui.open_view("my_view", { location = "tab" })
 later, and may use the whole `vimcode.*` API — including the immediate
 `vimcode.buffer.*` / `vimcode.window.*` API.
 
-`open_view(name, opts)` is an immediate call. `"tab"` is the only `location` (and the
-default). An unknown view name or any other location raises an error. The tab behaves
-like any other tab: close it with `:tabclose`, split it or move it between groups.
+`open_view(name, opts)` is an immediate call. `location` is one of `"tab"` (the
+default), `"split"`/`"vsplit"` (with an optional `side`), `"dock"` (the bottom panel)
+or `"modal"`. An unknown view name or any other location raises an error. The tab
+behaves like any other tab: close it with `:tabclose`, split it or move it between
+groups.
+
+`{ location = "modal" }` shows the view in a centred dialog over a dimmed editor —
+the shape for a connection form or a confirm-and-submit dialog. There is one modal
+slot: opening the same view again just re-focuses it, and opening another view
+replaces it. The modal takes the keyboard (its first focusable field is focused, so
+a form is typeable straight away) and every click; `Escape` (when the focused field
+doesn't claim it), a click outside the dialog, or `close_view(name)` dismisses it.
+`Form` and `text_view` views paint in a modal; other body kinds open an empty one.
+
+When the *user* abandons the dialog — `Escape`, or a click on the scrim outside it —
+the view's `on_event` fires once with `{ kind = "Dismissed", widget_id = "" }` before
+the modal closes, so a plugin can distinguish "the user walked away" from "nothing has
+happened yet" without owning a Cancel button:
+
+```lua
+on_event = function(ctx, event)
+    if event.kind == "Dismissed" then
+        -- drop the half-filled connection form
+    end
+end
+```
+
+`widget_id` is empty because no field was activated — the modal itself was. A
+`close_view(name)` the plugin issued itself does *not* fire `Dismissed` (the plugin
+already knows), and neither does opening a second view into the modal slot. Focus
+returns to whatever had it when the modal opened — a terminal, a focused sidebar
+panel, or the editor.
+
+`close_view(name) -> bool` is the immediate-call counterpart: it closes every tab,
+split window, dock slot and modal currently showing `name`, returning `false` if `name`
+wasn't open anywhere. An unknown view name raises an error, matching `open_view`.
+Each closed window goes through the same path `:q`/`<C-w>c` use, so it can never
+close the editor's very last window — a plugin cannot use this to quit vimcode.
+`false` is also what comes back in that one case: if `name`'s only remaining
+window is the editor's only window overall, the close is refused and `false`
+means "refused to close", not "wasn't open" — the return value alone cannot
+tell the two apart. Closing a view that isn't the plugin's own active window
+(e.g. tidying up a background tab) restores focus to wherever it was before
+the call.
 
 **Field types:**
 
@@ -1027,14 +1178,216 @@ like any other tab: close it with `:tabclose`, split it or move it between group
 | `"password"` | `value`, `placeholder` | `TextChanged`, `TextCommitted` |
 | `"text_area"` | `value`, `placeholder`, `rows` | `TextChanged`, `TextCommitted` |
 | `"toggle"` | `value` | `ToggleChanged` (`event.value` = bool) |
-| `"button"` | — | `ButtonClicked` |
+| `"button"` | `variant`, `icon`, `tooltip` (all optional — see below) | `ButtonClicked` |
 | `"dropdown"` | `options`, `selected` | `DropdownChanged` (`event.value` = 0-based index) |
+| `"combo_box"` | `options`, `value`, `placeholder` (reserved, ignored — see below) | `TextChanged` per filter keystroke, `ComboBoxChanged` on commit (both `event.value` = string) |
 | `"segmented"` | `options`, `selected` | `SegmentedChanged` (`event.value` = 0-based index) |
-| `"buttons"` | `buttons = {{id=,label=,disabled=}}` | `ButtonClicked` per button id |
+| `"buttons"` | `buttons = {{id=,label=,disabled=,variant=,icon=,tooltip=}}` | `ButtonClicked` per button id |
 | `"toggles"` | `toggles = {{id=,label=,value=}}` | `ToggleChanged` per toggle id |
+| `"section"` | `collapsible` (default `true`), `collapsed` | `SectionToggled` (`event.collapsed` = proposed next state), when `collapsible` |
+| `"toolbar"` | `buttons = {{id=,label=,icon=,key_hint=,disabled=,variant=,tooltip=}}` | `ToolbarButtonClicked` per button id |
+
+**Button styling (`variant`/`icon`/`tooltip`).** A `"button"` field, each entry
+of a `"buttons"` row, and each entry of a `"toolbar"` row all accept the same
+three optional keys:
+
+- `variant`: `"primary"`, `"secondary"`, `"icon"`, `"danger"` or `"warning"`
+  — any other string is a Lua error naming the bad value. Omit it for
+  today's plain look. **The intent colour is TUI-only.** The TUI backend
+  tints `"danger"` (`theme.error_fg`) and `"warning"` (`theme.warning_fg`)
+  and paints every other variant, including `"primary"`, the same
+  foreground as no variant at all. GTK, macOS and Windows paint every
+  variant identically (the plain hover/focus button chrome) — `variant` has
+  no visible effect there yet. `"icon"` additionally asks quadraui's
+  `ButtonRow` paint for bracket-less chrome on the TUI's plain `tui::button`
+  path, but the `ButtonRow`/toolbar paint path this vocabulary actually goes
+  through always draws the bracketed `[ label ]` chrome regardless of
+  variant, so `"icon"` is indistinguishable from no variant there too.
+- `icon`: a codicon name (e.g. `"trash"`, `"save"`, `"gear"`) from
+  quadraui's bundled set — an unrecognised *multi-character* name is a Lua
+  error naming the key. A single-character value (e.g. `"⟳"`, `"+"`) is
+  accepted unvalidated as a legacy literal glyph, for a `toolbar` declared
+  before this vocabulary existed. There is no separate fallback text to
+  declare; on every backend the name itself is what paints — there is no
+  nerd-font-aware icon-font swap on this path.
+- `tooltip`: hover text. No backend paints a form-row tooltip today, so this
+  key has no visible effect yet; it exists so plugin code and its target UI
+  don't have to change twice.
+
+A `"button"` field with neither `variant` nor `icon` set keeps rendering
+through quadraui's plain `< label >` chrome exactly as before this
+vocabulary existed. Setting either one switches it to the bracketed
+`[ label ]` chrome a styled `"buttons"` row entry already uses (on the TUI;
+GTK/macOS/Windows paint a filled rect either way), so the intent colour has
+somewhere to paint. Setting only `tooltip` does **not** switch the chrome —
+since no backend shows a row tooltip, there would be nothing to show for the
+layout change.
 
 Every field also accepts `label`, `hint`, `disabled`, `error` and `warning`
 (`error` / `warning` render an indicator plus the message instead of the hint).
+
+**Keyboard navigation within a `"buttons"`/`"toggles"` row.** Tab/Shift-Tab
+move between *fields*, treating a whole row as one stop — they never step
+through its individual buttons/toggles (the alternative, stepping Tab through
+each row item the way a browser form does, was considered and rejected: it
+would make Tab's meaning depend on which field is focused). Once a row has
+field-level focus:
+
+- `Left`/`Right` (and `h`/`l`, for a view that otherwise uses vim-style
+  navigation) move a second, *item-level* sub-focus within the row, skipping
+  any `disabled` button, without wrapping past either end.
+- `Enter`/`Space` activates whichever item the sub-focus is currently on —
+  `ButtonClicked` for that button's own id, `ToggleChanged` for that toggle's
+  own id — not always the row's first item.
+- Tabbing onto a row (or back onto it after leaving) always resets the
+  sub-focus to its first enabled item, regardless of where it was left last
+  time.
+- The sub-focused item's own label paints wrapped in `‹…›` so a keyboard user
+  can see which one `Enter`/`Space` will activate. quadraui 0.9's
+  `FieldKind::ButtonRow`/`ToggleGroup` have no native per-item focus
+  highlight of their own (unlike `FieldKind::Toolbar`'s `focused_index`,
+  which does); `‹…›` is a label-text stand-in for that, deliberately
+  distinct from the `[ label ]` bracket chrome a styled button already
+  paints, so the two don't nest into an ambiguous `[[Label]]`.
+
+**Layout (`label_position`/`label_align`/`label_width`/`control_width`/
+`min_control_width`).** By default every field's label sits to the left of a
+control that stretches to the row's right edge — tightly packed, full-width
+rows. Five keys let you ask for a different layout, either form-wide (on the
+table `render` returns) or per field (overriding the form-wide default for
+that one row):
+
+```lua
+render = function()
+    return {
+        id = "conn",
+        label_position = "top",          -- "left" | "top" | "inline" | "hidden"
+        label_align = "end",             -- "start" | "center" | "end"
+        label_width = 12,                -- surface-native units (cells on TUI,
+                                          -- pixels on GTK/macOS/Windows)
+        control_width = { fixed = 40 },  -- "fill" | "content" | { fixed = n }
+        min_control_width = 20,
+        fields = {
+            { type = "text", id = "name", label = "Name" },
+            -- A per-field override wins over the form-wide default above.
+            { type = "text", id = "email", label = "Email", label_position = "left" },
+        },
+    }
+end,
+```
+
+| Key | Values | Effect |
+|-----|--------|--------|
+| `label_position` | `"left"` (default), `"top"`, `"inline"`, `"hidden"` | Where the label paints relative to its control: beside it, on its own row above it, sharing a line with no reserved label column, or not at all. |
+| `label_align` | `"start"` (default), `"center"`, `"end"` | Horizontal alignment of a `"left"`-positioned label inside its label column. No effect under any other `label_position`. |
+| `label_width` | a number | Fixed label-column width, surface-native units. Omit to size the column to the widest label, as before these keys existed. Only meaningful under `label_position = "left"`. |
+| `control_width` | `"fill"` (default), `"content"`, `{ fixed = n }` | How wide the control itself (the input/checkbox/dropdown, not the label) paints: stretched to the row's right edge, sized to its own content, or an exact width in surface-native units. |
+| `min_control_width` | a number | A floor under which the control's resolved width never shrinks, regardless of `control_width`'s mode. |
+
+Any other string for `label_position`/`label_align`, or a `control_width`
+table missing `fixed`, is a Lua error naming the offending key and value —
+the same fail-loudly convention `variant`/`icon` above use. Omitting a key
+entirely keeps today's behaviour exactly: full-width, left-labelled,
+tightly-packed rows.
+
+**Groups, rows and collapsible sections.** `fields` stays a single flat list —
+there is no separate container type — but a `"section"` field groups every field
+declared after it, up to the next `"section"` or the end of the list:
+
+```lua
+fields = {
+    -- A labelled group with a horizontal row of controls: a non-collapsible
+    -- section header followed by a "buttons" (or "toggles"/"segmented") row.
+    { type = "section", id = "net_hdr", label = "Network", collapsible = false },
+    { type = "buttons", id = "net_actions", buttons = {
+        { id = "ping", label = "Ping" },
+        { id = "trace", label = "Traceroute" },
+    } },
+
+    -- A collapsible section: its header toggles every field below it, up to
+    -- the next "section", hidden from both rendering and Tab navigation
+    -- while collapsed = true.
+    { type = "section", id = "adv_hdr", label = "Advanced", collapsed = true },
+    { type = "toggle", id = "verbose", label = "Verbose logging", value = false },
+},
+
+on_event = function(ctx, event)
+    if event.kind == "SectionToggled" and event.widget_id == "adv_hdr" then
+        -- event.collapsed is the proposed next state; re-render with it to
+        -- actually collapse/expand — vimcode never mutates your declared tree.
+        advanced_collapsed = event.collapsed
+    end
+end,
+```
+
+A collapsible header's painted label is prefixed with a disclosure glyph
+(`▾` expanded, `▸` collapsed). A non-collapsible header (`collapsible = false`)
+is a plain label with no glyph and never emits `SectionToggled`.
+
+**Layout containers (`kind = "row"`/`"column"`).** Instead of a flat `fields`
+list, `render` can return a container tree — padded, spaced fields with a
+button row at the bottom, for example:
+
+```lua
+return {
+  id = "conn", schema_version = 1,
+  kind = "column", padding = 16, gap = 12,
+  children = {
+    { type = "text", id = "name", label = "Name", value = "" },
+    { type = "dropdown", id = "engine", label = "Engine", options = { "SQLite" }, selected = 0 },
+    { type = "text", id = "path", label = "Path", value = "" },
+    { kind = "row", align = "end", gap = 8, children = {
+        { type = "button", id = "cancel",  label = "Cancel" },
+        { type = "button", id = "connect", label = "Connect", variant = "primary" },
+    }},
+  },
+}
+```
+
+This is Lua-authoring sugar, not a new wire shape: vimcode flattens the whole
+tree into the same flat `fields` list a hand-written one would be, in
+declaration order, before your view is stored anywhere — Tab/Shift-Tab focus
+order, mouse clicks, and every `on_event` `widget_id` behave exactly as they
+would for the equivalent flat `fields` list. A plain `fields` render (no
+`kind`) is completely unaffected.
+
+| Key | On | Values | Effect |
+|-----|----|--------|--------|
+| `kind` | container | `"row"` \| `"column"` | `"column"` stacks `children` vertically (today's only direction); `"row"` packs `children` horizontally. |
+| `children` | container | a list of field tables and/or nested containers | Depth-first declaration order becomes the flattened `fields` order. |
+| `padding` | container | a number, or `{top=,right=,bottom=,left=}` | Space between the container's own edge and its children. |
+| `margin` | container | a number, or `{top=,right=,bottom=,left=}` | Space between the container and its siblings. |
+| `gap` | container | a number | Space between each pair of a `column`'s children. |
+| `align` | container | `"start"` (default) \| `"center"` \| `"end"` \| `"stretch"` | Cross-axis alignment for a `column`, main-axis for a `row`. |
+
+A `column`'s children are any field row (`{ type = "text", ... }`, a
+`"section"`, a nested `row`/`column`, ...), spaced vertically by its own
+`gap`/`padding`/`margin` — that is how "space above each label, below each
+input" is expressed; `quadraui::Form` itself still has no padding/gap
+primitive. A `row`'s children must all be `type = "button"` fields today —
+`Form` has exactly one horizontal-packing primitive that isn't single-purpose
+chrome (the `"buttons"` row's own `FieldKind::ButtonRow`), so a `row` of
+buttons becomes one `"buttons"` field; anything else in a `row` is a Lua
+error.
+
+`padding`/`margin`/`gap` are declared in surface-native px (the same
+convention `label_width`/`control_width` use) and only their **vertical**
+component (`top`/`bottom` on a `column`) has a visual effect: each is
+quantized into a whole number of blank rows against a nominal 16px row
+height — `padding`/`gap` round up (so a declared non-zero value never
+disappears; even 1px reserves one full row), `margin` rounds down (so a
+value under one row's worth collapses to 0). Horizontal (`left`/`right`)
+padding/margin, and every `align` value besides the `row` default, are
+accepted and validated but have **no visual effect yet**: `quadraui::Form`
+has no horizontal-indent or content-justification primitive to realise them
+with, and doing it with per-backend text measurement instead would break
+vimcode's platform-neutrality rule. That gap is filed upstream
+(`JDonaghy/quadraui`) rather than hand-rolled here.
+
+An unknown `kind`, an `align` outside the four listed values, or a `row`
+containing anything but `type = "button"` children, is a loud Lua error
+naming the offending container/value — the same fail-loudly convention every
+other unrecognised `kind`/`type` in this API already follows.
 
 **Text entry.** A focused `text`, `password` or `text_area` field takes typing,
 cursor movement (`Left`/`Right`/`Home`/`End`), selection and clipboard (`Ctrl-A`,
@@ -1045,18 +1398,120 @@ cursor movement (`Left`/`Right`/`Home`/`End`), selection and clipboard (`Ctrl-A`
   the edit, and the next paint shows your declared `value` again.
 - `text_area`: `Enter` inserts a newline. `Ctrl-Enter`, or leaving the field, commits.
 
+**Combo box (`combo_box`).** An editable free-text field backed by a fixed
+`options` list, with type-ahead filtering — unlike `dropdown` (select-only,
+cycling through `options` on `Enter`/click), `value` can be any string, not
+necessarily one of `options`. While focused:
+
+- Typing filters `options` (case-insensitive substring match); each keystroke
+  reaches your callback as `TextChanged` (`event.value` = the live filter
+  text).
+- `Up`/`Down` move an internal highlighted-option cursor through the
+  filtered list.
+- `Enter` commits — the highlighted option if one is filtered and
+  highlighted, otherwise the typed text verbatim — reaching your callback as
+  `ComboBoxChanged` (`event.value` = the committed string).
+- Clicking a filtered option in the open dropdown commits it the same way,
+  reaching your callback as `ComboBoxChanged` with that option's text.
+- `Escape`, or clicking outside the open dropdown, closes it and reverts the
+  live text back to your declared `value`, with no event.
+
+**Dropdown rendering.** The open dropdown — the list of filtered options, and
+which one is highlighted — is an app-painted overlay anchored to the field's
+own on-screen row, shared by every backend: typing shows which options match,
+and `Up`/`Down`'s highlighted-option cursor is visible as you move it.
+`placeholder` is accepted but ignored — quadraui's `ComboBox` row has no
+placeholder field to paint it into, so it stays reserved.
+
+vimcode owns the live filter/open/highlight state the same way it owns
+`text`/`password` edit state; your declared `value` is what paints whenever
+the field isn't actively being edited.
+
 **View bodies (#1631).** Instead of `fields`, `render` can return a single body with
 `kind` set:
 
 | `kind` | Keys | Events (`event.*`) |
 |--------|------|--------------------|
-| `"list"` | `title`, `items = {{id=, text=, detail=}}` (`id` required) | `ItemSelected`, `ItemActivated` (`index`, 0-based) |
-| `"tree"` | `nodes = {{id=, label=, expanded=, children={...}}}` (`id` required) | `NodeSelected`, `NodeActivated`, `Expanded`, `Collapsed` (`node_id`) |
-| `"table"` | `columns = {{title=, editable=}}` (`title` required), `rows = {{id=, cells={...}}}` (`cells` required) | `ItemSelected`, `ItemActivated` (`index`), `CellEdited` (`row`, `col`, both 0-based, and `value`) |
+| `"list"` | `title`, `items = {{id=, text=, detail=, icon=}}` (`id` required) | `ItemSelected`, `ItemActivated` (`index`, 0-based) |
+| `"tree"` | `nodes = {{id=, label=, expanded=, children={...}, icon=, badge=}}` (`id` required) | `NodeSelected`, `NodeActivated`, `Expanded`, `Collapsed` (`node_id`) |
+| `"table"` | `columns = {{title=, editable=, align=}}` (`title` required; `align` is `"left"`/`"center"`/`"right"`, default `"left"`), `rows = {{id=, cells={...}}}` (`cells` required), `multi_select`, `footer = {...}` (one string per column, same shape as a row's `cells`), `bordered` | `ItemSelected`, `ItemActivated` (`index`, `col`), `CellEdited` (`row`, `col`, both 0-based, and `value`), `SelectionChanged` (`indices`, 0-based, only when `multi_select = true`) |
 | `"text_view"` | `text`, `filetype` | none (scrollable, read-only text) |
+| `"chart"` | `chart_kind` (`"sparkline"`, `"line"`, `"bar"`, `"bar_grouped"`; default `"line"`), `series = {{label=, data=, color=, fill=}}`, `x_label`, `y_label`, `show_legend` | `DataPointClicked` (`series_idx`, `data_idx`), `LegendClicked` (`series_idx`, 0-based) |
+| `"message_list"` | `rows = {{text=, fg=, indent=}}` | `ItemSelected`, `ItemActivated` (`index`, 0-based; `col` is always `nil`) |
+| `"image"` | `path` or `data` (one required; `data` wins if both are given), `width`, `height`, `fit` (`"contain"`, `"cover"`, `"fill"`, `"none"`; default `"contain"`), `fallback_text` | none (display-only) |
 
 "Activated" means `Enter` or a double-click. A view is either a field stack or one
 body, never both.
+
+**`"chart"` bodies.** One or more numeric `series`, each `{label=, data={...}}`
+(a list of numbers), rendered through quadraui's `Chart` primitive. `color` is an
+optional `"#rrggbb"` hex string per series — omit it, or give it a string that
+fails to parse, to fall back to the backend's own per-series palette. `fill`
+shades the area under a `"line"` series. `"sparkline"` ignores `x_label`/`y_label`/
+`show_legend` (no axes or legend). Clicking a legend entry dispatches
+`LegendClicked`; clicking anywhere in the plotted body — a bar, a point on a
+line, or the nearest point to the click when it lands between them — dispatches
+`DataPointClicked` with the series and data index.
+
+**`"message_list"` bodies.** A scrollable chat/transcript body — rows of plain
+styled text, each `{ text =, fg =, indent = }`. `fg` is an optional `"#rrggbb"`
+hex string (omit it, or give a string that fails to parse, to fall back to the
+theme's default foreground); `indent` is a left-indent offset in the host
+surface's own unit (character cells on TUI, pixels on GTK/macOS/Windows),
+useful for aligning a role label flush-left while its content indents.
+Clicking a row dispatches `ItemSelected`/`ItemActivated` with that row's index
+(`event.col` is always `nil` — a message list has no columns). There is no
+persistent row highlight, unlike `"list"`.
+
+**`icon` on `"list"` items and `"tree"` nodes, `badge` on `"tree"` nodes.**
+`icon` is a codicon name (e.g. `"file"`, `"folder"`) — the same vocabulary a
+`"button"` field's own `icon` key accepts; an unknown name is a Lua error
+naming the offending item/node, and omitting `icon` keeps today's rendering
+(no icon column). `badge` is short right-aligned status text on a tree node
+(e.g. a git status letter or item count) — omit it for no badge. Both are
+purely decorative: neither changes `ItemSelected`/`NodeSelected`/etc., which
+still report plain indices/ids.
+
+**`"image"` bodies.** A static raster image (SVG/PNG/JPEG), decoded and
+painted by the backend. Give it `path` (a filesystem path, decoded lazily) or
+`data` (a base64-encoded string of the raw encoded bytes) — at least one is
+required, and `data` wins if both are given. `width`/`height` declare the image's
+natural pixel dimensions, needed for `fit` to preserve aspect ratio; omit both
+to fill the whole view regardless of `fit`. `fallback_text` is what paints in
+place of the image on TUI (which cannot rasterize image content at all) and on
+any backend when decoding fails (bad path, corrupt bytes) — an empty string
+leaves the view blank in that case. `"image"` bodies are display-only: they
+never dispatch any `event.kind`.
+
+**`col` on `ItemSelected`/`ItemActivated`.** For a `"table"` view, `event.col` is
+the 0-based column the mouse click landed in — whichever column was clicked, not
+just an `editable` one, since it reports what was clicked rather than what became
+editable. Keyboard-driven selection (`j`/`k`, `Home`/`End`) has no column to
+report, so `event.col` is `nil` then too. `"list"` and `"message_list"` views
+have no column concept at all, so `event.col` is always `nil` there — not a
+bug, just that their rows have no columns to report.
+
+**Multi-select and footer on `"table"` views.** Declaring `multi_select = true`
+renders a `☐`/`☑` checkbox prefix on column 0 and tracks a selection *set*
+alongside the always-on single-row cursor: a plain click resets it to that one
+row, `Ctrl`/`Cmd`-click toggles a row in or out, and `Shift`-click extends a
+contiguous range from the last plain/`Ctrl` click. Every one of those fires
+`SelectionChanged { indices }` (0-based, into the declared `rows` list, sorted
+ascending) right alongside the unconditional `ItemSelected` — a double-click
+only activates and never changes the set. A declared `footer = { "Total", "1",
+"" }` (one string per column) stays pinned below the scrollable body (excluded
+from scrolling and selection) for a totals/summary row.
+
+**`bordered` on `"table"` views.** `bordered = true` reserves a 1-cell/pixel
+margin on every edge of the table, so its own header/first column/last row
+never share a cell with chrome a host paints around the widget (most notably
+a focus ring). On TUI this margin paints as a rounded `╭─╮ │ ╰─╯` frame; on
+GTK/macOS/Windows it only shrinks the content area today — a frame there is
+future work, and until each backend's rasteriser grows one to match, its own
+paint and the layout's margin can be off by a pixel there. The layout
+translates hit-testing through the margin on every backend, though, so clicks
+and column-divider drags still resolve correctly. Omit it, or set it `false`
+(the default), for today's unbordered rendering.
 
 ```lua
 vimcode.ui.register_view("my_list", {
@@ -1093,6 +1548,92 @@ the focused field, and `g`/`G` jump to the first/last field. In the sidebar,
 **`schema_version`** declares which vocabulary your tree uses. Omit it for the
 current version (1). A view declaring a version newer than the running vimcode
 understands is refused with a status-line error instead of being half-rendered.
+
+**Adding a field type, body `kind`, or event kind is additive and never bumps
+`schema_version`.** `"date"`, `"slider"`, `"section"`, `"color"`, `"toolbar"` and
+`"combo_box"` all landed this way: every pre-existing tag and field keeps its old wire shape, so
+a `schema_version = 1` tree written before the new kind existed still parses
+byte-for-byte the same, and the new kind only appears in a tree that opts in by
+using it. A version bump is reserved for a change that would make an *existing*
+`type`/`kind` tag mean something different, or make a currently-optional field on
+an existing kind required — never for a new kind added alongside the old ones.
+This means a plugin targeting `schema_version = 1` keeps working unmodified as
+new field/body/event kinds are added; it just doesn't see them until it opts in.
+
+### Toasts (`vimcode.ui.toast`)
+
+A transient popup in the bottom-right corner — the surface for
+"finished", "failed", "heads up" notices that do not deserve a dialog.
+
+```lua
+local id = vimcode.ui.toast({
+    title = "Build finished",            -- required in practice; defaults to ""
+    body = "0 errors, 2 warnings",       -- optional second line
+    severity = "success",                -- "info" (default) | "success" | "warning" | "error"
+})
+```
+
+Immediate, not queued: the toast is on screen as soon as the call
+returns, so it works from a command, an event handler, a timer or an
+async shell callback alike. `severity` picks the accent colour and
+icon; any other string raises a Lua error, so a typo is loud rather
+than silently downgraded to `info`.
+
+Toasts auto-dismiss after five seconds. The returned integer is the
+engine's handle for that toast; pass it to `vimcode.ui.dismiss(id)` to
+remove it early — returns `false` if `id` is already gone (expired or
+already dismissed).
+
+```lua
+local ok = vimcode.ui.dismiss(id)
+```
+
+### Progress toasts (`vimcode.ui.progress`)
+
+A sticky, updatable twin of `vimcode.ui.toast` for async work whose
+status outlives a single notification — an HTTP request, a SQL query,
+an indexing pass. Unlike a plain toast it never auto-expires; the
+plugin owns its lifetime explicitly.
+
+```lua
+local id = vimcode.ui.progress({
+    title = "Fetching",        -- required in practice; defaults to ""
+    label = "GET /users",      -- optional detail text (`body` also works, as an alias)
+    fraction = 0.5,            -- 0..1 for a determinate bar; omit/nil for "Working…"
+})
+
+-- Redraw the same toast in place. fraction/label are each optional;
+-- omitting fraction keeps it indeterminate; omitting label leaves
+-- whatever label was last set (pass "" explicitly to clear it).
+-- Returns false if `id` is gone.
+local ok = vimcode.ui.progress_update(id, 0.9, "almost done")
+
+-- Remove the toast once the operation finishes (or is cancelled).
+-- Returns false if `id` is already gone.
+local ok = vimcode.ui.progress_finish(id)
+```
+
+A determinate `fraction` renders percentage-first, then a 10-cell
+block-character bar, then the label (`"50% █████░░░░░ — GET
+/users"`); an indeterminate progress toast renders as `"Working…
+<label>"`. Both render as plain toast body text, so they paint
+identically on every backend via the existing toast pipeline — no new
+overlay primitive. A narrow toast (short title) may word-wrap the
+percentage and bar onto separate lines, but the bar itself always
+paints in full — it never truncates.
+
+The indeterminate ("Working…") state is a static label, not an
+animated spinner: nothing redraws it on its own. A plugin driving
+genuinely indeterminate work should call `progress_update` periodically
+(or switch to a determinate `fraction` once one is known) if it wants
+visible motion.
+
+Progress toasts are sticky and `vimcode.ui.progress` doesn't cap how
+many a plugin can have open at once, so a plugin that errors out
+between `progress` and `progress_finish` leaks a toast that never
+expires. Wrap the `progress_finish`/`dismiss` call in a `pcall`-guarded
+cleanup path (e.g. an HTTP callback's error branch) rather than relying
+on the happy path alone.
 
 ### HTTP, JSON and Storage (`vimcode.http`, `vimcode.json`, `vimcode.storage`)
 
@@ -1155,6 +1696,136 @@ local history = vimcode.storage.get("history") or {}
 `contrib/extensions/rest-client/` is a complete extension built on `vimcode.ui`,
 `vimcode.http`, `vimcode.json` and `vimcode.storage`.
 
+### Filesystem (`vimcode.fs.*`)
+
+```lua
+local handle = vimcode.fs.walk(root, {
+    hidden = false,      -- default false; set true to include dotfiles/dirs
+    max_depth = nil,     -- directory levels below root; nil/omitted = unlimited
+    include = { "*.lua" },  -- gitignore-glob patterns, relative to root
+    exclude = { "vendor/**" },
+}, function(paths) ... end,  -- on_batch: called with a list of root-relative paths
+   function() ... end)       -- on_done: called once, after the last batch
+handle:cancel()   -- Stop delivery; no further on_batch/on_done calls
+
+local handle = vimcode.fs.grep(root, pattern, {
+    case_sensitive = false,
+    use_regex = false,   -- default false: pattern is matched literally
+    include = { "*.lua" },
+    exclude = { "vendor/**" },
+    max_results = 500,
+}, function(matches) ... end,  -- on_batch: {path, line, col, text} per match
+                                -- (1-indexed line, 1-indexed byte column)
+   function() ... end)         -- on_done
+```
+
+- `on_batch`/`on_done` are positional function arguments, not opts-table
+  fields — `opts` may be `nil`/`{}` but the two callbacks always follow it.
+- `walk`/`grep` always run the in-process, gitignore-aware walker
+  (`ignore::WalkBuilder`) on a background thread and stream results in
+  batches; neither shells out to `fd`/`rg`, so an extension never depends on
+  them being installed. Gitignore rules are always respected — there is no
+  option to turn that off. `root` resolves the same way `:w`/`:e` resolve
+  their argument: empty means the workspace root, and anything relative is
+  resolved against it (`~` is not expanded here).
+- `cancel()` stops delivery promptly: no batch or done callback fires afterward.
+
+```lua
+local ok, err = vimcode.fs.write(path, content, { append = false })
+local text, err = vimcode.fs.read(path)
+```
+
+- `write` replaces the file's entire contents by default; pass
+  `{ append = true }` to append instead. It never throws: on success it
+  returns `true` with a `nil` error, on failure `nil` with the OS error
+  message (e.g. a missing parent directory, which `write` does not create).
+  `content` is written as the raw bytes of the Lua string, so binary or
+  non-UTF-8 content round-trips correctly.
+- `read` returns the file's whole contents as a string, or `nil` plus an
+  error message if the file cannot be read, including when the file's
+  contents are not valid UTF-8 (reading arbitrary binary data back is not
+  supported in this version).
+- Both resolve `path` the same way `:w`/`:e` resolve their argument: a
+  leading `~` expands to the home directory, and anything still relative is
+  resolved against the workspace root.
+
+### Platform Services (`vimcode.platform.*`)
+
+Thin wrapper over quadraui's `PlatformServices`/`BackendCaps`, so an extension can
+check what the current backend supports before using it:
+
+```lua
+vimcode.platform.send_notification("Build done", "All tests passed", false)
+
+vimcode.platform.open_url("https://example.com")
+vimcode.platform.reveal_in_file_manager("/path/to/file.txt")
+vimcode.platform.open_path("/path/to/file.txt")  -- opens with the OS default handler
+
+local text = vimcode.platform.clipboard_read()
+vimcode.platform.clipboard_write("copied text")
+
+vimcode.platform.show_open_dialog({
+    title = "Pick a file",
+    initial_dir = "/tmp",
+    initial_filename = "export.json",
+    filters = { { name = "JSON", patterns = { "json" } } },
+}, function(path)
+    -- path is a string, or nil if the user cancelled
+end)
+vimcode.platform.show_save_dialog(nil, function(path) ... end)
+vimcode.platform.show_folder_dialog(nil, function(path) ... end)
+```
+
+- `has(capability)` checks a `BackendCaps` flag by name — `"file_dialogs"`,
+  `"folder_dialogs"`, `"notifications"`, `"native_dialogs"`, `"native_menu"`,
+  etc. — plus the vimcode-only `"clipboard"`, which isn't a `BackendCaps`
+  field since it's wired per-backend onto the engine rather than being a
+  static per-backend fact. `"clipboard"` aside, the names are exactly
+  `quadraui::BackendCaps::vocabulary()`: every *bool capability* field, but
+  not `color_depth`/`kitty_keyboard`/`sgr_pixel_mouse`, which are
+  runtime-detected terminal properties rather than "does this backend
+  implement optional surface X" flags, and so aren't queryable through
+  `has()`. Unknown names return `false`.
+- `open_url`, `reveal_in_file_manager`, `open_path` and `send_notification` are
+  fire-and-forget: they queue a platform action and return immediately, with no
+  way to observe success/failure from Lua. There is no matching `has()`
+  capability to gate them on — a backend without a desktop shell drops the
+  action silently instead of erroring the calling plugin.
+- `show_open_dialog`/`show_save_dialog` always call the backend's real file
+  dialog (on TUI, the in-canvas file picker) — there is no `has()` capability
+  to check first. `show_folder_dialog` falls back to a `nil` callback on a
+  backend without `folder_dialogs` (e.g. TUI, which has no in-canvas folder
+  picker for the plugin API yet). All three also resolve to `nil` if the user
+  cancels.
+- `clipboard_read`/`clipboard_write` are synchronous and return immediately.
+
+### Backend Capabilities (`vimcode.backend.caps()`)
+
+Read the whole `quadraui::BackendCaps` table at once, so an extension can degrade
+several features together instead of making one `vimcode.platform.has(name)` round
+trip per flag:
+
+```lua
+local caps = vimcode.backend.caps()
+
+if not caps.drag then
+    -- hide a drag-to-reorder affordance; offer up/down buttons instead
+end
+if not caps.native_menu then
+    -- skip a native-context-menu hint in a tooltip
+end
+```
+
+`caps` has one boolean entry per `quadraui::BackendCaps::vocabulary()` name —
+`mouse`, `scroll`, `drag`, `text_selection`, `native_menu`, `window_chrome`,
+`pointer_cursor`, `ime`, `file_dialogs`, `folder_dialogs`, `native_dialogs`,
+`notifications`, `app_font_registration`, `window_control`, `tray`,
+`generic_font_families` — the same vocabulary `vimcode.platform.has(capability)`
+checks one name at a time, and both read the same live capability table, so they
+can never disagree. `color_depth`/`kitty_keyboard`/`sgr_pixel_mouse` are left out:
+they are runtime-detected terminal properties, not "does this backend implement
+surface X" facts, and `vimcode.platform.has` excludes them for the same reason.
+
 ### Comment Style Override
 
 Override comment syntax for a language (useful for custom/niche languages):
@@ -1201,12 +1872,13 @@ decimal string; use `tonumber(arg)`.
 | `git_branch_changed` | new branch name (or `""`) | External git branch change detected (rate-limited to once per 2s) |
 | `panel_focus` | panel name | Extension panel gains focus |
 | `panel_select` | `"panel\|section\|id\|\|index"` | Enter pressed on extension panel item |
-| `panel_action` | `"panel\|section\|id\|key\|index"` | Other key pressed on extension panel item |
+| `panel_action` | `"panel\|section\|id\|key\|index"` | Other key pressed on extension panel item, or a `panel_context_menu`-declared item confirmed (`key` is then that item's `id`) |
 | `panel_expand` | `"panel\|section\|id\|\|index"` | Tree node expanded via Tab |
 | `panel_collapse` | `"panel\|section\|id\|\|index"` | Tree node collapsed via Tab |
 | `panel_double_click` | `"panel\|section\|id\|\|index"` | Double-click on panel item |
 | `panel_context_menu` | `"panel\|section\|id\|\|index"` | Right-click on panel item |
 | `panel_input` | `"panel\|\|\|text\|"` | Panel input field text changed |
+| `panel_toolbar` | `"panel\|button_id"` | Extension panel toolbar button clicked |
 | Custom | shell output | `async_shell()` callback event |
 
 Mode names in `ModeChanged`, `InsertEnter` and `InsertLeave` are `Normal`, `Insert`,
@@ -1416,6 +2088,101 @@ Or set in `~/.config/vimcode/settings.json`:
 
 ---
 
+## Testing Extensions Headlessly (`vimcode --test-extension`)
+
+```
+vimcode --test-extension <ext-dir> <spec.lua>
+```
+
+Loads `<ext-dir>` exactly as if it were installed (its `manifest.toml` + scripts, under
+a scratch `$HOME` — never your real `~/.config/vimcode`), starts a headless TUI
+session at a fixed 100×30 size, and runs `<spec.lua>` against it. Exits `0` on a
+passing spec, `1` on a failing assertion (printing the rendered screen) or a setup
+error (missing `manifest.toml`, unreadable spec file, …).
+
+Put spec files under `<ext-dir>/tests/*_spec.lua` — that is the convention the
+[vimcode-ext](https://github.com/JDonaghy/vimcode-ext) registry's own CI uses to run
+every extension's specs against a downloaded release binary.
+
+### The spec API
+
+A spec file is a plain Lua chunk with one global table, `t`, and nothing else from
+`vimcode.*` — it drives the *running editor* from outside, the way a human would, not
+the extension's own internals. Use Lua's built-in `assert(cond, message)` for
+assertions; a failed `assert` fails the spec and prints the message plus the screen.
+
+```lua
+t.keys(seq)              -- Inject keystrokes (Neovim notation: "ihello<Esc>", "dw", "<C-a>")
+t.command(cmd)           -- Run an ex command; the leading ":" is optional
+t.wait_for(fn, timeout)  -- Poll fn() (and the engine's idle work) until it returns
+                          -- truthy or timeout seconds elapse (default 5); errors on timeout
+t.screen()               -- The full rendered frame as a string, one line per row
+t.contains(text)         -- True if `text` appears anywhere on screen
+t.cell(x, y)             -- { char=, fg=, bg=, bold=, italic=, underline= } at one cell, or nil
+t.click(x, y)            -- A left click at cell (x, y)
+t.click_text(text)       -- Locate the first painted run containing `text` and click its
+                          -- center; errors (does not guess coordinates) if not painted
+t.view(id)               -- The widget tree a `vimcode.ui.register_view(id, ...)` view is
+                          -- currently showing, freshly re-rendered — e.g.
+                          -- `t.view("my_view").fields[1].kind.value`; nil if unregistered
+t.stub_command(name, path) -- See "Process stubbing" below
+```
+
+A minimal spec for an extension that registers a `:MyCommand`:
+
+```lua
+t.command(":MyCommand")
+assert(t.contains("expected output"), "MyCommand should have printed something")
+```
+
+### Process stubbing
+
+An extension that wraps an external CLI (a `kubectl`/`psql`-style tool) can be tested
+without that tool installed: `t.stub_command(name, path)` puts a fake executable named
+`name` first on `PATH`, so any `vimcode.loop.spawn`/`vimcode.async_shell`/
+`vimcode.terminal.open` call that spawns `name` finds the fake instead.
+
+`path` is either:
+
+- **A `.lua` file** — run standalone (not via `vimcode.*`) each time the fake is
+  invoked. It sees a Lua CLI-style `arg` table (`arg[1]`, `arg[2]`, … are the forwarded
+  command-line arguments) and the ordinary Lua `io`/`os` library — `io.write`/`print`
+  for stdout, `os.exit(code)` to set the exit code, `os.getenv` to read its environment.
+- **A directory** — its files (not subdirectories) copied onto the stub `PATH`, so a
+  hand-written fake executable travels together with any data files it reads. Exactly
+  one of those files must be literally named `name`.
+
+Process stubbing works on Unix only. `vimcode.loop.spawn` runs
+`std::process::Command::new(name)` directly, which on Windows cannot execute either
+the extensionless `#!/bin/sh` shim or the `.cmd` fallback `t.stub_command` also writes
+(`CreateProcessW` needs `cmd.exe /C` for a `.cmd`, and Rust's own `PATH` search only
+appends `.exe`) — a spec using `t.stub_command` with a `.lua` fake will fail to spawn
+it on Windows. A directory-form stub must contain a real `.exe` to work there.
+
+A relative `path` resolves against the spec file's own directory, not wherever
+`vimcode --test-extension` was invoked from, so a spec can keep its fixtures alongside
+itself:
+
+```lua
+-- tests/basic_spec.lua
+t.stub_command("kubectl", "fixtures/fake_kubectl.lua")
+t.command(":K8sGetPods")
+t.wait_for(function() return t.contains("Running") end, 3)
+assert(t.contains("pod-a"), "expected the stubbed kubectl output on screen")
+```
+
+```lua
+-- tests/fixtures/fake_kubectl.lua
+io.write("pod-a   Running\n")
+os.exit(0)
+```
+
+Two worked examples (one using the View API, one stubbing a command) live under
+`tests/fixtures/extensions/view_demo` and `tests/fixtures/extensions/stub_demo` in the
+vimcode repo itself — `tests/test_extension_harness.rs` runs both in CI.
+
+---
+
 ## Tips for AI-Assisted Development
 
 When asking an AI to write a VimCode extension:
@@ -1429,3 +2196,5 @@ When asking an AI to write a VimCode extension:
 7. **Buffer modifications** via `vimcode.buf.*` (`set_line`/`insert_line`/`delete_line`/`set_lines`) are applied after the callback returns; `vimcode.buffer.*` applies them immediately
 8. **Immediate APIs** (`vimcode.buffer`, `window`, `decor`, `picker`, `loop`, `http`, …) only work inside callbacks, not at script load time
 9. **Test with** `:Plugin reload` to reload scripts without restarting the editor
+10. **Write a headless spec** under `tests/*_spec.lua` and run it with `vimcode
+    --test-extension <ext-dir> <spec.lua>` — see "Testing Extensions Headlessly" above

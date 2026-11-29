@@ -70,6 +70,16 @@ fn highlights_by_line(
 }
 
 impl Engine {
+    /// Replace the picker's query text wholesale, pinning the insertion
+    /// cursor to the end. Every path that sets the whole string at once
+    /// (history recall, breadcrumb/prefix routing, programmatic prefill)
+    /// goes through this — only `handle_picker_key`'s Left/Right/Home/End/
+    /// BackSpace/insert arms move the cursor independently of the text.
+    pub(crate) fn picker_set_query(&mut self, query: impl Into<String>) {
+        self.picker_query = query.into();
+        self.picker_query_cursor = self.picker_query.len();
+    }
+
     /// Open the unified picker with a given source.
     pub fn open_picker(&mut self, source: PickerSource) {
         // Opening a picker is a "user is now focused on this modal"
@@ -78,6 +88,7 @@ impl Engine {
         self.dismiss_editor_hover();
 
         self.picker_query.clear();
+        self.picker_query_cursor = 0;
         self.picker_selected = 0;
         self.picker_scroll_top = 0;
         self.picker_all_items.clear();
@@ -183,7 +194,7 @@ impl Engine {
         if is_symbol {
             // Open document symbol picker
             self.open_picker(PickerSource::CommandCenter);
-            self.picker_query = "@".to_string();
+            self.picker_set_query("@");
             self.picker_filter();
             self.picker_load_preview();
         } else if let Some(path) = path_prefix {
@@ -195,11 +206,11 @@ impl Engine {
                 .unwrap_or(parent)
                 .to_string_lossy()
                 .to_string();
-            self.picker_query = if rel.is_empty() {
+            self.picker_set_query(if rel.is_empty() {
                 String::new()
             } else {
                 format!("{}/", rel)
-            };
+            });
             self.picker_filter();
             self.picker_load_preview();
         }
@@ -244,6 +255,7 @@ impl Engine {
     pub fn close_picker(&mut self) {
         self.picker_open = false;
         self.picker_query.clear();
+        self.picker_query_cursor = 0;
         self.picker_all_items.clear();
         self.picker_items.clear();
         self.picker_selected = 0;
@@ -403,7 +415,7 @@ impl Engine {
         self.open_picker(PickerSource::CommandCenter);
         self.breadcrumb_scoped_parent = Some(seg.parent_scope.clone());
         self.breadcrumb_scoped_parent_line = parent_line;
-        self.picker_query = "@".to_string();
+        self.picker_set_query("@");
         self.picker_filter();
         self.picker_load_preview();
     }
@@ -464,7 +476,7 @@ impl Engine {
     fn picker_populate_commands(&mut self) {
         let use_vscode = self.is_vscode_mode();
         let platform_name = self.platform_name;
-        self.picker_all_items = PALETTE_COMMANDS
+        let mut items: Vec<PickerItem> = PALETTE_COMMANDS
             .iter()
             .map(|cmd| {
                 let sc = if use_vscode && !cmd.vscode_shortcut.is_empty() {
@@ -487,6 +499,69 @@ impl Engine {
                 }
             })
             .collect();
+        // Extension-registered commands (`vimcode.command(name, fn)`) are
+        // listed alongside the built-ins so a plugin's actions are reachable
+        // from the palette without any extra registration step on its part.
+        // A command registered with `{ title = ..., category = ... }` shows
+        // as "Category: Title" (or bare "Title" with no category); one with
+        // no metadata falls back to the `:Name` ex-command form.
+        if let Some(pm) = self.plugin_manager.as_ref() {
+            let bound_keys = self.plugin_command_shortcut_hints();
+            for entry in pm.command_entries() {
+                let display = match (&entry.category, &entry.title) {
+                    (Some(cat), Some(title)) if !cat.is_empty() && !title.is_empty() => {
+                        format!("{cat}: {title}")
+                    }
+                    (_, Some(title)) if !title.is_empty() => title.clone(),
+                    _ => format!(":{}", entry.name),
+                };
+                let filter_text = format!(
+                    "{display} {} {} {}",
+                    entry.name,
+                    entry.title.as_deref().unwrap_or(""),
+                    entry.category.as_deref().unwrap_or("")
+                );
+                let detail = bound_keys
+                    .get(&entry.name)
+                    .cloned()
+                    .or_else(|| Some("Extension command".to_string()));
+                items.push(PickerItem {
+                    display,
+                    filter_text,
+                    detail,
+                    action: PickerAction::ExecuteCommand(entry.name),
+                    icon: None,
+                    score: 0,
+                    match_positions: Vec::new(),
+                    depth: 0,
+                    expandable: false,
+                    expanded: false,
+                });
+            }
+        }
+        self.picker_all_items = items;
+    }
+
+    /// Map a plugin command name to the key chord of the first
+    /// `UserKeymapAction::Ex` keymap bound to it (`:Name` or `:Name args`),
+    /// for the command palette's shortcut-hint column. Reflects any keymap
+    /// bound via `vimcode.keymap.set`/config, not just ones a plugin
+    /// registered for itself.
+    fn plugin_command_shortcut_hints(&self) -> HashMap<String, String> {
+        let platform_name = self.platform_name;
+        let mut hints = HashMap::new();
+        for km in &self.user_keymaps {
+            let UserKeymapAction::Ex(cmd) = &km.action else {
+                continue;
+            };
+            let Some(name) = cmd.split_whitespace().next() else {
+                continue;
+            };
+            hints.entry(name.to_string()).or_insert_with(|| {
+                super::format_shortcut_for_platform(&km.keys.join(""), platform_name)
+            });
+        }
+        hints
     }
 
     /// Populate picker_all_items with git branches.
@@ -2241,18 +2316,8 @@ impl Engine {
                 EngineAction::None
             }
             PickerAction::OpenWorkspace(path) => {
-                // Recent-workspaces picker confirm. Switch workspace,
-                // focus the explorer (so the active file's row renders with
-                // the focused selection bg — surfaces visibly in GTK whose
-                // inactive_selected_bg is too close to surface_bg to read),
-                // re-reveal the active file (open_file_in_tab already did
-                // it once but explorer_needs_refresh triggers a backend
-                // rebuild that can desync the row idx), then signal the
-                // backends to refresh.
-                self.open_folder(&path);
-                self.explorer_has_focus = true;
-                self.explorer_reveal_active_file();
-                self.explorer_needs_refresh = true;
+                // Recent-workspaces picker confirm.
+                self.open_recent_workspace(&path);
                 EngineAction::None
             }
             PickerAction::ResumeAcpSession(session_id) => {
@@ -2317,11 +2382,11 @@ impl Engine {
                         self.picker_items =
                             self.picker_all_items.iter().take(100).cloned().collect();
                     } else {
-                        self.picker_query = if prefix.contains(char::is_alphabetic) {
+                        self.picker_set_query(if prefix.contains(char::is_alphabetic) {
                             format!("{} ", prefix)
                         } else {
                             prefix.to_string()
-                        };
+                        });
                         self.picker_selected = 0;
                         self.picker_scroll_top = 0;
                         self.picker_filter();
@@ -2447,6 +2512,10 @@ impl Engine {
                         }
                     }
                 }
+                self.picker_query_cursor = quadraui::text_util::next_char_boundary(
+                    &self.picker_query,
+                    self.picker_query_cursor,
+                );
                 EngineAction::None
             }
             "Left" => {
@@ -2460,6 +2529,18 @@ impl Engine {
                         }
                     }
                 }
+                self.picker_query_cursor = quadraui::text_util::prev_char_boundary(
+                    &self.picker_query,
+                    self.picker_query_cursor,
+                );
+                EngineAction::None
+            }
+            "Home" => {
+                self.picker_query_cursor = 0;
+                EngineAction::None
+            }
+            "End" => {
+                self.picker_query_cursor = self.picker_query.len();
                 EngineAction::None
             }
             "Down" | "Tab" => {
@@ -2473,10 +2554,11 @@ impl Engine {
                     let idx = self.picker_history_index.unwrap();
                     if idx + 1 < hist.len() {
                         self.picker_history_index = Some(idx + 1);
-                        self.picker_query = hist[idx + 1].clone();
+                        self.picker_set_query(hist[idx + 1].clone());
                     } else {
                         // Past newest entry — restore the original typed query.
-                        self.picker_query = std::mem::take(&mut self.picker_history_typing_buffer);
+                        let typed = std::mem::take(&mut self.picker_history_typing_buffer);
+                        self.picker_set_query(typed);
                         self.picker_history_index = None;
                     }
                     self.picker_selected = 0;
@@ -2509,7 +2591,7 @@ impl Engine {
                             Some(idx) => idx.saturating_sub(1),
                         };
                         self.picker_history_index = Some(new_idx);
-                        self.picker_query = hist[new_idx].clone();
+                        self.picker_set_query(hist[new_idx].clone());
                         self.picker_selected = 0;
                         self.picker_scroll_top = 0;
                         self.picker_filter();
@@ -2536,15 +2618,19 @@ impl Engine {
                 EngineAction::None
             }
             "v" if ctrl => {
-                // Paste clipboard into picker query
+                // Paste clipboard into picker query at the cursor position
                 if let Some(text) = self.clipboard_read.as_ref().and_then(|cb| cb().ok()) {
                     // Take first line only, strip control chars
                     let line = text.lines().next().unwrap_or("");
+                    let insert_at = self.picker_query_cursor;
+                    let mut cursor = insert_at;
                     for c in line.chars() {
                         if !c.is_control() {
-                            self.picker_query.push(c);
+                            self.picker_query.insert(cursor, c);
+                            cursor += c.len_utf8();
                         }
                     }
+                    self.picker_query_cursor = cursor;
                     self.picker_exit_history();
                     self.picker_selected = 0;
                     self.picker_scroll_top = 0;
@@ -2555,7 +2641,15 @@ impl Engine {
             }
             "BackSpace" => {
                 self.picker_exit_history();
-                self.picker_query.pop();
+                if self.picker_query_cursor > 0 {
+                    let start = quadraui::text_util::prev_char_boundary(
+                        &self.picker_query,
+                        self.picker_query_cursor,
+                    );
+                    self.picker_query
+                        .replace_range(start..self.picker_query_cursor, "");
+                    self.picker_query_cursor = start;
+                }
                 self.picker_selected = 0;
                 self.picker_scroll_top = 0;
                 self.picker_filter();
@@ -2567,7 +2661,8 @@ impl Engine {
                     if let Some(c) = unicode {
                         if !c.is_control() {
                             self.picker_exit_history();
-                            self.picker_query.push(c);
+                            self.picker_query.insert(self.picker_query_cursor, c);
+                            self.picker_query_cursor += c.len_utf8();
                             self.picker_selected = 0;
                             self.picker_scroll_top = 0;
                             self.picker_filter();
@@ -2584,8 +2679,8 @@ impl Engine {
     ///
     /// The engine doesn't know the actual renderer row count, so this uses
     /// a conservative heuristic. Renderers are the authoritative source of
-    /// truth: `quadraui_tui::draw_palette` and `quadraui_gtk::draw_palette`
-    /// both clamp `scroll_offset` at render time to guarantee the selected
+    /// truth: the `Palette` widget's paint on every backend
+    /// clamps `scroll_offset` at render time to guarantee the selected
     /// item is always visible regardless of the engine's estimate.
     fn picker_update_scroll(&mut self) {
         // Small enough that narrow terminals don't leave the selection

@@ -747,6 +747,200 @@ fn startup_on_a_file_outside_cwd_still_finds_its_repo_for_source_control_1797() 
     let _ = std::fs::remove_dir_all(&launch_cwd);
 }
 
+/// `startup_inner`'s bare-launch branch (`file_path: None`) must leave
+/// the shadow `app_shell`'s sidebar visibility exactly as
+/// `derived_sidebar_visible()` already had it — pinned directly against
+/// `Engine::startup_inner`'s own outcome, with no driver or `setup`-hook
+/// resync in between that could mask a regression of this kind.
+#[test]
+fn startup_inner_bare_launch_does_not_touch_sidebar_visibility() {
+    let mut engine = Engine::new_for_test();
+    engine.settings.swap_file = false;
+    engine.settings.autohide_panels = false;
+    engine.settings.explorer_visible_on_startup = true;
+    engine.session.explorer_visible = false;
+    engine.sync_app_shell_sidebar_visibility();
+    assert!(
+        engine.app_shell.sidebar_visible(),
+        "sanity: the forced settings above must already derive a visible \
+         sidebar"
+    );
+
+    engine.startup_without_session_restore(None);
+
+    assert!(
+        engine.app_shell.sidebar_visible(),
+        "a bare launch with no file argument must not change the shadow \
+         app_shell's sidebar visibility derived from settings/session"
+    );
+}
+
+/// `startup_inner`'s file-argument branch (`file_path: Some(path)`, `path`
+/// not a directory) must collapse the shadow `app_shell`'s sidebar —
+/// matching `nvim <file>` / `code <file>` — even when
+/// `explorer_visible_on_startup` would otherwise derive it visible.
+/// Pinned directly against `Engine::startup_inner`'s own outcome, the
+/// counterpart to [`startup_inner_bare_launch_does_not_touch_sidebar_
+/// visibility`] above for the file-argument case.
+#[test]
+fn startup_inner_file_argument_collapses_sidebar() {
+    let dir = test_temp_path("vimcode_file_argument_startup_sidebar_ws");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("scratch.txt");
+    std::fs::write(&file, "x").unwrap();
+
+    let mut engine = Engine::new_for_test();
+    engine.cwd = dir.clone();
+    engine.settings.swap_file = false;
+    engine.settings.autohide_panels = false;
+    engine.settings.explorer_visible_on_startup = true;
+    engine.session.explorer_visible = false;
+    engine.sync_app_shell_sidebar_visibility();
+    assert!(
+        engine.app_shell.sidebar_visible(),
+        "sanity: the forced settings above must already derive a visible \
+         sidebar"
+    );
+
+    engine.startup_without_session_restore(Some(&file));
+
+    assert!(
+        !engine.app_shell.sidebar_visible(),
+        "a file-argument launch must collapse the shadow app_shell's \
+         sidebar regardless of explorer_visible_on_startup/session.\
+         explorer_visible"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file-argument launch's forced-collapsed sidebar
+/// ([`startup_inner_file_argument_collapses_sidebar`] above) must not pin
+/// the Explorer hidden for the rest of the session: opening a different
+/// workspace afterward — the same path `Engine::open_recent_workspace`
+/// takes from the welcome panel's recent-workspace list, or File ▸ Open
+/// Recent — must re-derive and show the sidebar normally, not stay
+/// collapsed because of a stale launch-time condition.
+#[test]
+fn open_recent_workspace_after_a_file_argument_launch_shows_the_sidebar() {
+    let _cwd = crate::test_cwd::CwdGuard::new();
+    crate::core::session::suppress_disk_saves();
+
+    let launch_dir = test_temp_path("vimcode_file_arg_then_recent_ws_launch");
+    std::fs::create_dir_all(&launch_dir).unwrap();
+    let launch_file = launch_dir.join("scratch.txt");
+    std::fs::write(&launch_file, "x").unwrap();
+
+    let other_dir = test_temp_path("vimcode_file_arg_then_recent_ws_other");
+    std::fs::create_dir_all(&other_dir).unwrap();
+
+    let mut engine = Engine::new_for_test();
+    engine.cwd = launch_dir.clone();
+    engine.settings.swap_file = false;
+    engine.startup_without_session_restore(Some(&launch_file));
+    assert!(
+        !engine.app_shell.sidebar_visible(),
+        "precondition: the file-argument launch above must collapse the \
+         sidebar"
+    );
+
+    engine.open_recent_workspace(&other_dir);
+
+    assert!(
+        engine.app_shell.sidebar_visible(),
+        "opening a recent workspace after a file-argument launch must \
+         show the Explorer, not leave it collapsed because of the \
+         earlier launch's now-stale force"
+    );
+    assert!(
+        engine.explorer_has_focus,
+        "open_recent_workspace must be able to give the now-visible \
+         Explorer keyboard focus"
+    );
+
+    let _ = std::fs::remove_dir_all(&launch_dir);
+    let _ = std::fs::remove_dir_all(&other_dir);
+}
+
+/// A relative file argument that escapes a repo-less launch `cwd`
+/// (`vimcode ../notes/todo.txt` started from a directory with no git repo
+/// above it) must run `adopt_cwd_for_startup_file`'s repoint tail in full:
+/// `cwd` and `workspace_root` both move to the file's own directory, and
+/// `explorer_expanded` is reseeded with exactly that new root, so the
+/// Explorer paints an expanded tree there rather than a single collapsed
+/// root row.
+///
+/// Pinned here, at engine level, because no driver-level launch test can
+/// reach this branch: `cargo test` runs with this crate's root as the
+/// process working directory, that root is itself a git repo root, and the
+/// TUI driver performs no chdir for a file argument — so the tail's "cwd
+/// already has its own repo" guard early-returns regardless of how the
+/// file argument is spelled. Assigning `engine.cwd` directly is the only
+/// way to exercise it.
+///
+/// Scoped to the repoint tail alone: a relative argument's *contents*
+/// cannot be asserted here, because `engine.cwd` is deliberately somewhere
+/// the process's own working directory is not, and the filesystem read
+/// behind `open_file_with_mode` resolves a relative path against the
+/// process cwd. That half is covered by
+/// `file_argument_opens_relative_and_absolute_paths_bare_launch_keeps_default`
+/// in `src/main.rs`, where the two agree as they do in production.
+#[test]
+fn startup_on_a_relative_path_escaping_a_repoless_cwd_adopts_the_files_dir() {
+    let root = test_temp_path("vimcode_relative_escape_adopts_cwd_root");
+    let _ = std::fs::remove_dir_all(&root);
+    let launch_cwd = root.join("launch");
+    let notes = root.join("notes");
+    std::fs::create_dir_all(&launch_cwd).unwrap();
+    std::fs::create_dir_all(&notes).unwrap();
+    // The file has to exist: `adopt_cwd_for_startup_file` canonicalises the
+    // resolved path, and a canonicalise failure would leave the `..`
+    // component in place and make the adopted root a non-canonical spelling
+    // of the same directory.
+    std::fs::write(notes.join("todo.txt"), "todo\n").unwrap();
+
+    // Sanity: the fixture must sit outside any git repo, or the tail's own
+    // "cwd already has its own repo" guard would (correctly) skip it and
+    // every assertion below would be vacuous.
+    assert!(
+        git::find_repo_root(&launch_cwd).is_none(),
+        "fixture must live outside any git repo, but a repo root was found \
+         above {launch_cwd:?}"
+    );
+
+    let mut engine = Engine::new_for_test();
+    engine.cwd = launch_cwd.clone();
+    engine.settings.swap_file = false;
+    engine.startup_without_session_restore(Some(Path::new("../notes/todo.txt")));
+
+    let adopted = notes.canonicalize().unwrap();
+    assert_eq!(
+        engine.cwd, adopted,
+        "a relative argument resolved against a repo-less cwd must repoint \
+         cwd at the file's own directory"
+    );
+    assert_eq!(
+        engine.workspace_root.as_deref(),
+        Some(adopted.as_path()),
+        "workspace_root must follow the adopted cwd, so the quick-open \
+         search root and per-workspace session key move with it"
+    );
+    assert!(
+        engine.explorer_expanded.contains(&adopted),
+        "explorer_expanded must be reseeded with the adopted root, got \
+         {:?}",
+        engine.explorer_expanded
+    );
+    assert_eq!(
+        engine.explorer_expanded.len(),
+        1,
+        "the reseed must clear the pre-adoption expansion set rather than \
+         add to it, got {:?}",
+        engine.explorer_expanded
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// `adopt_cwd_for_startup_file`'s
 /// doc comment makes "a file already under `cwd` must not repoint
 /// anything" a load-bearing guarantee — it's what keeps an ordinary
@@ -826,6 +1020,280 @@ fn adopt_cwd_for_startup_file_is_a_no_op_when_cwd_already_has_its_own_repo_1797(
 
     let _ = std::fs::remove_dir_all(&own_workspace);
     let _ = std::fs::remove_dir_all(&other_dir);
+}
+
+/// `Engine::startup_into_no_workspace` is the no-arg GUI launch's entry
+/// point: it must clear `workspace_root` (so `has_no_workspace()` reports
+/// true) and must not restore a per-workspace session, even though a
+/// session file really is on disk for the process's own cwd. This mirrors
+/// `test_startup_without_session_restore_ignores_workspace_session`'s
+/// control/subject shape: the first half proves the fixture session is
+/// restorable at all, so a green second half means the restore was
+/// *skipped*, not that the fixture was inert.
+#[test]
+fn test_startup_into_no_workspace_clears_workspace_root_and_skips_session_restore() {
+    use crate::core::session::SessionState;
+    let dir = test_temp_path("vimcode_no_workspace_ws_root");
+    std::fs::create_dir_all(&dir).unwrap();
+    let p1 = dir.join("vimcode_no_workspace_a.txt");
+    let p2 = dir.join("vimcode_no_workspace_b.txt");
+    std::fs::write(&p1, "aaa").unwrap();
+    std::fs::write(&p2, "bbb").unwrap();
+
+    let workspace_dir = dir.join("vimcode_no_workspace_test_ws");
+    std::fs::create_dir_all(&workspace_dir).unwrap();
+    let mut ws_session = SessionState::default();
+    ws_session.open_files = vec![p1.clone(), p2.clone()];
+    ws_session.active_file = Some(p2.clone());
+    let session_path = SessionState::session_path_for_workspace(&workspace_dir);
+    if let Some(parent) = session_path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(
+        &session_path,
+        serde_json::to_string_pretty(&ws_session).unwrap(),
+    )
+    .unwrap();
+
+    // Control: the on-disk session really does restore two tabs.
+    let mut restoring = Engine::new_for_test();
+    restoring.cwd = workspace_dir.clone();
+    restoring.settings.swap_file = false;
+    restoring.restore_session_files();
+    assert_eq!(
+        restoring.active_group().tabs.len(),
+        2,
+        "control: the fixture workspace session must be restorable, otherwise \
+         the assertion below proves nothing"
+    );
+
+    // Subject: a no-arg GUI launch must neither adopt cwd as the workspace
+    // nor restore that workspace's session.
+    let mut deterministic = Engine::new_for_test();
+    deterministic.cwd = workspace_dir.clone();
+    deterministic.settings.swap_file = false;
+    assert!(
+        !deterministic.has_no_workspace(),
+        "sanity: Engine::new_for_test must start with a workspace, otherwise \
+         the assertion below proves nothing"
+    );
+    let tabs_before = deterministic.active_group().tabs.len();
+    deterministic.startup_into_no_workspace_for_test();
+
+    assert!(
+        deterministic.has_no_workspace(),
+        "startup_into_no_workspace must clear workspace_root"
+    );
+    assert_eq!(
+        deterministic.workspace_root, None,
+        "startup_into_no_workspace must leave workspace_root as None"
+    );
+    assert_eq!(
+        deterministic.active_group().tabs.len(),
+        tabs_before,
+        "startup_into_no_workspace must not reopen the workspace session's files"
+    );
+    assert!(
+        !deterministic
+            .buffer_manager
+            .iter()
+            .any(|(_, s)| s.file_path.as_deref() == Some(p1.as_path())
+                || s.file_path.as_deref() == Some(p2.as_path())),
+        "no buffer should have been created for a session-listed file"
+    );
+
+    let _ = std::fs::remove_file(&p1);
+    let _ = std::fs::remove_file(&p2);
+    let _ = std::fs::remove_file(&session_path);
+    let _ = std::fs::remove_dir(&workspace_dir);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The no-workspace state must force the shadow `app_shell`'s sidebar
+/// collapsed even when `explorer_visible_on_startup`/the session would
+/// otherwise derive it visible — pinned directly against `Engine`
+/// state, with no driver in between that could mask a regression.
+#[test]
+fn test_startup_into_no_workspace_forces_sidebar_collapsed() {
+    let mut engine = Engine::new_for_test();
+    engine.settings.swap_file = false;
+    engine.settings.autohide_panels = false;
+    engine.settings.explorer_visible_on_startup = true;
+    engine.session.explorer_visible = true;
+    engine.sync_app_shell_sidebar_visibility();
+    assert!(
+        engine.app_shell.sidebar_visible(),
+        "sanity: the forced settings above must already derive a visible \
+         sidebar, otherwise the assertion below proves nothing"
+    );
+
+    engine.startup_into_no_workspace_for_test();
+
+    assert!(
+        !engine.app_shell.sidebar_visible(),
+        "a no-arg GUI launch must force the explorer collapsed regardless \
+         of explorer_visible_on_startup/session.explorer_visible"
+    );
+}
+
+/// `vimcode <dir>` / `vimcode <file>` behaviour is unchanged by the
+/// no-workspace state: a startup call that names a path must still adopt a
+/// workspace (`has_no_workspace()` stays false), whether driven through
+/// the production `Engine::startup` or the deterministic test entry point.
+#[test]
+fn test_startup_with_a_path_argument_does_not_enter_no_workspace_state() {
+    // `startup_without_session_restore(Some(&dir))` opens a directory, which
+    // calls `Engine::open_folder` → `std::env::set_current_dir` — a process-wide
+    // write that must be excluded from every concurrent harness paint (see
+    // `test_cwd`'s module doc).
+    let _cwd = crate::test_cwd::CwdGuard::new();
+    let dir = test_temp_path("vimcode_no_workspace_path_arg_ws");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("main.rs");
+    std::fs::write(&file, "fn main() {}\n").unwrap();
+
+    let mut by_dir = Engine::new_for_test();
+    by_dir.settings.swap_file = false;
+    by_dir.startup_without_session_restore(Some(&dir));
+    assert!(
+        !by_dir.has_no_workspace(),
+        "opening a directory must adopt it as the workspace, not enter the \
+         no-workspace state"
+    );
+
+    let mut by_file = Engine::new_for_test();
+    by_file.cwd = dir.clone();
+    by_file.settings.swap_file = false;
+    by_file.startup_without_session_restore(Some(&file));
+    assert!(
+        !by_file.has_no_workspace(),
+        "opening a file must leave workspace_root set, not enter the \
+         no-workspace state"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Marker filename the fixture below restores as the previous session's
+/// open file. Short enough to survive an 80-column TUI tab bar without
+/// truncation, so a failing `screen_has` match is unambiguous rather than
+/// a truncated-vs-full-name coincidence.
+const NO_WORKSPACE_RENDER_MARKER: &str = "no_ws_marker.txt";
+
+/// Builds the fixture `test_startup_into_no_workspace_renders_empty_editor_with_explorer_collapsed_tui`/`_gtk`
+/// share: a session/settings combination that would otherwise derive a
+/// *visible* sidebar and a *restorable* file tab, so each arm's assertions
+/// prove `startup_into_no_workspace` actually suppressed both rather than
+/// the fixture starting out that way. Returns the ready-to-start `Engine`
+/// plus the paths the caller must clean up once its harness is done with
+/// them.
+fn no_workspace_render_fixture() -> (
+    Engine,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::path::PathBuf,
+) {
+    use crate::core::session::SessionState;
+
+    let dir = test_temp_path("vimcode_no_workspace_render_ws");
+    std::fs::create_dir_all(&dir).unwrap();
+    let fixture_file = dir.join(NO_WORKSPACE_RENDER_MARKER);
+    std::fs::write(&fixture_file, "marker").unwrap();
+
+    let mut session = SessionState::default();
+    session.open_files = vec![fixture_file.clone()];
+    session.active_file = Some(fixture_file.clone());
+    session.explorer_visible = true;
+    let session_path = SessionState::session_path_for_workspace(&dir);
+    if let Some(parent) = session_path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(
+        &session_path,
+        serde_json::to_string_pretty(&session).unwrap(),
+    )
+    .unwrap();
+
+    let mut engine = Engine::new_for_test();
+    engine.cwd = dir.clone();
+    engine.settings.swap_file = false;
+    engine.settings.use_nerd_fonts = Some(false);
+    engine.settings.autohide_panels = false;
+    engine.settings.explorer_visible_on_startup = true;
+    engine.startup_into_no_workspace_for_test();
+
+    (engine, dir, fixture_file, session_path)
+}
+
+fn cleanup_no_workspace_render_fixture(
+    dir: &std::path::Path,
+    fixture_file: &std::path::Path,
+    session_path: &std::path::Path,
+) {
+    let _ = std::fs::remove_file(fixture_file);
+    let _ = std::fs::remove_file(session_path);
+    let _ = std::fs::remove_dir(dir);
+}
+
+/// Black-box proof of the no-arg GUI launch's acceptance bar, shared by
+/// the `_tui`/`_gtk` arms below: the rendered screen — not just the
+/// internal flags the tests above pin directly — must show the explorer
+/// collapsed, no restored file tab, and the editor region still painting
+/// the default empty buffer.
+///
+/// Generic over `quadraui::testing::ConformanceDriver` rather than a
+/// concrete driver, so this one scenario body runs against both arms.
+fn assert_no_workspace_render_scenario<D: quadraui::testing::ConformanceDriver>(driver: &D) {
+    assert!(
+        !driver.screen_has("EXPLORER"),
+        "a no-arg GUI launch must render with the explorer collapsed"
+    );
+    assert!(
+        !driver.screen_has(NO_WORKSPACE_RENDER_MARKER),
+        "a no-arg GUI launch must not restore the previous session's file tab"
+    );
+    assert!(
+        driver.screen_has("No Name"),
+        "the editor region must still paint the default empty buffer"
+    );
+}
+
+/// TUI arm. Exercises the real production `startup_into_no_workspace`
+/// path (minus the ambient `plugin_init`/`ext_refresh_quiet` reads, via
+/// `startup_into_no_workspace_for_test`), but on its own this arm's
+/// `!screen_has("EXPLORER")` assertion is vacuously true: `cell`-profile
+/// `ShellView` registers a hamburger panel at index 0 regardless of engine
+/// state, painting "Menu" rather than "EXPLORER" whether or not the
+/// collapse logic under test actually ran. The `_gtk` arm below is the
+/// control that makes the assertion meaningful on a profile that *would*
+/// paint "EXPLORER" by default.
+#[test]
+fn test_startup_into_no_workspace_renders_empty_editor_with_explorer_collapsed_tui() {
+    let (engine, dir, fixture_file, session_path) = no_workspace_render_fixture();
+    let h = crate::tui_main::testing::conformance_harness(engine, 80, 24);
+    assert_no_workspace_render_scenario(&h.driver);
+    cleanup_no_workspace_render_fixture(&dir, &fixture_file, &session_path);
+}
+
+/// GTK arm, and the control half of this pair: GTK's `px`-profile
+/// `ShellView` registers no hamburger panel, so it defaults to Explorer at
+/// index 0 and *would* paint "EXPLORER" if the sidebar were left visible —
+/// making the `_tui` arm's `!screen_has("EXPLORER")` assertion a real
+/// control here.
+///
+/// `App::shell_config()` seeds `quadraui::ShellConfig::with_sidebar_
+/// visible(false)` for the no-workspace state before the runner's first
+/// frame (`Engine::sidebar_forced_hidden_by_launch`), so GTK's sidebar
+/// starts collapsed on frame 0 without needing any `UiEvent` to dispatch
+/// first.
+#[cfg(feature = "gui")]
+#[test]
+fn test_startup_into_no_workspace_renders_empty_editor_with_explorer_collapsed_gtk() {
+    let (engine, dir, fixture_file, session_path) = no_workspace_render_fixture();
+    let h = crate::gtk::testing::conformance_harness(engine, 800, 480);
+    assert_no_workspace_render_scenario(&h.driver);
+    cleanup_no_workspace_render_fixture(&dir, &fixture_file, &session_path);
 }
 
 #[test]
@@ -9514,10 +9982,7 @@ fn test_search_unified_dispatch_escape_unfocuses() {
     let mut engine = Engine::new();
     engine.search_has_focus = true;
     engine.search_panel_form_focus.replace(None);
-    engine
-        .search_sidebar_system
-        .borrow_mut()
-        .set_active_section(Some(1));
+    engine.search_sidebar.borrow_mut().sidebar.active_section = Some(1);
     let result = engine.dispatch_search_sidebar_key_unified("Escape", false, false, None);
     assert!(matches!(result, search::SearchKeyResult::Unfocused));
     assert!(!engine.search_has_focus);
@@ -9528,10 +9993,7 @@ fn test_search_unified_dispatch_printable_reenters_form() {
     let mut engine = Engine::new();
     engine.search_has_focus = true;
     engine.search_panel_form_focus.replace(None);
-    engine
-        .search_sidebar_system
-        .borrow_mut()
-        .set_active_section(Some(1));
+    engine.search_sidebar.borrow_mut().sidebar.active_section = Some(1);
     let result = engine.dispatch_search_sidebar_key_unified("", false, false, Some('x'));
     assert!(matches!(result, search::SearchKeyResult::Consumed));
     assert_eq!(
@@ -9546,10 +10008,7 @@ fn test_search_unified_dispatch_tab_switches_to_form() {
     let mut engine = Engine::new();
     engine.search_has_focus = true;
     engine.search_panel_form_focus.replace(None);
-    engine
-        .search_sidebar_system
-        .borrow_mut()
-        .set_active_section(Some(1));
+    engine.search_sidebar.borrow_mut().sidebar.active_section = Some(1);
     let result = engine.dispatch_search_sidebar_key_unified("Tab", false, false, None);
     assert!(matches!(result, search::SearchKeyResult::Consumed));
     assert_eq!(
@@ -9557,7 +10016,7 @@ fn test_search_unified_dispatch_tab_switches_to_form() {
         Some("search:query")
     );
     assert_eq!(
-        engine.search_sidebar_system.borrow().active_section(),
+        engine.search_sidebar.borrow().sidebar.active_section,
         Some(0)
     );
 }
@@ -16488,7 +16947,7 @@ fn test_menu_dispatch_action() {
 #[test]
 fn test_menu_system_starts_closed() {
     let engine = Engine::new();
-    assert!(!engine.menu_system.borrow().is_open());
+    assert!(!engine.app_menu.borrow().is_open());
 }
 
 #[test]
@@ -17394,6 +17853,68 @@ fn test_open_workspace_parses_json() {
     assert!(engine.settings.expand_tab);
 }
 
+/// Activating the welcome panel's "Recent Folders" row (`welcome_focus =
+/// RecentItem(0)`, Enter) opens that workspace directly through
+/// `Engine::open_recent_workspace` — no dialog/picker involved, unlike the
+/// "Open Folder" button.
+#[test]
+fn test_welcome_activate_focus_opens_recent_workspace() {
+    let _cwd = CwdGuard::new();
+    let dir = test_temp_path("vimcode_test_welcome_recent");
+    std::fs::create_dir_all(&dir).unwrap();
+    let expected = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+
+    let mut engine = Engine::new();
+    engine.session.add_recent_workspace(&expected);
+    // `RecentItem(0)` is the most-recently-opened entry (`.rev()`'d by the
+    // paint side), which is exactly the one just added above.
+    engine.welcome_focus = WelcomeFocus::RecentItem(0);
+
+    let action = engine.welcome_activate_focus();
+
+    assert_eq!(action, EngineAction::None);
+    assert_eq!(engine.cwd, expected);
+    assert_eq!(engine.workspace_root, Some(expected));
+    assert!(!engine.has_no_workspace());
+    assert!(engine.explorer_has_focus);
+}
+
+/// The welcome panel's "Open Folder" button yields `EngineAction::
+/// OpenFolderDialog` instead of opening anything itself — the dialog (native
+/// or in-app picker fallback) is the UI layer's job, not the engine's, and
+/// must not touch `cwd` before a path is actually chosen.
+#[test]
+fn test_welcome_activate_focus_open_folder_button_defers_to_dialog() {
+    let mut engine = Engine::new();
+    let original_cwd = engine.cwd.clone();
+    engine.welcome_focus = WelcomeFocus::OpenFolderButton;
+
+    let action = engine.welcome_activate_focus();
+
+    assert_eq!(action, EngineAction::OpenFolderDialog);
+    assert_eq!(engine.cwd, original_cwd);
+}
+
+/// The welcome-panel key intercept in `Engine::handle_key` only claims
+/// `j`/`k`/`Return` while `self.mode == Mode::Normal`. Typing a `:` command
+/// while there's no open workspace switches into `Mode::Command`, so the
+/// rest of the command line (including a trailing `Return`) must reach
+/// `execute_command` instead of being swallowed by the welcome panel's own
+/// `Return` handling.
+#[test]
+fn test_command_mode_return_executes_command_with_no_open_workspace() {
+    let mut engine = Engine::new_for_test();
+    engine.startup_into_no_workspace_for_test();
+    assert!(engine.has_no_workspace());
+    assert_eq!(engine.settings.line_numbers, LineNumberMode::Absolute);
+
+    run_command(&mut engine, "set nonumber");
+
+    assert_eq!(engine.mode, Mode::Normal);
+    assert_eq!(engine.settings.line_numbers, LineNumberMode::None);
+    assert!(engine.has_no_workspace());
+}
+
 /// The process CWD must be back where it started once
 /// `test_open_folder_resets_cwd` has run — the regression guard for the
 /// leak [`CwdGuard`] exists to stop.
@@ -17464,6 +17985,379 @@ fn test_plugin_loads_and_command_runs() {
 }
 
 #[test]
+fn test_lua_ui_toast_pushes_engine_toast() {
+    let dir = write_plugin_lua(
+        "test_ui_toast",
+        r#"vimcode.command("Notify", function()
+            local id = vimcode.ui.toast({
+                title = "Build finished",
+                body = "0 errors, 2 warnings",
+                severity = "success",
+            })
+            vimcode.message("toast:" .. id)
+        end)"#,
+    );
+    let mut engine = Engine::new_for_test();
+    match plugin::PluginManager::new() {
+        Ok(mut mgr) => {
+            mgr.load_plugins_dir(&dir, &[]);
+            engine.set_plugin_manager(mgr);
+        }
+        Err(_) => return,
+    }
+    engine.execute_command("Notify");
+    assert_eq!(
+        engine.toasts.len(),
+        1,
+        "toast was not pushed onto the engine's stack"
+    );
+    let toast = &engine.toasts[0];
+    assert_eq!(toast.title, "Build finished");
+    assert_eq!(toast.body, "0 errors, 2 warnings");
+    assert_eq!(toast.severity, quadraui::ToastSeverity::Success);
+    assert_eq!(engine.message, format!("toast:{}", toast.id));
+}
+
+#[test]
+fn test_lua_ui_toast_defaults_severity_to_info() {
+    let dir = write_plugin_lua(
+        "test_ui_toast_default_severity",
+        r#"vimcode.command("Notify", function()
+            vimcode.ui.toast({ title = "Heads up" })
+        end)"#,
+    );
+    let mut engine = Engine::new_for_test();
+    match plugin::PluginManager::new() {
+        Ok(mut mgr) => {
+            mgr.load_plugins_dir(&dir, &[]);
+            engine.set_plugin_manager(mgr);
+        }
+        Err(_) => return,
+    }
+    engine.execute_command("Notify");
+    assert_eq!(engine.toasts.len(), 1);
+    assert_eq!(engine.toasts[0].severity, quadraui::ToastSeverity::Info);
+    assert_eq!(engine.toasts[0].body, "");
+}
+
+#[test]
+fn test_lua_ui_toast_rejects_unknown_severity() {
+    let dir = write_plugin_lua(
+        "test_ui_toast_bad_severity",
+        r#"vimcode.command("Notify", function()
+            local ok, err = pcall(function()
+                vimcode.ui.toast({ title = "x", severity = "critical" })
+            end)
+            if not ok then vimcode.message("rejected") end
+        end)"#,
+    );
+    let mut engine = Engine::new_for_test();
+    match plugin::PluginManager::new() {
+        Ok(mut mgr) => {
+            mgr.load_plugins_dir(&dir, &[]);
+            engine.set_plugin_manager(mgr);
+        }
+        Err(_) => return,
+    }
+    engine.execute_command("Notify");
+    assert!(
+        engine.toasts.is_empty(),
+        "an unsupported severity must not push a toast at all"
+    );
+    assert_eq!(engine.message, "rejected");
+}
+
+#[test]
+fn test_lua_ui_progress_pushes_sticky_toast_with_bar() {
+    let dir = write_plugin_lua(
+        "test_ui_progress",
+        r#"vimcode.command("Start", function()
+            local id = vimcode.ui.progress({
+                title = "Fetching",
+                label = "GET /users",
+                fraction = 0.5,
+            })
+            vimcode.message("progress:" .. id)
+        end)"#,
+    );
+    let mut engine = Engine::new_for_test();
+    match plugin::PluginManager::new() {
+        Ok(mut mgr) => {
+            mgr.load_plugins_dir(&dir, &[]);
+            engine.set_plugin_manager(mgr);
+        }
+        Err(_) => return,
+    }
+    engine.execute_command("Start");
+    assert_eq!(engine.toasts.len(), 1, "progress toast was not pushed");
+    let toast = &engine.toasts[0];
+    assert_eq!(toast.title, "Fetching");
+    assert!(
+        toast.body.contains("50%") && toast.body.contains("GET /users"),
+        "progress body missing bar/percentage/label: {:?}",
+        toast.body
+    );
+    assert!(toast.sticky, "progress toast must not auto-expire");
+    assert_eq!(engine.message, format!("progress:{}", toast.id));
+}
+
+#[test]
+fn test_lua_ui_progress_without_fraction_is_indeterminate() {
+    let dir = write_plugin_lua(
+        "test_ui_progress_indeterminate",
+        r#"vimcode.command("Start", function()
+            vimcode.ui.progress({ title = "Working", label = "indexing" })
+        end)"#,
+    );
+    let mut engine = Engine::new_for_test();
+    match plugin::PluginManager::new() {
+        Ok(mut mgr) => {
+            mgr.load_plugins_dir(&dir, &[]);
+            engine.set_plugin_manager(mgr);
+        }
+        Err(_) => return,
+    }
+    engine.execute_command("Start");
+    assert_eq!(engine.toasts.len(), 1);
+    assert!(engine.toasts[0].body.contains("Working…"));
+    assert!(engine.toasts[0].body.contains("indexing"));
+}
+
+#[test]
+fn test_lua_ui_progress_update_changes_body() {
+    let dir = write_plugin_lua(
+        "test_ui_progress_update",
+        r#"vimcode.command("Start", function()
+            local id = vimcode.ui.progress({ title = "Fetching", fraction = 0.1 })
+            local ok = vimcode.ui.progress_update(id, 0.9, "almost done")
+            vimcode.message("updated:" .. tostring(ok))
+        end)"#,
+    );
+    let mut engine = Engine::new_for_test();
+    match plugin::PluginManager::new() {
+        Ok(mut mgr) => {
+            mgr.load_plugins_dir(&dir, &[]);
+            engine.set_plugin_manager(mgr);
+        }
+        Err(_) => return,
+    }
+    engine.execute_command("Start");
+    assert_eq!(engine.toasts.len(), 1);
+    assert!(
+        engine.toasts[0].body.contains("90%") && engine.toasts[0].body.contains("almost done"),
+        "progress body was not updated: {:?}",
+        engine.toasts[0].body
+    );
+    assert_eq!(engine.message, "updated:true");
+}
+
+#[test]
+fn test_lua_ui_progress_update_without_label_preserves_previous_label() {
+    let dir = write_plugin_lua(
+        "test_ui_progress_update_no_label",
+        r#"vimcode.command("Start", function()
+            local id = vimcode.ui.progress({ title = "Fetching", label = "GET /users", fraction = 0.1 })
+            vimcode.ui.progress_update(id, 0.9)
+        end)"#,
+    );
+    let mut engine = Engine::new_for_test();
+    match plugin::PluginManager::new() {
+        Ok(mut mgr) => {
+            mgr.load_plugins_dir(&dir, &[]);
+            engine.set_plugin_manager(mgr);
+        }
+        Err(_) => return,
+    }
+    engine.execute_command("Start");
+    assert_eq!(engine.toasts.len(), 1);
+    assert!(
+        engine.toasts[0].body.contains("90%") && engine.toasts[0].body.contains("GET /users"),
+        "progress_update with no label argument must keep the label \
+         set by the original progress() call: {:?}",
+        engine.toasts[0].body
+    );
+}
+
+#[test]
+fn test_lua_ui_progress_accepts_body_as_label_alias() {
+    let dir = write_plugin_lua(
+        "test_ui_progress_body_alias",
+        r#"vimcode.command("Start", function()
+            vimcode.ui.progress({ title = "Fetching", body = "GET /users", fraction = 0.5 })
+        end)"#,
+    );
+    let mut engine = Engine::new_for_test();
+    match plugin::PluginManager::new() {
+        Ok(mut mgr) => {
+            mgr.load_plugins_dir(&dir, &[]);
+            engine.set_plugin_manager(mgr);
+        }
+        Err(_) => return,
+    }
+    engine.execute_command("Start");
+    assert_eq!(engine.toasts.len(), 1);
+    assert!(
+        engine.toasts[0].body.contains("GET /users"),
+        "progress({{ body = ... }}) must accept `body` as an alias for \
+         `label`: {:?}",
+        engine.toasts[0].body
+    );
+}
+
+#[test]
+fn test_lua_ui_progress_finish_removes_toast() {
+    let dir = write_plugin_lua(
+        "test_ui_progress_finish",
+        r#"vimcode.command("Start", function()
+            local id = vimcode.ui.progress({ title = "Fetching", fraction = 0.5 })
+            local ok = vimcode.ui.progress_finish(id)
+            vimcode.message("finished:" .. tostring(ok))
+        end)"#,
+    );
+    let mut engine = Engine::new_for_test();
+    match plugin::PluginManager::new() {
+        Ok(mut mgr) => {
+            mgr.load_plugins_dir(&dir, &[]);
+            engine.set_plugin_manager(mgr);
+        }
+        Err(_) => return,
+    }
+    engine.execute_command("Start");
+    assert!(
+        engine.toasts.is_empty(),
+        "progress_finish must remove the toast"
+    );
+    assert_eq!(engine.message, "finished:true");
+}
+
+#[test]
+fn test_lua_ui_dismiss_removes_toast_and_reports_already_gone() {
+    let dir = write_plugin_lua(
+        "test_ui_dismiss",
+        r#"vimcode.command("Start", function()
+            local id = vimcode.ui.toast({ title = "Heads up" })
+            local first = vimcode.ui.dismiss(id)
+            local second = vimcode.ui.dismiss(id)
+            vimcode.message("first:" .. tostring(first) .. ",second:" .. tostring(second))
+        end)"#,
+    );
+    let mut engine = Engine::new_for_test();
+    match plugin::PluginManager::new() {
+        Ok(mut mgr) => {
+            mgr.load_plugins_dir(&dir, &[]);
+            engine.set_plugin_manager(mgr);
+        }
+        Err(_) => return,
+    }
+    engine.execute_command("Start");
+    assert!(
+        engine.toasts.is_empty(),
+        "dismiss must remove the toast pushed by vimcode.ui.toast"
+    );
+    assert_eq!(engine.message, "first:true,second:false");
+}
+
+#[test]
+fn test_lua_window_focus_switches_active_window() {
+    let dir = write_plugin_lua(
+        "test_window_focus",
+        r#"vimcode.command("Start", function()
+            vimcode.window.split(0, { direction = "vsplit" })
+            local before = vimcode.window.current()
+            local ok = vimcode.window.focus(1)
+            local after = vimcode.window.current()
+            vimcode.message("before:" .. tostring(before) .. ",ok:" .. tostring(ok)
+                .. ",after:" .. tostring(after))
+        end)"#,
+    );
+    let mut engine = Engine::new_for_test();
+    match plugin::PluginManager::new() {
+        Ok(mut mgr) => {
+            mgr.load_plugins_dir(&dir, &[]);
+            engine.set_plugin_manager(mgr);
+        }
+        Err(_) => return,
+    }
+    engine.execute_command("Start");
+    assert_eq!(engine.message, "before:2,ok:true,after:1");
+    assert_eq!(engine.active_window_id(), WindowId(1));
+}
+
+#[test]
+fn test_lua_window_split_creates_new_window() {
+    let dir = write_plugin_lua(
+        "test_window_split",
+        r#"vimcode.command("Start", function()
+            local new_win = vimcode.window.split(0, { direction = "vsplit" })
+            vimcode.message("new:" .. tostring(new_win))
+        end)"#,
+    );
+    let mut engine = Engine::new_for_test();
+    match plugin::PluginManager::new() {
+        Ok(mut mgr) => {
+            mgr.load_plugins_dir(&dir, &[]);
+            engine.set_plugin_manager(mgr);
+        }
+        Err(_) => return,
+    }
+    engine.execute_command("Start");
+    assert_eq!(engine.message, "new:2");
+    assert_eq!(engine.windows.len(), 2);
+    assert_eq!(engine.active_window_id(), WindowId(2));
+}
+
+#[test]
+fn test_lua_window_close_removes_window() {
+    let dir = write_plugin_lua(
+        "test_window_close",
+        r#"vimcode.command("Start", function()
+            vimcode.window.split(0, { direction = "vsplit" })
+            local ok = vimcode.window.close(0)
+            vimcode.message("ok:" .. tostring(ok))
+        end)"#,
+    );
+    let mut engine = Engine::new_for_test();
+    match plugin::PluginManager::new() {
+        Ok(mut mgr) => {
+            mgr.load_plugins_dir(&dir, &[]);
+            engine.set_plugin_manager(mgr);
+        }
+        Err(_) => return,
+    }
+    engine.execute_command("Start");
+    assert_eq!(engine.message, "ok:true");
+    assert_eq!(engine.windows.len(), 1);
+    assert_eq!(engine.active_window_id(), WindowId(1));
+}
+
+#[test]
+fn test_lua_window_move_to_group_creates_group() {
+    let dir = write_plugin_lua(
+        "test_window_move_to_group",
+        r#"vimcode.command("Start", function()
+            vimcode.window.split(0, { direction = "vsplit" })
+            local ok = vimcode.window.move_to_group(0, "right")
+            vimcode.message("ok:" .. tostring(ok))
+        end)"#,
+    );
+    let mut engine = Engine::new_for_test();
+    match plugin::PluginManager::new() {
+        Ok(mut mgr) => {
+            mgr.load_plugins_dir(&dir, &[]);
+            engine.set_plugin_manager(mgr);
+        }
+        Err(_) => return,
+    }
+    engine.execute_command("Start");
+    assert_eq!(engine.message, "ok:true");
+    assert_eq!(
+        engine.group_layout.group_ids().len(),
+        2,
+        "move_to_group must place the window in a new editor group"
+    );
+}
+
+#[test]
 fn test_plugin_on_save_fires() {
     let dir = write_plugin_lua(
         "test_save",
@@ -17506,6 +18400,55 @@ fn test_plugin_disabled_not_registered() {
     let action = engine.execute_command("DisabledCmd");
     assert_eq!(action, EngineAction::Error);
     assert!(engine.message.contains("Not an editor command"));
+}
+
+/// `:'<,'>SqlRun`-style invocation routes the resolved range into the
+/// plugin command via `vimcode.state.range()`, and `vimcode.state.mark()`
+/// sees the same `<`/`>` visual-selection marks the ex-range parser reads
+/// when resolving `'<`/`'>` — covering both halves of the visual-selection
+/// host API.
+#[test]
+fn test_plugin_ranged_command_sees_visual_selection() {
+    let dir = write_plugin_lua(
+        "test_ranged_cmd",
+        r#"
+        vimcode.command("SqlRun", function(args)
+            local r = vimcode.state.range()
+            local lt = vimcode.state.mark("<")
+            local gt = vimcode.state.mark(">")
+            vimcode.message(string.format(
+                "range=%d,%d mark<=%d,%d mark>=%d,%d args=%s",
+                r.first, r.last, lt.line, lt.col, gt.line, gt.col, args
+            ))
+        end)
+        "#,
+    );
+    let mut engine = Engine::new();
+    match plugin::PluginManager::new() {
+        Ok(mut mgr) => {
+            mgr.load_plugins_dir(&dir, &[]);
+            engine.set_plugin_manager(mgr);
+        }
+        Err(_) => return,
+    }
+    engine.buffer_mut().insert(0, "one\ntwo\nthree\nfour\n");
+
+    // Drive a real Visual Line selection through `handle_key` exactly as a
+    // user would reach `:'<,'>`: `V` to enter Visual Line, `j` to extend the
+    // selection onto line 2, then `:` — which is what actually leaves Visual
+    // mode and records the `'<`/`'>` marks (the `pre_mode`/`pre_anchor` hook
+    // in the mode-dispatch block of `handle_key`).
+    press_char(&mut engine, 'V');
+    press_char(&mut engine, 'j');
+    press_char(&mut engine, ':');
+
+    let action = engine.execute_command("'<,'>SqlRun hello");
+    assert_eq!(action, EngineAction::None);
+    assert_eq!(
+        engine.message, "range=1,2 mark<=1,1 mark>=2,1 args=hello",
+        "plugin command must see the resolved 1-indexed range and marks \
+         for a ':\\'<,\\'>Name' invocation"
+    );
 }
 
 // ─── Source Control (Session 99) ─────────────────────────────────────────
@@ -19010,13 +19953,14 @@ fn test_ext_remove_dialog_shows_on_d() {
     e.ext_registry = Some(vec![mock_bash_manifest()]);
     e.extension_state.mark_installed_version("bash", "1.0.0");
     e.ext_sidebar_has_focus = true;
-    e.ext_sidebar_system.borrow_mut().set_has_focus(true);
-    e.ext_sidebar_system
+    e.ext_sidebar.borrow_mut().sidebar.has_focus = true;
+    e.ext_sidebar.borrow_mut().sidebar.active_section = Some(0);
+    e.ext_sidebar
         .borrow_mut()
-        .set_active_section(Some(0));
-    e.ext_sidebar_system
-        .borrow_mut()
-        .set_selected_path(0, Some(vec![0]));
+        .sidebar
+        .tree_mut(0)
+        .unwrap()
+        .selected_path = Some(vec![0]);
     e.dispatch_ext_sidebar_action_key("d");
     assert!(e.dialog.is_some());
     assert_eq!(e.dialog.as_ref().unwrap().tag, "ext_remove");
@@ -19029,13 +19973,14 @@ fn test_ext_remove_dialog_cancel() {
     let mut e = Engine::new();
     e.ext_registry = Some(vec![mock_bash_manifest()]);
     e.extension_state.mark_installed_version("bash", "1.0.0");
-    e.ext_sidebar_system.borrow_mut().set_has_focus(true);
-    e.ext_sidebar_system
+    e.ext_sidebar.borrow_mut().sidebar.has_focus = true;
+    e.ext_sidebar.borrow_mut().sidebar.active_section = Some(0);
+    e.ext_sidebar
         .borrow_mut()
-        .set_active_section(Some(0));
-    e.ext_sidebar_system
-        .borrow_mut()
-        .set_selected_path(0, Some(vec![0]));
+        .sidebar
+        .tree_mut(0)
+        .unwrap()
+        .selected_path = Some(vec![0]);
     e.dispatch_ext_sidebar_action_key("d");
     assert!(e.dialog.is_some());
     e.handle_key("Escape", None, false);
@@ -19048,13 +19993,14 @@ fn test_ext_remove_dialog_confirm_remove() {
     let mut e = Engine::new();
     e.ext_registry = Some(vec![mock_bash_manifest()]);
     e.extension_state.mark_installed_version("bash", "1.0.0");
-    e.ext_sidebar_system.borrow_mut().set_has_focus(true);
-    e.ext_sidebar_system
+    e.ext_sidebar.borrow_mut().sidebar.has_focus = true;
+    e.ext_sidebar.borrow_mut().sidebar.active_section = Some(0);
+    e.ext_sidebar
         .borrow_mut()
-        .set_active_section(Some(0));
-    e.ext_sidebar_system
-        .borrow_mut()
-        .set_selected_path(0, Some(vec![0]));
+        .sidebar
+        .tree_mut(0)
+        .unwrap()
+        .selected_path = Some(vec![0]);
     e.dispatch_ext_sidebar_action_key("d");
     assert!(e.dialog.is_some());
     e.handle_key("", Some('r'), false);
@@ -19066,7 +20012,7 @@ fn test_ext_remove_dialog_confirm_remove() {
 fn test_ext_sidebar_system_dispatch_action_key_unfocus() {
     let mut e = Engine::new();
     e.ext_sidebar_has_focus = true;
-    e.ext_sidebar_system.borrow_mut().set_has_focus(true);
+    e.ext_sidebar.borrow_mut().sidebar.has_focus = true;
     let consumed = e.dispatch_ext_sidebar_action_key("q");
     assert!(consumed);
     assert!(!e.ext_sidebar_has_focus);
@@ -19086,13 +20032,14 @@ fn test_ext_sidebar_system_dispatch_action_key_remove() {
     let mut e = Engine::new();
     e.ext_registry = Some(vec![mock_bash_manifest()]);
     e.extension_state.mark_installed_version("bash", "1.0.0");
-    e.ext_sidebar_system.borrow_mut().set_has_focus(true);
-    e.ext_sidebar_system
+    e.ext_sidebar.borrow_mut().sidebar.has_focus = true;
+    e.ext_sidebar.borrow_mut().sidebar.active_section = Some(0);
+    e.ext_sidebar
         .borrow_mut()
-        .set_active_section(Some(0));
-    e.ext_sidebar_system
-        .borrow_mut()
-        .set_selected_path(0, Some(vec![0]));
+        .sidebar
+        .tree_mut(0)
+        .unwrap()
+        .selected_path = Some(vec![0]);
     let consumed = e.dispatch_ext_sidebar_action_key("d");
     assert!(consumed);
     assert!(e.dialog.is_some());
@@ -19102,30 +20049,31 @@ fn test_ext_sidebar_system_dispatch_action_key_remove() {
 #[test]
 fn test_ext_sidebar_system_dispatch_event_row_activated() {
     let mut e = Engine::new();
-    let event = quadraui::SidebarEvent::RowActivated {
+    let event = quadraui::SidebarAction::RowActivated {
         section: 0,
         path: vec![0],
     };
-    let consumed = e.dispatch_ext_sidebar_event(event);
+    let consumed = e.dispatch_ext_sidebar_event(quadraui::Handled::Event(vec![event]));
     assert!(consumed);
 }
 
 #[test]
 fn test_ext_sidebar_system_dispatch_event_ignored() {
     let mut e = Engine::new();
-    let consumed = e.dispatch_ext_sidebar_event(quadraui::SidebarEvent::Ignored);
+    let consumed = e.dispatch_ext_sidebar_event(quadraui::Handled::Ignored);
     assert!(!consumed);
 }
 
 #[test]
 fn test_ext_selected_from_sidebar_system() {
-    let mut e = Engine::new();
-    e.ext_sidebar_system
+    let e = Engine::new();
+    e.ext_sidebar.borrow_mut().sidebar.active_section = Some(1);
+    e.ext_sidebar
         .borrow_mut()
-        .set_active_section(Some(1));
-    e.ext_sidebar_system
-        .borrow_mut()
-        .set_selected_path(1, Some(vec![3]));
+        .sidebar
+        .tree_mut(1)
+        .unwrap()
+        .selected_path = Some(vec![3]);
     let (is_installed, idx) = e.ext_selected_from_sidebar_system();
     assert!(!is_installed);
     assert_eq!(idx, 3);
@@ -19611,15 +20559,15 @@ fn test_sc_hover_log_entry_generates_markdown() {
     );
 }
 
-// ─── SC SidebarSystem ───────────────────────────────────────────────────
+// ─── SC Sidebar ───────────────────────────────────────────────────
 
 #[test]
 fn test_sc_sidebar_system_initialized_with_5_sections() {
     let engine = Engine::new();
-    let sidebar = engine.sc_sidebar_system.borrow();
+    let sidebar = engine.sc_sidebar.borrow();
     for section in 0..source_control::SC_SECTION_COUNT {
         assert!(
-            sidebar.is_section_visible(section),
+            sidebar.sidebar.sections[section].visible,
             "section {section} should exist"
         );
     }
@@ -19687,7 +20635,7 @@ fn test_sc_unified_dispatch_stage_all() {
     assert!(matches!(result, source_control::ScKeyResult::Consumed));
     // sc_stage_all calls git which won't work in test env, but the key
     // should at least be consumed (not ignored). Verify it wasn't treated
-    // as a navigation key by checking the SidebarSystem state didn't change.
+    // as a navigation key by checking the Sidebar state didn't change.
 }
 
 #[test]
@@ -19751,6 +20699,71 @@ fn test_reveal_in_file_manager_queues_platform_action() {
     );
 }
 
+/// Clicking "Report on GitHub" on the `"crash_report"` dialog must queue the
+/// crash's GitHub issue URL as a platform action rather than opening nothing
+/// — the actual disk-backed trigger for this dialog
+/// (`Engine::offer_crash_report_if_pending`, reading a real crash log) is
+/// covered end-to-end by `tests/crash_report.rs`; this exercises the button
+/// handler in isolation, with no filesystem involved, the same way the
+/// `open_url`/`reveal_in_file_manager` tests above do.
+#[test]
+fn crash_report_dialog_report_button_queues_github_issue_url() {
+    let mut e = engine_with_text("hello\n");
+    let report = "PANIC: kaboom\n  at src/foo.rs:1:1\nbacktrace:\nframe0\n";
+    e.pending_crash_report = Some(report.to_string());
+    e.show_dialog(
+        "crash_report",
+        "VimCode Crashed Last Time",
+        vec!["Report this crash on GitHub?".to_string()],
+        vec![
+            DialogButton {
+                label: "Report on GitHub".to_string(),
+                hotkey: 'r',
+                action: "report".to_string(),
+            },
+            DialogButton {
+                label: "Dismiss".to_string(),
+                hotkey: 'd',
+                action: "dismiss".to_string(),
+            },
+        ],
+    );
+
+    e.dialog_click_button(0);
+
+    assert!(e.dialog.is_none());
+    assert!(e.pending_crash_report.is_none());
+    assert_eq!(
+        e.pending_platform_actions,
+        vec![PendingPlatformAction::OpenUrl(
+            crate::core::swap::crash_report_issue_url(report)
+        )]
+    );
+}
+
+/// Dismissing the dialog must clear the pending report without queuing
+/// anything to open.
+#[test]
+fn crash_report_dialog_dismiss_queues_nothing() {
+    let mut e = engine_with_text("hello\n");
+    e.pending_crash_report = Some("PANIC: kaboom\n".to_string());
+    e.show_dialog(
+        "crash_report",
+        "VimCode Crashed Last Time",
+        vec!["Report this crash on GitHub?".to_string()],
+        vec![DialogButton {
+            label: "Dismiss".to_string(),
+            hotkey: 'd',
+            action: "dismiss".to_string(),
+        }],
+    );
+
+    e.dialog_click_button(0);
+
+    assert!(e.pending_crash_report.is_none());
+    assert!(e.pending_platform_actions.is_empty());
+}
+
 /// Exercises the editor-action-menu "reveal" item's real `context_menu_confirm`
 /// call site in `windows.rs` (`reveal_in_file_manager`'s 3rd of 3 in-tree
 /// callers) end-to-end, not just the method in isolation above.
@@ -19789,6 +20802,35 @@ fn test_gx_queues_open_url_platform_action_for_word_under_cursor() {
         vec![PendingPlatformAction::OpenUrl("README".to_string())]
     );
     assert!(e.message.contains("Opening: README"), "got: {}", e.message);
+}
+
+#[test]
+fn test_engine_open_path_queues_platform_action() {
+    let mut e = engine_with_text("hello\n");
+    let path = std::path::PathBuf::from("/tmp/vimcode-test-open-path.txt");
+    e.open_path(&path);
+    assert_eq!(
+        e.pending_platform_actions,
+        vec![PendingPlatformAction::OpenPath(path)]
+    );
+}
+
+#[test]
+fn test_engine_send_notification_queues_platform_action() {
+    let mut e = engine_with_text("hello\n");
+    e.send_notification(
+        "Build done".to_string(),
+        "All tests passed".to_string(),
+        false,
+    );
+    assert_eq!(
+        e.pending_platform_actions,
+        vec![PendingPlatformAction::Notify {
+            title: "Build done".to_string(),
+            body: "All tests passed".to_string(),
+            urgent: false,
+        }]
+    );
 }
 
 #[test]
@@ -21768,9 +22810,18 @@ fn test_confirm_delete_file_confirm() {
     e.handle_key("", Some('d'), false);
     assert!(e.dialog.is_none());
     assert!(e.pending_delete.is_none());
-    // File should be deleted
-    assert!(!file.exists());
-    assert!(e.message.contains("Deleted"));
+    // The actual move needs the runner's `PlatformServices`
+    // (`PendingPlatformAction::MoveToTrash`) — confirming only queues it,
+    // so the file must still exist right after this call, not be
+    // hard-deleted inline.
+    assert!(file.exists());
+    assert_eq!(
+        e.pending_platform_actions,
+        vec![PendingPlatformAction::MoveToTrash {
+            path: file.clone(),
+            is_dir: false,
+        }]
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -21792,8 +22843,100 @@ fn test_confirm_delete_folder() {
 
     // Confirm delete
     e.handle_key("", Some('d'), false);
-    assert!(!subdir.exists());
-    assert!(e.message.contains("Deleted folder"));
+    // Same as the file case: the move itself is deferred to the runner.
+    assert!(subdir.exists());
+    assert_eq!(
+        e.pending_platform_actions,
+        vec![PendingPlatformAction::MoveToTrash {
+            path: subdir.clone(),
+            is_dir: true,
+        }]
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A folder delete must close every open buffer under it — not just
+/// the single exact-path match the file-delete case uses — so none is
+/// left pointing at a path about to be moved to the trash.
+///
+/// **Verified RED against unfixed `develop`:** before this fix, the
+/// `confirm_delete` dialog action only closed a buffer when `!is_dir`;
+/// a folder delete left every buffer under it open (and, if dirty,
+/// orphaned with no warning at all).
+#[test]
+fn test_confirm_delete_folder_closes_open_buffers_under_it() {
+    let dir = test_temp_path("vimcode_test_confirm_delete_folder_closes_buffers");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let subdir = dir.join("mydir");
+    std::fs::create_dir_all(&subdir).unwrap();
+    let inner = subdir.join("inner.txt");
+    std::fs::write(&inner, "hello").unwrap();
+
+    let mut e = Engine::new();
+    e.open_file_in_tab(&inner);
+    let buffer_id = e.active_buffer_id();
+    assert!(e.buffer_manager.get(buffer_id).is_some());
+
+    e.confirm_delete_file(&subdir);
+    // The dialog must call out the buffer it's about to close.
+    let dlg = e.dialog.as_ref().unwrap();
+    assert!(
+        dlg.body.iter().any(|line| line.contains("inner.txt")),
+        "confirm dialog must list the open buffer under the folder; body: {:?}",
+        dlg.body
+    );
+
+    e.handle_key("", Some('d'), false);
+    assert!(
+        e.buffer_manager.get(buffer_id).is_none(),
+        "the buffer under the deleted folder must be closed once the \
+         delete is confirmed, so it never points at a trashed path"
+    );
+    assert_eq!(
+        e.pending_platform_actions,
+        vec![PendingPlatformAction::MoveToTrash {
+            path: subdir.clone(),
+            is_dir: true,
+        }]
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The confirm dialog must flag a *dirty* buffer under the folder
+/// distinctly from a clean one, so the user knows unsaved changes are
+/// about to be discarded along with the delete.
+#[test]
+fn test_confirm_delete_folder_dialog_flags_dirty_buffer() {
+    let dir = test_temp_path("vimcode_test_confirm_delete_folder_dirty_flag");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let subdir = dir.join("mydir");
+    std::fs::create_dir_all(&subdir).unwrap();
+    let inner = subdir.join("dirty.txt");
+    std::fs::write(&inner, "hello").unwrap();
+
+    let mut e = Engine::new();
+    e.open_file_in_tab(&inner);
+    let buffer_id = e.active_buffer_id();
+    e.buffer_manager.get_mut(buffer_id).unwrap().dirty = true;
+
+    e.confirm_delete_file(&subdir);
+    let dlg = e.dialog.as_ref().unwrap();
+    assert!(
+        dlg.body
+            .iter()
+            .any(|line| line.contains("dirty.txt") && line.contains("modified")),
+        "confirm dialog must flag the dirty buffer as modified; body: {:?}",
+        dlg.body
+    );
+    assert!(
+        dlg.body.iter().any(|line| line.contains("unsaved changes")),
+        "confirm dialog must warn about unsaved changes; body: {:?}",
+        dlg.body
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -22662,11 +23805,14 @@ fn test_help_menu_keybindings_action() {
 // ── Crash log path ─────────────────────────────────────────────────────
 
 #[test]
-fn test_crash_log_path_uses_temp_dir() {
+fn test_crash_log_path_is_under_the_vimcode_config_dir() {
+    // Lives alongside swap files under `vimcode_config_dir()` rather than
+    // the raw OS temp dir, so it inherits the same per-test `$HOME`
+    // isolation swap files already had — see `crash_log_path()`'s own doc.
     let path = crate::core::swap::crash_log_path();
     assert!(
-        path.starts_with(std::env::temp_dir()),
-        "crash log should be in temp dir: {:?}",
+        path.starts_with(crate::core::paths::vimcode_config_dir()),
+        "crash log should live under the vimcode config dir: {:?}",
         path
     );
     assert!(path.ends_with("vimcode-crash.log"));
@@ -24454,6 +25600,79 @@ fn test_tab_context_menu_close_right_keeps_tabs_before_target() {
         vec![tab_ids[0], tab_ids[1]],
         "Close to the Right must keep tab 0 (before target) and tab 1 (target), \
          closing only tabs 2 and 3 (after target)"
+    );
+}
+
+/// `ContextMenuTarget::Tab`'s plain "Close" item (as opposed to the
+/// "Close to the Right"/"Close Others"/etc. variants already covered
+/// above) -- the simplest action in this target's menu, confirming
+/// `context_menu_confirm`'s dispatch reaches `Engine::close_tab_at`.
+#[test]
+fn test_tab_context_menu_close_closes_only_the_target_tab() {
+    let mut e = Engine::new();
+    e.new_tab(None);
+    let gid = e.active_group;
+    assert_eq!(e.active_group().tabs.len(), 2);
+    let tab_ids: Vec<_> = e.active_group().tabs.iter().map(|t| t.id).collect();
+
+    e.open_tab_context_menu(gid, 0, 0, 0);
+    {
+        let cm = e.context_menu.as_mut().unwrap();
+        let idx = cm.items.iter().position(|i| i.action == "close").unwrap();
+        cm.selected = idx;
+    }
+    let action = e.context_menu_confirm();
+    assert_eq!(action.as_deref(), Some("close"));
+    assert!(e.context_menu.is_none(), "confirming closes the menu");
+
+    let remaining: Vec<_> = e.active_group().tabs.iter().map(|t| t.id).collect();
+    assert_eq!(
+        remaining,
+        vec![tab_ids[1]],
+        "closing tab 0 via the context menu must leave only tab 1"
+    );
+}
+
+// ── Explorer panel context menu (the header's "..." overflow button, not a
+//    right-clicked row -- see `ContextMenuTarget::ExplorerPanel`'s own doc) ──
+
+/// `ContextMenuTarget::ExplorerPanel`'s "Collapse Folders in Explorer" item
+/// -- confirming `context_menu_confirm`'s dispatch reaches
+/// `Engine::explorer_collapse_all`, which clears every expanded directory
+/// except the workspace root. `new_file`/`new_folder` (this target's other
+/// two actions) already have thorough coverage via `dispatch_explorer_crud`
+/// from other entry points (the toolbar button, a right-clicked row); this
+/// is the one action unique to the panel-level ("..." overflow) menu.
+#[test]
+fn test_explorer_panel_context_menu_collapse_all() {
+    let mut e = Engine::new_for_test();
+    let root = e.cwd.clone();
+    e.explorer_expanded.insert(root.join("some_nested_dir"));
+    e.explorer_expanded.insert(root.join("another_dir"));
+    assert!(e.explorer_expanded.len() >= 2);
+
+    e.open_explorer_overflow_menu(0, 0, 1.0);
+    assert!(matches!(
+        e.context_menu.as_ref().unwrap().target,
+        ContextMenuTarget::ExplorerPanel
+    ));
+    {
+        let cm = e.context_menu.as_mut().unwrap();
+        let idx = cm
+            .items
+            .iter()
+            .position(|i| i.action == "collapse_all")
+            .unwrap();
+        cm.selected = idx;
+    }
+    let action = e.context_menu_confirm();
+    assert_eq!(action.as_deref(), Some("collapse_all"));
+
+    assert_eq!(
+        e.explorer_expanded,
+        std::collections::HashSet::from([root]),
+        "Collapse Folders in Explorer must clear every expanded directory \
+         except the workspace root"
     );
 }
 
@@ -28072,6 +29291,298 @@ fn test_lua_set_lines_insert_at_beginning() {
     engine.execute_command("InsLines");
     // set_lines(0, 0, {"new first"}) inserts before line 0
     assert_eq!(engine.buffer().to_string(), "new first\naaa\nbbb\n");
+}
+
+// =========================================================================
+// Lua API: vimcode.platform (PlatformServices exposure), vimcode.backend
+// (quadraui BackendCaps exposure)
+// =========================================================================
+
+#[test]
+fn test_lua_platform_has_reflects_backend_caps() {
+    let dir = write_plugin_lua(
+        "test_platform_has",
+        r#"vimcode.command("CheckHas", function()
+            local has_notifications = vimcode.platform.has("notifications")
+            local has_clipboard = vimcode.platform.has("clipboard")
+            vimcode.message("notif:" .. tostring(has_notifications) .. " clip:" .. tostring(has_clipboard))
+        end)"#,
+    );
+    let mut engine = Engine::new();
+    match plugin::PluginManager::new() {
+        Ok(mut mgr) => {
+            mgr.load_plugins_dir(&dir, &[]);
+            engine.set_plugin_manager(mgr);
+        }
+        Err(_) => return,
+    }
+    // Default caps are `BackendCaps::empty()` and no clipboard callbacks are wired.
+    engine.execute_command("CheckHas");
+    assert_eq!(engine.message, "notif:false clip:false");
+
+    engine.backend_caps.notifications = true;
+    engine.execute_command("CheckHas");
+    assert_eq!(engine.message, "notif:true clip:false");
+}
+
+#[test]
+fn test_lua_platform_open_url_queues_platform_action() {
+    let dir = write_plugin_lua(
+        "test_platform_open_url",
+        r#"vimcode.command("OpenIt", function()
+            vimcode.platform.open_url("https://example.com/queued")
+        end)"#,
+    );
+    let mut engine = Engine::new();
+    match plugin::PluginManager::new() {
+        Ok(mut mgr) => {
+            mgr.load_plugins_dir(&dir, &[]);
+            engine.set_plugin_manager(mgr);
+        }
+        Err(_) => return,
+    }
+    engine.execute_command("OpenIt");
+    assert_eq!(
+        engine.pending_platform_actions,
+        vec![PendingPlatformAction::OpenUrl(
+            "https://example.com/queued".to_string()
+        )]
+    );
+}
+
+#[test]
+fn test_lua_platform_reveal_and_open_path_queue_platform_actions() {
+    let dir = write_plugin_lua(
+        "test_platform_reveal_open_path",
+        r#"vimcode.command("RevealIt", function()
+            vimcode.platform.reveal_in_file_manager("/tmp/vimcode-test-reveal-a.txt")
+        end)
+        vimcode.command("OpenPathIt", function()
+            vimcode.platform.open_path("/tmp/vimcode-test-open-path-b.txt")
+        end)"#,
+    );
+    let mut engine = Engine::new();
+    match plugin::PluginManager::new() {
+        Ok(mut mgr) => {
+            mgr.load_plugins_dir(&dir, &[]);
+            engine.set_plugin_manager(mgr);
+        }
+        Err(_) => return,
+    }
+    engine.execute_command("RevealIt");
+    engine.execute_command("OpenPathIt");
+    assert_eq!(
+        engine.pending_platform_actions,
+        vec![
+            PendingPlatformAction::Reveal(std::path::PathBuf::from(
+                "/tmp/vimcode-test-reveal-a.txt"
+            )),
+            PendingPlatformAction::OpenPath(std::path::PathBuf::from(
+                "/tmp/vimcode-test-open-path-b.txt"
+            )),
+        ]
+    );
+}
+
+#[test]
+fn test_lua_platform_send_notification_queues_platform_action() {
+    let dir = write_plugin_lua(
+        "test_platform_notify",
+        r#"vimcode.command("NotifyIt", function()
+            vimcode.platform.send_notification("Hi", "there", true)
+        end)"#,
+    );
+    let mut engine = Engine::new();
+    match plugin::PluginManager::new() {
+        Ok(mut mgr) => {
+            mgr.load_plugins_dir(&dir, &[]);
+            engine.set_plugin_manager(mgr);
+        }
+        Err(_) => return,
+    }
+    engine.execute_command("NotifyIt");
+    assert_eq!(
+        engine.pending_platform_actions,
+        vec![PendingPlatformAction::Notify {
+            title: "Hi".to_string(),
+            body: "there".to_string(),
+            urgent: true,
+        }]
+    );
+}
+
+#[test]
+fn test_lua_platform_show_open_dialog_queues_request_and_delivers_result() {
+    let dir = write_plugin_lua(
+        "test_platform_show_open_dialog",
+        r#"vimcode.command("PickFile", function()
+            vimcode.platform.show_open_dialog(
+                { title = "Pick one", filters = { { name = "Text", patterns = { "txt" } } } },
+                function(path)
+                    vimcode.message("picked:" .. tostring(path))
+                end
+            )
+        end)"#,
+    );
+    let mut engine = Engine::new();
+    match plugin::PluginManager::new() {
+        Ok(mut mgr) => {
+            mgr.load_plugins_dir(&dir, &[]);
+            engine.set_plugin_manager(mgr);
+        }
+        Err(_) => return,
+    }
+    engine.execute_command("PickFile");
+    assert_eq!(engine.pending_platform_actions.len(), 1);
+    let PendingPlatformAction::PluginDialog(req) = engine.pending_platform_actions[0].clone()
+    else {
+        panic!(
+            "expected a PluginDialog action, got {:?}",
+            engine.pending_platform_actions[0]
+        );
+    };
+    assert_eq!(req.kind, PluginDialogKind::Open);
+    assert_eq!(req.title.as_deref(), Some("Pick one"));
+    assert_eq!(
+        req.filters,
+        vec![("Text".to_string(), vec!["txt".to_string()])]
+    );
+
+    // Resolving the request (as `run_pending_plugin_dialog` would after the
+    // backend's dialog returns) fires the Lua callback with the chosen path.
+    engine.deliver_plugin_dialog_result(
+        req.callback_id,
+        Some(std::path::PathBuf::from("/tmp/picked.txt")),
+    );
+    assert_eq!(engine.message, "picked:/tmp/picked.txt");
+}
+
+#[test]
+fn test_lua_platform_show_dialog_callback_receives_nil_when_cancelled() {
+    let dir = write_plugin_lua(
+        "test_platform_show_dialog_nil",
+        r#"vimcode.command("PickFolder", function()
+            vimcode.platform.show_folder_dialog(nil, function(path)
+                vimcode.message("picked:" .. tostring(path))
+            end)
+        end)"#,
+    );
+    let mut engine = Engine::new();
+    match plugin::PluginManager::new() {
+        Ok(mut mgr) => {
+            mgr.load_plugins_dir(&dir, &[]);
+            engine.set_plugin_manager(mgr);
+        }
+        Err(_) => return,
+    }
+    engine.execute_command("PickFolder");
+    let PendingPlatformAction::PluginDialog(req) = engine.pending_platform_actions[0].clone()
+    else {
+        panic!(
+            "expected a PluginDialog action, got {:?}",
+            engine.pending_platform_actions[0]
+        );
+    };
+    assert_eq!(req.kind, PluginDialogKind::Folder);
+    engine.deliver_plugin_dialog_result(req.callback_id, None);
+    assert_eq!(engine.message, "picked:nil");
+}
+
+/// `run_pending_plugin_dialog`'s `Folder`/no-capability fallback: a backend
+/// without `folder_dialogs` never calls `services()` — the callback simply
+/// resolves with `nil` instead of panicking or shelling out. `Open`/`Save`
+/// call `services()` unconditionally (TUI's in-canvas picker works without
+/// the capability flag), so only `Folder` has a gate to test here.
+#[test]
+fn test_run_pending_plugin_dialog_falls_back_to_nil_without_capability() {
+    let dir = write_plugin_lua(
+        "test_platform_dialog_fallback",
+        r#"vimcode.command("PickFolder", function()
+            vimcode.platform.show_folder_dialog(nil, function(path)
+                vimcode.message("picked:" .. tostring(path))
+            end)
+        end)"#,
+    );
+    let mut engine = Engine::new();
+    match plugin::PluginManager::new() {
+        Ok(mut mgr) => {
+            mgr.load_plugins_dir(&dir, &[]);
+            engine.set_plugin_manager(mgr);
+        }
+        Err(_) => return,
+    }
+    // `engine.backend_caps` defaults to `BackendCaps::empty()`, so
+    // `folder_dialogs` is false — this backend should never be asked to
+    // show a real dialog.
+    assert!(!engine.backend_caps.folder_dialogs);
+    engine.execute_command("PickFolder");
+    let action = engine.pending_platform_actions.remove(0);
+    let mut backend = quadraui::testing::RecordingBackend::new();
+    crate::render::run_pending_platform_action(&mut engine, action, &mut backend);
+    // The real guard against the gate being dropped is structural, not this
+    // assertion: `RecordingBackend::services()` is `unimplemented!()`, so if
+    // the `Folder => None` arm were replaced with an unconditional
+    // `backend.services().show_folder_open_dialog(...)`, this call would
+    // panic here. `calls` only records paint calls, so an empty `calls`
+    // confirms the fallback paints nothing — not that `services()` is untouched.
+    assert!(
+        backend.calls.is_empty(),
+        "the nil fallback must not paint any dialog; calls were {:?}",
+        backend.calls
+    );
+    assert_eq!(engine.message, "picked:nil");
+}
+
+#[test]
+fn test_lua_backend_caps_reflects_live_backend_caps() {
+    let dir = write_plugin_lua(
+        "test_backend_caps",
+        r#"vimcode.command("CheckCaps", function()
+            local caps = vimcode.backend.caps()
+            vimcode.message("drag:" .. tostring(caps.drag) .. " native_menu:" .. tostring(caps.native_menu))
+        end)"#,
+    );
+    let mut engine = Engine::new();
+    match plugin::PluginManager::new() {
+        Ok(mut mgr) => {
+            mgr.load_plugins_dir(&dir, &[]);
+            engine.set_plugin_manager(mgr);
+        }
+        Err(_) => return,
+    }
+    // Default caps are `BackendCaps::empty()`.
+    engine.execute_command("CheckCaps");
+    assert_eq!(engine.message, "drag:false native_menu:false");
+
+    engine.backend_caps.drag = true;
+    engine.execute_command("CheckCaps");
+    assert_eq!(engine.message, "drag:true native_menu:false");
+}
+
+#[test]
+fn test_lua_backend_caps_agrees_with_platform_has() {
+    // `vimcode.backend.caps()` and `vimcode.platform.has(name)` both read the
+    // same `Engine::backend_caps`, so a flag flipped on one is visible to the
+    // other — they can never disagree.
+    let dir = write_plugin_lua(
+        "test_backend_caps_agree",
+        r#"vimcode.command("CheckAgree", function()
+            local caps = vimcode.backend.caps()
+            local via_has = vimcode.platform.has("notifications")
+            vimcode.message("caps:" .. tostring(caps.notifications) .. " has:" .. tostring(via_has))
+        end)"#,
+    );
+    let mut engine = Engine::new();
+    match plugin::PluginManager::new() {
+        Ok(mut mgr) => {
+            mgr.load_plugins_dir(&dir, &[]);
+            engine.set_plugin_manager(mgr);
+        }
+        Err(_) => return,
+    }
+    engine.backend_caps.notifications = true;
+    engine.execute_command("CheckAgree");
+    assert_eq!(engine.message, "caps:true has:true");
 }
 
 // ── Phase 4: Neovim test suite mining ────────────────────────────────────
@@ -34188,6 +35699,7 @@ fn ext_activity_panels_are_sorted_by_name_with_ext_prefixed_ids() {
                 icon,
                 fallback_icon: Some(icon),
                 sections: vec![],
+                toolbar: Vec::new(),
             },
         );
     }
@@ -34219,6 +35731,7 @@ fn test_ext_panel_h_focuses_activity_bar() {
             icon: 'B',
             fallback_icon: None,
             sections: vec![],
+            toolbar: Vec::new(),
         },
     );
     engine.ext_panels.insert(
@@ -34229,6 +35742,7 @@ fn test_ext_panel_h_focuses_activity_bar() {
             icon: 'A',
             fallback_icon: None,
             sections: vec![],
+            toolbar: Vec::new(),
         },
     );
     // Simulate "beta" ext panel being focused (sorted index 1 → toolbar idx 10).
@@ -34265,6 +35779,7 @@ fn test_ext_panel_left_focuses_activity_bar() {
             icon: 'M',
             fallback_icon: None,
             sections: vec![],
+            toolbar: Vec::new(),
         },
     );
     engine.ext_panel_has_focus = true;
@@ -34291,6 +35806,7 @@ fn engine_with_ext_panel_items(items: Vec<crate::core::plugin::ExtPanelItem>) ->
             icon: 'T',
             fallback_icon: Some('T'),
             sections: vec!["Log".to_string()],
+            toolbar: Vec::new(),
         },
     );
     engine

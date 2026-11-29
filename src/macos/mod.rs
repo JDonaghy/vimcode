@@ -1,7 +1,7 @@
 //! Native macOS (AppKit) backend — a **wrapper**, not a backend.
 //!
 //! quadraui already ships the whole macOS backend: `MacBackend` implements
-//! every `Backend` trait method `AppShell` renders through, and
+//! every `Backend` trait method `ShellView` renders through, and
 //! [`quadraui::macos::shell_runner::run_with_shell`] composes it with the
 //! shared `ShellAdapter` exactly the way `quadraui::gtk::shell_runner` and
 //! `quadraui::tui::shell_runner` do. So there is nothing to
@@ -82,7 +82,9 @@ pub fn run(file_path: Option<PathBuf>) -> ExitCode {
 
     let app = App::new_portable(file_path, backend, crate::render::UnitProfile::px());
     let config = build_shell_config(&app);
-    quadraui::macos::shell_runner::run_with_shell(app, config)
+    crate::app_support::run_outcome_exit_code(quadraui::macos::shell_runner::run_with_shell(
+        app, config,
+    ))
 }
 
 /// Derive the runner's [`quadraui::ShellConfig`] from an [`App`]'s engine
@@ -222,14 +224,10 @@ mod mac_driver_tests {
         let text: String = (0..500).map(|i| format!("line {i}\n")).collect();
         engine.buffer_mut().insert(0, &text);
         engine.settings.minimap = true;
-        // Nerd-font tab icons OFF, deliberately. `render::build_tab_bar_icons`
-        // returns an empty sidecar when they are off, which is the only input
-        // `MacBackend::draw_tab_bar_icons` accepts without firing its
-        // `debug_assert!` — per-tab icon glyphs are a *documented* macOS gap,
-        // not a bug, and because it is a `debug_assert!` rather than a
-        // `todo!()` a release binary paints icon-less tabs instead of aborting.
-        // Leaving them on here would make both tests below fail on that gap
-        // and assert nothing about the minimap, so it is scoped out on purpose.
+        // Nerd-font tab icons OFF, deliberately: `render::build_tab_bar_icons`
+        // returns an empty sidecar when they are off, so the tab bar paints
+        // plain labels and both tests below assert on the minimap alone,
+        // independent of whether the icon font resolves on this host.
         engine.settings.use_nerd_fonts = Some(false);
         engine
     }
@@ -434,7 +432,7 @@ mod mac_driver_tests {
 
     /// The sidebar header row must come from vimcode's own theme on macOS
     /// too — the same regression the TUI backend covers. Before quadraui
-    /// picked up a fix, `AppShell::render` painted a hard-coded
+    /// picked up a fix, `ShellView::render` painted a hard-coded
     /// `Color::rgb(37, 37, 38)` (`#252526`) regardless of theme; under
     /// `vscode-light` that read as a dark band behind a light sidebar.
     /// Samples a pixel inside the header row's own painted-run bounds, on
@@ -454,7 +452,7 @@ mod mac_driver_tests {
         let (_guards, mut driver) = driver(engine);
         // `App::sync_per_frame_backend_state` pushes vimcode's theme onto
         // the backend at the *start* of `render_content`, which quadraui's
-        // shell runs *after* `AppShell::render` paints the header chrome —
+        // shell runs *after* `ShellView::render` paints the header chrome —
         // so the header's very first frame still reads whatever
         // `Backend::theme()` returned before any `set_theme` call ever
         // landed (quadraui's own dark `Theme::default()`). A second frame
@@ -471,7 +469,7 @@ mod mac_driver_tests {
         // points in from the run's own left edge lands on that leading
         // space: still inside the header's own background, not the glyph,
         // and not spilling left into the activity-bar rail's own column
-        // (a separate, narrower `draw_activity_bar` paint immediately
+        // (a separate, narrower `ActivityBar` paint immediately
         // adjacent — sampling *outside* this run's bounds landed there
         // instead, sampling neither colour).
         let probe_x = (bounds.x + 2.0) as u32;
@@ -839,7 +837,7 @@ mod mac_driver_tests {
     }
 
     /// A backend declaring `BackendCaps::native_menu` (macOS's
-    /// `MacBackend`) must not *also* paint the in-window `MenuSystem` row.
+    /// `MacBackend`) must not *also* paint the in-window `AppMenu` row.
     /// `App::setup` installs the native bar and sets `menu_bar_visible =
     /// false` when this cap is set.
     #[test]
@@ -904,8 +902,8 @@ mod mac_driver_tests {
 
     /// `UiEvent::MenuActivated` (fired by the native NSMenu installed
     /// via `Backend::install_menu_bar`) must reach the exact same
-    /// `App::handle_menu_action` dispatch the drawn `MenuSystem` dropdown's
-    /// `MenuEvent::Activated` already uses — one action path, not two.
+    /// `App::handle_menu_action` dispatch the drawn `AppMenu` dropdown's
+    /// `AppMenuEvent::Activated` already uses — one action path, not two.
     ///
     /// Uses the View menu's "Command Palette" (`action: "palette"`,
     /// `MENU_STRUCTURE` in `render.rs`) because its effect is unmistakably
@@ -1065,6 +1063,175 @@ mod mac_driver_tests {
             engine.borrow().picker_open,
             "activating the Command Palette item must run its command \
              (Engine::open_picker) within this same next dispatch"
+        );
+    }
+
+    /// Right-click the painted [`crate::harness::DEEP_EXPLORER_TARGET`] row
+    /// of a tree long enough to put it far down the sidebar, at the pixel
+    /// position `MacDriver` painted it. Returns that position.
+    ///
+    /// The row sits in the lower half of the window, so a per-row anchor
+    /// drift accumulates past one row, yet high enough that the whole menu
+    /// fits below it — a menu clamped against the window's bottom edge would
+    /// paint in the same place whether or not its anchor drifted.
+    fn mac_right_click_deep_target(
+        driver: &mut quadraui::macos::testing::MacDriver<impl quadraui::AppLogic>,
+    ) -> (f32, f32) {
+        let (rx, ry) = driver
+            .find(crate::harness::DEEP_EXPLORER_TARGET)
+            .unwrap_or_else(|| {
+                panic!(
+                    "target row must be painted; painted: {:?}",
+                    driver.painted_texts()
+                )
+            });
+        assert!(
+            ry > H as f32 / 2.0 && ry < H as f32 - 350.0,
+            "fixture must put the target row in the lower half of the window \
+             with room for the menu below it (y={ry})"
+        );
+        mac_right_click_at(driver, rx, ry);
+        (rx, ry)
+    }
+
+    fn mac_right_click_at(
+        driver: &mut quadraui::macos::testing::MacDriver<impl quadraui::AppLogic>,
+        rx: f32,
+        ry: f32,
+    ) {
+        driver.dispatch(quadraui::UiEvent::MouseDown {
+            widget: None,
+            button: quadraui::MouseButton::Right,
+            position: quadraui::Point::new(rx, ry),
+            modifiers: quadraui::Modifiers::default(),
+        });
+        driver.render();
+    }
+
+    /// `menu_style = Custom`: the in-window menu must paint at the
+    /// right-clicked row of a deep tree, and clicking its painted
+    /// "New File..." item must start the inline edit and create the file in
+    /// the right-clicked folder. The sidebar paints at the font's natural
+    /// line height while the menu is placed with the editor's VS Code row
+    /// pitch, so a press converted to a cell with the sidebar's pitch and
+    /// back with the editor's lands the menu `row × (pitch difference)`
+    /// below the pointer.
+    #[test]
+    fn custom_explorer_context_menu_paints_at_deep_row_and_click_new_file_creates_file() {
+        let (mut engine, target) = crate::harness::engine_with_deep_explorer_tree("mac_custom", 18);
+        engine.settings.menu_style = crate::core::settings::MenuStyle::Custom;
+        let (_guards, _engine, mut driver) = driver_with_engine(engine);
+        let (_, ry) = mac_right_click_deep_target(&mut driver);
+
+        let lh = quadraui::Backend::line_height(driver.backend());
+        let first = driver.find_bounds("New File...");
+        let last = driver.find_bounds("Delete");
+        let (Some(first), Some(last)) = (first, last) else {
+            panic!(
+                "right-clicking a folder row must paint its context menu; \
+                 painted: {:?}",
+                driver.painted_texts()
+            );
+        };
+        // The fixture leaves room below the row, so the menu's top item sits
+        // within a row or two of the click; the bottom-item term covers a
+        // menu placed above the pointer instead.
+        let gap = (first.y - ry).abs().min((last.y + last.height - ry).abs());
+        assert!(
+            gap <= 2.0 * lh,
+            "the context menu must paint at the right-clicked row (y={ry}), \
+             not first item {first:?} / last item {last:?} ({gap}px away, \
+             line height {lh})"
+        );
+
+        driver.click(first.x + first.width / 2.0, first.y + first.height / 2.0);
+        driver.render();
+        assert!(
+            driver.screen_contains("New file name"),
+            "clicking the painted 'New File...' must start the tree's inline \
+             edit; painted: {:?}",
+            driver.painted_texts()
+        );
+        for c in "made.txt".chars() {
+            driver.type_char(c);
+        }
+        driver.press_named(quadraui::NamedKey::Enter);
+        assert!(
+            target.join("made.txt").is_file(),
+            "typing a name and Enter must create the file in the right-clicked \
+             folder"
+        );
+    }
+
+    /// Default (`Auto` -> native) menu style: the native popup must be
+    /// anchored at the right-clicked row of a deep tree, and the item AppKit
+    /// reports picked must perform its explorer action. The anchor is
+    /// checked through the same cell -> pixel conversion
+    /// `render::show_context_menu_now` hands `Backend::show_context_menu`
+    /// (`render::context_menu_anchor_point` at the painted editor metrics);
+    /// the pick is the `ContextMenuItemActivated` event AppKit's modal loop
+    /// pushes, since `MacBackend::show_context_menu` is a no-op off the main
+    /// thread.
+    #[test]
+    fn native_explorer_context_menu_anchors_at_deep_row_and_picks_perform_actions() {
+        let (engine, target) = crate::harness::engine_with_deep_explorer_tree("mac_native", 18);
+        let (_guards, engine, mut driver) = driver_with_engine(engine);
+        let (rx, ry) = mac_right_click_deep_target(&mut driver);
+
+        let lh = quadraui::Backend::line_height(driver.backend()) as f64;
+        let cw = quadraui::Backend::char_width(driver.backend()) as f64;
+        let anchor = {
+            let eng = engine.borrow();
+            let cm = eng
+                .context_menu
+                .as_ref()
+                .expect("right-clicking a folder row must open its context menu");
+            crate::render::context_menu_anchor_point(
+                &crate::render::context_menu_state_to_panel(cm),
+                cw,
+                lh,
+            )
+        };
+        assert!(
+            (anchor.y - ry).abs() <= lh as f32,
+            "the native context menu must be anchored at the right-clicked \
+             row (y={ry}), not y={} (line height {lh})",
+            anchor.y
+        );
+
+        // Item 0 is "New File..." — see `Engine::open_explorer_context_menu`.
+        driver.dispatch(quadraui::UiEvent::ContextMenuItemActivated(
+            quadraui::WidgetId::new("context:0"),
+        ));
+        assert!(
+            engine.borrow().explorer_tree.borrow().is_editing(),
+            "picking 'New File...' must start the tree's inline edit"
+        );
+        for c in "made.txt".chars() {
+            driver.type_char(c);
+        }
+        driver.press_named(quadraui::NamedKey::Enter);
+        assert!(
+            target.join("made.txt").is_file(),
+            "typing a name and Enter must create the file in the right-clicked \
+             folder"
+        );
+
+        // Same row as before: the new file's breadcrumb now paints the target
+        // folder's name too, so a fresh text lookup could land on it. Moved
+        // along the row so the backend's double-click folding does not read
+        // two right-clicks at one point inside its time window as a
+        // double-click.
+        mac_right_click_at(&mut driver, rx + 20.0, ry);
+        // Item 8 is "Delete".
+        driver.dispatch(quadraui::UiEvent::ContextMenuItemActivated(
+            quadraui::WidgetId::new("context:8"),
+        ));
+        assert_eq!(
+            engine.borrow().pending_delete.as_deref(),
+            Some(target.as_path()),
+            "picking 'Delete' must open the delete confirmation for the \
+             right-clicked folder"
         );
     }
 
@@ -1271,14 +1438,14 @@ mod mac_driver_tests {
     /// anywhere inside its own painted glyphs, must always toggle *that*
     /// section — never the log row painted immediately below it.
     ///
-    /// The SC panel routes every press through the *cached* `SidebarSystem`
+    /// The SC panel routes every press through the *cached* `Sidebar`
     /// layout (`Engine::handle_sc_sidebar_ui_event` ->
-    /// `sc_sidebar_system.handle_cached`) — the "good" pattern.
+    /// `sc_sidebar.handle_cached`) — the "good" pattern.
     ///
     /// Uses `crate::harness::sweep_hit_band_integrity_resetting` rather than
-    /// `sweep_hit_band_integrity`: quadraui's `SidebarSystem` treats two
+    /// `sweep_hit_band_integrity`: quadraui's `Sidebar` treats two
     /// `MouseDown`s at the same point in quick succession as a `DoubleClick`,
-    /// and `SidebarSystem::double_click` has no header case, so a headless
+    /// and `Sidebar::double_click` has no header case, so a headless
     /// driver's back-to-back click-then-click-to-restore on a header gets
     /// coalesced into a double-click that silently does nothing. `setup`
     /// instead re-expands the section directly before every sample.
@@ -1311,11 +1478,9 @@ mod mac_driver_tests {
              hiding the log entry; painted text was {:?}",
             driver.painted_texts()
         );
-        engine
-            .borrow_mut()
-            .sc_sidebar_system
-            .borrow_mut()
-            .set_collapsed(crate::core::engine::SC_SECTION_LOG, false);
+        engine.borrow_mut().sc_sidebar.borrow_mut().sidebar.sections
+            [crate::core::engine::SC_SECTION_LOG]
+            .collapsed = false;
         driver.render();
         assert!(
             driver.screen_contains("ZQXW971SCLOG0"),
@@ -1334,15 +1499,13 @@ mod mac_driver_tests {
                 // radius (real double-click detection, the same a live
                 // click would trigger), so back-to-back probe clicks would
                 // otherwise fold into a `DoubleClick`, which
-                // `SidebarSystem::double_click` doesn't handle for headers
+                // `Sidebar::double_click` doesn't handle for headers
                 // (this test's own doc). A throwaway click far outside the
                 // panel breaks the position match before every real probe.
                 d.click(W as f32 - 20.0, H as f32 - 20.0);
-                engine
-                    .borrow_mut()
-                    .sc_sidebar_system
-                    .borrow_mut()
-                    .set_collapsed(crate::core::engine::SC_SECTION_LOG, false);
+                engine.borrow_mut().sc_sidebar.borrow_mut().sidebar.sections
+                    [crate::core::engine::SC_SECTION_LOG]
+                    .collapsed = false;
                 d.render();
             },
             |d| ConformanceDriver::inventory(d).screen_has("ZQXW971SCLOG0"),
@@ -1384,7 +1547,7 @@ mod mac_driver_tests {
     /// content, not tab-bar chrome. `b` is opened last (and so starts
     /// active).
     ///
-    /// Deliberately just two tabs, no filler: `AppShell`'s sidebar is
+    /// Deliberately just two tabs, no filler: `ShellView`'s sidebar is
     /// visible by default and paints at `x: 48..374`, squarely under
     /// where an *earlier* tab (`a`, at `x` ~145..297) would land at this
     /// window width — `App::try_route_sidebar_mouse_event` arbitrates the
@@ -1698,31 +1861,33 @@ mod mac_driver_tests {
             );
         }
 
+        /// The find/replace panel's find-in-selection button glyph, painted
+        /// only while the panel is open.
+        const FIND_PANEL_GLYPH: &str = "\u{2261}";
+
         /// Cmd+F (VS Code's Mac default for `actions.find`) must
         /// open find, exactly like Ctrl+F on Linux/Windows
         /// (`tests/vscode_keybinding_parity.rs`'s
         /// `test_vscode_ctrl_f_opens_find`). Paint-based per CLAUDE.md's
-        /// rendered-output rule: the find/replace panel's own case-
-        /// sensitivity toggle (`render.rs`'s `FindReplacePanel`, label
-        /// `"Aa"`) is painted once the panel opens and nowhere else on this
-        /// fixture — the only other `"Aa"` literal in `render.rs` belongs to
-        /// the separate sidebar *Search* panel's own toggle, which this
-        /// fixture never opens.
+        /// rendered-output rule: the find/replace panel paints its
+        /// find-in-selection button ([`FIND_PANEL_GLYPH`]) once it opens, and
+        /// nothing else on this fixture paints that glyph.
         ///
         /// RED against the pre-#1745 tree (see the submodule-level
         /// RED-verification note above): `ctrl` stays `false`, so the
         /// Insert-mode engine treats the keystroke as a plain character
-        /// insertion instead — the find/replace panel never opens and
-        /// `"Aa"` never paints.
+        /// insertion instead — the find/replace panel never opens and the
+        /// button glyph never paints.
         #[test]
         fn cmd_f_opens_find() {
             let engine = vscode_engine("hello\n");
             let (_guards, mut driver) = super::driver(engine);
             driver.render();
             assert!(
-                !driver.screen_contains("Aa"),
-                "precondition: find/replace must start closed, so its \"Aa\" \
-                 toggle must not be painted yet; painted text was {:?}",
+                !driver.screen_contains(FIND_PANEL_GLYPH),
+                "precondition: find/replace must start closed, so its \
+                 find-in-selection button must not be painted yet; painted \
+                 text was {:?}",
                 driver.painted_texts()
             );
 
@@ -1737,10 +1902,10 @@ mod mac_driver_tests {
             driver.render();
 
             assert!(
-                driver.screen_contains("Aa"),
+                driver.screen_contains(FIND_PANEL_GLYPH),
                 "Cmd+F must open find on the macOS GUI, the same as Ctrl+F \
-                 on Linux/Windows — the find/replace panel's \"Aa\" toggle \
-                 must now be painted; painted text was {:?}",
+                 on Linux/Windows — the find/replace panel's find-in-selection \
+                 button must now be painted; painted text was {:?}",
                 driver.painted_texts()
             );
         }
@@ -2050,7 +2215,7 @@ mod mac_driver_tests {
     // ── #1877: activity bar must end above the status/command-line chrome ──
 
     /// Look up a `quadraui::testing::ZoneRec`'s bounds by its registered
-    /// `WidgetId` string, for the assertions below. `AppShell::render`
+    /// `WidgetId` string, for the assertions below. `ShellView::render`
     /// registers one zone per chrome region it lays out (`register_chrome_
     /// zones`) plus one per activity-bar item (keyed by the item's own
     /// panel id) — see `quadraui::testing::FrameInventory`'s own doc for
@@ -2130,7 +2295,7 @@ mod mac_driver_tests {
     /// click position from the registered zone (ground truth for both
     /// paint and hit-test) rather than `find("*")`: that helper reports
     /// the glyph's *bar-relative* paint position for anything painted
-    /// inside `MacBackend::draw_activity_bar`'s own `CGContextTranslateCTM`
+    /// inside the `ActivityBar` widget paint's own `CGContextTranslateCTM`
     /// save/restore block, not its absolute window position -- a
     /// `MacDriver` text-run-recording quirk unrelated to this issue (the
     /// real pixels paint at the right place; only the recorded text-run
@@ -2143,7 +2308,7 @@ mod mac_driver_tests {
     /// **What this does and does not pin (review round 1, non-blocking
     /// finding 4).** The Settings button's registered zone sat inside
     /// `activity_bar_bounds` both before and after this issue's fix —
-    /// `AppShell::handle`'s `contains(activity_bar_bounds, p)` hit-test
+    /// `ShellView::handle`'s `contains(activity_bar_bounds, p)` hit-test
     /// resolved a click there either way, reservation or not, so this
     /// test would also have passed on the pre-fix tree. It pins the
     /// issue's acceptance text ("a click on it opens settings") as a
@@ -2191,7 +2356,7 @@ mod mac_driver_tests {
     /// fixture, real window or not, since `MacBackend::backend_caps()`
     /// declares `native_menu: true` unconditionally (`App::setup` reads
     /// that to suppress the drawn menu row, independent of any window) —
-    /// so it reaches `backend.draw_solid_fill(menu_row_rect,
+    /// so it reaches `render::fill_solid(backend, menu_row_rect,
     /// theme.tab_bar_bg)` on every `MacDriver` run. What this test
     /// **cannot** independently
     /// prove is that this fill is *visible* — `Backend::titlebar_control_

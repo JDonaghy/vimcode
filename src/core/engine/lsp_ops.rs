@@ -398,11 +398,18 @@ impl Engine {
             .join(name)
             .join("README.md");
         if let Ok(content) = std::fs::read_to_string(&readme_path) {
-            self.open_markdown_preview_in_tab(&content, display);
+            let combined = self.ext_readme_with_contributions(name, &content);
+            self.open_markdown_preview_in_tab(&combined, display);
             return;
         }
         if base_url.is_empty() {
-            if show_missing_message {
+            // No README on disk and nowhere to fetch one from — still show
+            // the extension's own Provides listing (commands/keymaps/
+            // panels/views) if it has any, rather than leaving the user
+            // with nothing at all just because it ships no README.
+            if let Some(provides) = self.ext_contributions_markdown(name) {
+                self.open_markdown_preview_in_tab(&provides, display);
+            } else if show_missing_message {
                 self.message = format!("No README available for '{name}'. Press i to install.");
             }
             return;
@@ -441,12 +448,20 @@ impl Engine {
         let show_missing_message = self.ext_readme_show_missing_message;
         match maybe_content {
             Some(content) => {
-                self.open_markdown_preview_in_tab(&content, &display);
+                let combined = self.ext_readme_with_contributions(&name, &content);
+                self.open_markdown_preview_in_tab(&combined, &display);
             }
-            None if show_missing_message => {
-                self.message = format!("No README available for '{name}'. Press i to install.");
+            // Same no-README fallback as the synchronous `base_url.is_empty()`
+            // branch above: the network fetch came back empty, but if the
+            // extension is loaded with its own commands/keymaps/panels/
+            // views, show those rather than nothing.
+            None => {
+                if let Some(provides) = self.ext_contributions_markdown(&name) {
+                    self.open_markdown_preview_in_tab(&provides, &display);
+                } else if show_missing_message {
+                    self.message = format!("No README available for '{name}'. Press i to install.");
+                }
             }
-            None => {}
         }
         true
     }
@@ -1058,6 +1073,123 @@ impl Engine {
         }
     }
 
+    /// Build a markdown "## Provides" section listing `ext_name`'s
+    /// commands (with palette titles), keymaps, panels and views,
+    /// for prefixing onto its README. `None` when there is nothing to
+    /// show — the extension isn't installed/loaded, or loaded with no
+    /// registrations — so an available-but-not-installed extension's
+    /// README is shown unmodified.
+    pub(crate) fn ext_contributions_markdown(&self, ext_name: &str) -> Option<String> {
+        let pm = self.plugin_manager.as_ref()?;
+        // Case-insensitive: `ext_plugin_names` is keyed by the extension's
+        // *directory* name (`plugin_init`'s own loop, mirroring how it
+        // matches manifests to directories with `eq_ignore_ascii_case`),
+        // while callers here pass the manifest's `name`. An exact-match
+        // `.get()` would silently miss on a case-insensitive filesystem
+        // (macOS, Windows) where the two differ only in case, making the
+        // Provides section appear on Linux and not there — a
+        // platform-dependent behaviour difference this avoids.
+        let plugin_names = self
+            .ext_plugin_names
+            .iter()
+            .find(|(dir_name, _)| dir_name.eq_ignore_ascii_case(ext_name))
+            .map(|(_, names)| names)?;
+
+        let mut commands: Vec<crate::core::plugin::PluginCommandEntry> = Vec::new();
+        let mut keymaps: Vec<(String, String, Option<String>)> = Vec::new();
+        let mut panels: Vec<String> = Vec::new();
+        let mut views: Vec<String> = Vec::new();
+        for plugin_name in plugin_names {
+            let c = pm.contributions_for_plugin(plugin_name);
+            commands.extend(c.commands);
+            keymaps.extend(c.keymaps);
+            panels.extend(c.panels);
+            views.extend(c.views);
+        }
+        // `vimcode.keymap.set` keymaps are leader-expanded and merged into
+        // `user_keymaps` at load time (`Engine::set_plugin_manager`), so the
+        // authoritative lhs lives there — `PluginManager::contributions_for_
+        // plugin` only covers the legacy `vimcode.keymap(mode, key, fn)` form.
+        for km in &self.user_keymaps {
+            if let UserKeymapAction::Lua(id) = km.action {
+                let owned = plugin_names
+                    .iter()
+                    .any(|p| pm.lua_keymap_source(id) == Some(p.as_str()));
+                if owned {
+                    keymaps.push((km.mode.clone(), km.keys.join(""), km.desc.clone()));
+                }
+            }
+        }
+
+        if commands.is_empty() && keymaps.is_empty() && panels.is_empty() && views.is_empty() {
+            return None;
+        }
+
+        commands.sort_by(|a, b| a.name.cmp(&b.name));
+        keymaps.sort();
+        // A reload (`:Plugin reload`, enable/disable, or the install flow's
+        // `poll_ext_scripts`) resets `lua_keymap_next_id` to 0 for the fresh
+        // `PluginManager` but only *appends* to `user_keymaps`, so an id can
+        // briefly collide with a stale entry from the previous generation —
+        // dedup after sort keeps that from printing the same keymap twice.
+        keymaps.dedup();
+        panels.sort();
+        panels.dedup();
+        views.sort();
+        views.dedup();
+
+        let mut md = String::from("## Provides\n\n");
+        if !commands.is_empty() {
+            md.push_str("**Commands**\n\n");
+            for c in &commands {
+                let label = match (&c.category, &c.title) {
+                    (Some(cat), Some(title)) => format!("{cat}: {title}"),
+                    (None, Some(title)) => title.clone(),
+                    _ => c.name.clone(),
+                };
+                md.push_str(&format!("- `:{}` — {label}\n", c.name));
+            }
+            md.push('\n');
+        }
+        if !keymaps.is_empty() {
+            md.push_str("**Keymaps**\n\n");
+            for (mode, lhs, desc) in &keymaps {
+                match desc {
+                    Some(d) => md.push_str(&format!("- `{mode}` `{lhs}` — {d}\n")),
+                    None => md.push_str(&format!("- `{mode}` `{lhs}`\n")),
+                }
+            }
+            md.push('\n');
+        }
+        if !panels.is_empty() {
+            md.push_str("**Panels**\n\n");
+            for p in &panels {
+                md.push_str(&format!("- {p}\n"));
+            }
+            md.push('\n');
+        }
+        if !views.is_empty() {
+            md.push_str("**Views**\n\n");
+            for v in &views {
+                md.push_str(&format!("- {v}\n"));
+            }
+            md.push('\n');
+        }
+        Some(md)
+    }
+
+    /// Append `ext_name`'s "## Provides" section (if any) after `readme`,
+    /// for the combined content `ext_show_readme_or_fetch_async`/
+    /// `poll_ext_readme` open in the README preview tab. Appended rather
+    /// than prefixed so the README's own `# Title` heading still renders
+    /// first.
+    pub(crate) fn ext_readme_with_contributions(&self, ext_name: &str, readme: &str) -> String {
+        match self.ext_contributions_markdown(ext_name) {
+            Some(provides) => format!("{readme}\n\n{provides}"),
+            None => readme.to_string(),
+        }
+    }
+
     /// Open the README for the currently selected extension in the sidebar.
     /// Used by Enter and double-click.
     pub fn ext_open_selected_readme(&mut self) {
@@ -1188,7 +1320,7 @@ impl Engine {
 
         // Ensure the available section is visible after removal so the
         // user can see where the extension moved.
-        self.ext_sidebar_system.borrow_mut().set_collapsed(1, false);
+        self.ext_sidebar.borrow_mut().sidebar.sections[1].collapsed = false;
     }
 
     /// Remove LSP/DAP tool binaries installed by an extension.

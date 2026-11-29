@@ -14,26 +14,38 @@ and the per-PR CI covers exactly one of them.
 
 `.github/workflows/release.yml` produces, on a push to `main`:
 
-| Artifact | Built on | Backend | Ships in v0.13.0? |
+| Artifact | Built on | Backend | Ships in v0.16.0? |
 |---|---|---|---|
 | `vimcode-linux-x86_64`, `vimcode_*.deb` | ubuntu-24.04 | GTK4 (glibc) | **yes** |
 | `vcd-linux-x86_64` | ubuntu-24.04 | TUI (musl, static) | **yes** |
-| `vimcode-macos-arm64.tar.gz`, `vcd-macos-arm64.tar.gz` | macos-latest | GTK4 via Homebrew / TUI | **yes** — `RELEASE_MACOS=true` |
-| `vimcode-macos-native-arm64.tar.gz` | macos-latest | native AppKit (`--features macos`) | **yes, testing only** (since v0.15.1) — `RELEASE_MACOS=true` |
+| `vcd-macos-arm64.tar.gz` | macos-latest | TUI | **yes** — `RELEASE_MACOS=true` |
+| `vimcode-macos-native-arm64.tar.gz` | macos-latest | native AppKit (`--features macos`), as `VimCode.app` | **yes — the macOS GUI** (since v0.16.0; testing-only v0.15.1–v0.15.5) — `RELEASE_MACOS=true` |
 | `vcd-windows-x86_64.exe` | windows-latest | TUI | **yes** — `RELEASE_WINDOWS=true` |
 | `vimcode-windows-x86_64.exe` | windows-latest | native Win32 (`--features win`) | **yes, testing only** (since v0.15.1) — `RELEASE_WINDOWS=true` |
+| `vimcode-macos-arm64.tar.gz` | — | GTK4 via Homebrew | **no — dropped in v0.16.0**; the native build replaces it |
 | `vimcode.flatpak` | ubuntu-24.04 | GTK4 | no — `RELEASE_FLATPAK` unset, and **broken**, see §2.2 |
+
+Every GUI artifact is still labelled "testing only" in the release notes'
+status preamble — that is a project-wide statement about the GUIs, not a
+per-platform one. What changed in v0.16.0 is that macOS ships one GUI, the
+native one, which is also what the Homebrew tap's `vimcode` formula installs.
+
+The release job creates the tag at the commit it built
+(`target_commitish: ${{ github.sha }}`). Before v0.16.0 it did not, so the
+action tagged the repo's default branch (`develop`) instead of `main`'s merge
+commit — `v0.15.2`'s tag points at a commit whose `Cargo.toml` says 0.15.1.
 
 Each non-Linux job carries `if: ${{ vars.<NAME> == 'true' }}`, so an unset repo
 variable skips it. Turning a platform back on is a repo-variable change, not a
 workflow edit — but re-run its §1 lane first, and restore its install section in
 the release-notes body (the jobs were gated, the notes were trimmed).
 
-**Two things that surprise people, both true as of v0.10.0:**
+**Two things that surprise people:**
 
-1. **macOS ships two GUI artifacts, both testing-only.** `vimcode-macos-arm64.tar.gz`
-   is the GTK build (needs Homebrew GTK4). Since v0.15.1, `vimcode-macos-native-arm64.tar.gz`
-   is the native AppKit build (`--features macos`, `src/macos/mod.rs`, no dependencies).
+1. **macOS ships no GTK build (since v0.16.0).** `vimcode-macos-native-arm64.tar.gz`
+   (`--features macos`, `src/macos/mod.rs`, no dependencies) is the macOS GUI. The
+   GTK build still compiles on macOS from source, but nothing publishes it, and it
+   has never taken keyboard input when launched from a terminal (#1825).
 2. **The Windows GUI artifact is testing-only.** Since v0.15.1 the release attaches
    `vimcode-windows-x86_64.exe` (the native backend behind `--features win`,
    `src/win/mod.rs`), labelled "testing only, not ready for use" in the notes.
@@ -153,8 +165,9 @@ itself is what you doubt.
 |---|---|---|
 | Linux GTK + TUI | `precision` / `dellserver` | `cargo test` |
 | TUI-only (no-GTK build hygiene) | any | `cargo test --no-default-features` |
-| macOS native (AppKit) | **CI** (`test-macos` job, #1042) — re-run by hand only to double-check | `cargo test --lib --no-default-features --features macos` |
-| macOS GTK | `macmini` | `cargo test` — **known-red, see §1.3b** |
+| macOS native (AppKit) | **CI** (`test-macos` job, #1042) **and** a Darwin host by hand — it is the shipped macOS GUI | `cargo test --lib --no-default-features --features macos` |
+| macOS TUI | a Darwin host | `cargo test --no-default-features` |
+| macOS GTK | `macmini` | optional — not shipped since v0.16.0; `cargo test`, **known-red, see §1.3b** |
 | Windows GUI | `dell64` **only** | see §1.4 |
 
 ### The rule that makes the gate worth running
@@ -266,7 +279,12 @@ bar, by construction. Real invocations go through
 `NSMenu` bar is **not exercised by any automated test on any lane**. If a release
 claims macOS GUI behaviour, smoke the menu bar by hand (§1.5).
 
-### 1.3b macOS GTK — opt-in, known-red
+### 1.3b macOS GTK — optional (not shipped), known-red
+
+**Not part of the release gate since v0.16.0**, which stopped publishing the macOS
+GTK artifact. Run it only if you are working on GTK-on-macOS. At fe43d362
+(2026-11-28) it measured 4 unexpected failures on `macmini`, recorded but not
+triaged because the lane left the release scope.
 
 `macmini` carries gtk4 4.22.4, so `cargo test` runs there — but it is **not clean**.
 Measured at 648f2dd (2026-09-14): **2855 passed, 12 failed** — three GTK pixel
@@ -322,8 +340,20 @@ it the `.exe` dies before `main()` **with no output at all**, which reads as a
 passing no-op rather than a failure. If a Windows run produces empty output, assume
 this before assuming success.
 
-There is currently **no automated Win-GUI test suite** — `src/win/` contains zero
-`#[test]`s. What you can do today:
+**Run the tests on the Windows host** with `scripts/platform-conformance.sh --lane win`
+(full tier: cargo-xwin plus WSL interop). Its `with_windows_test_env` wrapper is what
+makes the result mean anything: the test binaries are Windows processes, so the
+throwaway `HOME` isolates nothing for them — they read `%APPDATA%` / `%LOCALAPPDATA%` /
+`%USERPROFILE%`, which the wrapper points at a fresh Windows-side temp dir (and removes
+afterwards). It also puts Git for Windows (`C:\Program Files\Git\cmd`) on `PATH` —
+the git, project-search and source-control tests spawn `git`, and a Windows process
+cannot run WSL's — and defaults cargo's target runner to `env` (cargo-xwin's default is
+`wine`). Calling `cargo xwin test` by hand skips all three: expect `wine: not found`,
+then "program not found" failures, then failures that come from the real Windows
+user's settings rather than the code. If the host has no Git for Windows at all, the
+wrapper warns and those tests fail; install it rather than reading them as code bugs.
+
+Beyond the test run:
 
 - `cargo check --no-default-features --features win` — type-checks on an ordinary
   Linux host, because quadraui's `win` module stubs every WinAPI call behind
@@ -339,11 +369,14 @@ v0.14.0 took mouse input while silently dropping every keystroke, so "takes
 input" alone is not a strong enough bar on any platform):
 
 - **Linux GTK** — `./target/release/vimcode`
-- **macOS** — the artifact you are shipping (currently the *GTK* build), plus the
-  native build if you are exercising it, with **the native menu bar** specifically
-  (§1.3 — nothing automated covers it). **Keyboard input specifically, not just
-  "takes input" in general** (vimcode#1825): launch the GTK artifact from
-  Terminal.app, click into the window, and type — as of #1825 every macOS GTK
+- **macOS** — the native `VimCode.app` you are shipping, with **the native menu bar**
+  specifically (§1.3 — nothing automated covers it), and `vcd`. **Keyboard input
+  specifically, not just "takes input" in general** (vimcode#1825): launch it, click
+  into the window, and type. Launch from a plain Terminal.app window or a *fresh*
+  tmux server — a long-lived tmux server detached from the GUI session cannot
+  activate any app, which reads as an activation bug (#1824's 2026-10-07 correction).
+  The rest of this bullet is about the GTK build, which no longer ships (§0):
+  as of #1825 every macOS GTK
   release (including v0.14.0) paints and takes mouse input but every keystroke
   goes to the launching terminal instead, because the bare binary is never made
   the frontmost application. Suspected (code-reading inference, not yet
@@ -379,9 +412,10 @@ Paste into the `develop` → `main` PR body:
 ## Architecture gate (docs/RELEASING.md §1)
 - [ ] Linux GTK + TUI — `cargo test` on <machine> @ <sha> — <N> passed
 - [ ] TUI-only — `cargo test --no-default-features` @ <sha> — <N> passed
-- [ ] macOS native — CI's `test-macos` job @ <sha> (see the run) — <N> passed; confirm the native menu bar by hand (§1.3)
-- [ ] macOS GTK — opt-in; 3 known-red (§1.3b) / not run, because: <reason>
-- [ ] Windows — `cargo check --features win` / built + smoked: <result>
+- [ ] macOS native — `cargo test --lib --no-default-features --features macos` on <host> @ <sha> — <N> passed (plus CI's `test-macos` job); confirm the native menu bar by hand (§1.3)
+- [ ] macOS TUI — `cargo test --no-default-features` on <host> @ <sha> — <N> passed
+- [ ] macOS GTK — not shipped (§0); optional, not part of the gate
+- [ ] Windows — `scripts/platform-conformance.sh --lane win` on `dell64` @ <sha> — <N> passed (§1.4)
 - [ ] Manual smoke — Linux / macOS / Windows: <what you opened, what you saw>
 ```
 
@@ -468,9 +502,9 @@ dated list rather than a habit.
 
 | Symptom | Lane | Status |
 |---|---|---|
-| 3 pixel/paint probes fail (§1.3b) | macOS GTK | Expected — #934, Core Text vs freetype rasterisation |
+| 3 pixel/paint probes fail (§1.3b) | macOS GTK | Expected — #934, Core Text vs freetype rasterisation. Lane not shipped since v0.16.0 |
 | `shell_app` driver tests fail on a used machine | any host with a real `~/.config/vimcode` | Fixed — #976; ten fixtures built `TuiShellApp` through the ambient production constructor, which reopens the real per-workspace session; switched to `TuiShellApp::new_for_test` (see §1.0). Needs a fresh `macmini`/`dellserver` measurement at the fix commit to close out. Was **not** platform-specific and **not** the quadraui pin |
 | `install_menu_bar` main-thread panic, caught (§1.3) | macOS native | Expected — test-runner threading; vimcode#901 closed, native menu bar untested |
-| No Win-GUI test suite | Windows | Gap — `src/win/` has zero `#[test]`s |
+| Windows tests read the real `%APPDATA%` and lack `git` | Windows (`dell64`) | Fixed in the lane — `with_windows_test_env` (§1.4). A bare `cargo xwin test` still has both problems |
 | Flatpak bundle unbuildable (§2.2) | Linux | Gap — #975; `cargo-sources.json` predates the #691 git dep; not shipping in v0.11.0 |
-| Shipped macOS GTK artifact never takes keyboard input — every keystroke goes to the launching terminal (§1.5) | macOS GTK | Gap — #1825; suspected (not yet hardware-confirmed) that `quadraui::gtk::run` never activates the process as the macOS frontmost app; drafted in `docs/PENDING_QUADRAUI_ISSUES.md`. A vimcode-side `.app` bundle was considered as an alternative but only helps the Finder/`open`-launch path, not the direct-binary-exec path #1825 reproduced — see that draft's "Blocks" paragraph |
+| macOS GTK build (not shipped since v0.16.0) never takes keyboard input — every keystroke goes to the launching terminal (§1.5) | macOS GTK | Gap — #1825; suspected (not yet hardware-confirmed) that `quadraui::gtk::run` never activates the process as the macOS frontmost app; drafted in `docs/PENDING_QUADRAUI_ISSUES.md`. A vimcode-side `.app` bundle was considered as an alternative but only helps the Finder/`open`-launch path, not the direct-binary-exec path #1825 reproduced — see that draft's "Blocks" paragraph |

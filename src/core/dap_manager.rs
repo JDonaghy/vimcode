@@ -1324,6 +1324,7 @@ mod tests {
     /// netcoredbg/.`), and that it no longer contains the old binary-only
     /// `cp` of just the `netcoredbg` file.
     #[test]
+    #[cfg(not(target_os = "windows"))]
     fn test_netcoredbg_install_cmd_copies_whole_directory() {
         let cmd = netcoredbg_install_cmd_unix_for(Platform::Linux, Arch::Amd64);
         assert!(
@@ -1344,6 +1345,7 @@ mod tests {
     /// outright on Apple Silicon. Apple Silicon must fall back to the amd64
     /// build (it runs fine under Rosetta 2) instead of 404ing.
     #[test]
+    #[cfg(not(target_os = "windows"))]
     fn test_netcoredbg_install_cmd_macos_arm64_falls_back_to_amd64() {
         let cmd = netcoredbg_install_cmd_unix_for(Platform::MacOS, Arch::Arm64);
         assert!(
@@ -1361,6 +1363,7 @@ mod tests {
     /// Companion to the arm64 fallback test above: macOS/amd64 and Linux
     /// (either arch) must keep resolving to their own real assets.
     #[test]
+    #[cfg(not(target_os = "windows"))]
     fn test_netcoredbg_install_cmd_macos_amd64_and_linux_unchanged() {
         let macos_amd64 = netcoredbg_install_cmd_unix_for(Platform::MacOS, Arch::Amd64);
         assert!(

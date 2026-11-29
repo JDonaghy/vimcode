@@ -43,7 +43,7 @@ impl App {
     pub(crate) fn sync_menu_overlay(&self) {}
 
     /// Dispatch a menu action by command string, as produced by
-    /// `quadraui::MenuEvent::Activated`.
+    /// `quadraui::AppMenuEvent::Activated`.
     pub(crate) fn handle_menu_action(&mut self, action: String) {
         match action.as_str() {
             "open_file_dialog" => {
@@ -175,7 +175,7 @@ impl App {
     /// `render::explorer_toolbar_hit_at` does the engine-only hit-test (button
     /// index); this wrapper converts `pos` to character-cell coordinates that
     /// `Engine::open_explorer_overflow_menu` needs to anchor the popup,
-    /// using `self.cached_explorer_metrics`.
+    /// using [`Self::context_menu_anchor_cell`].
     ///
     /// Returns `false` (and does nothing) when `pos` doesn't land on a toolbar
     /// segment, so the caller falls through to the tree's own click routing.
@@ -187,12 +187,10 @@ impl App {
         let Some(idx) = idx else {
             return false;
         };
+        let anchor = self.context_menu_anchor_cell(pos.x as f64, pos.y as f64);
         let mut engine = self.engine.borrow_mut();
         if idx == 4 {
-            let (line_height, char_width) = self.cached_explorer_metrics.get();
-            let col = (pos.x as f64 / char_width.max(1.0)) as u16;
-            let row = (pos.y as f64 / line_height.max(1.0)) as u16;
-            engine.open_explorer_overflow_menu(col, row, 1.0);
+            engine.open_explorer_overflow_menu(anchor.0, anchor.1, 1.0);
         } else {
             engine.explorer_activate_toolbar_action(idx);
         }
@@ -214,9 +212,9 @@ impl App {
     }
 
     /// `UiEvent` (scroll, mouse) over the explorer panel — routed through
-    /// `TreeController::handle` for scrollbar interaction.
+    /// `TreeView::handle` for scrollbar interaction.
     ///
-    /// The `TreeController` widget dispatch itself is
+    /// The `TreeView` widget dispatch itself is
     /// [`render::route_explorer_tree_event`], shared with TUI. What stays
     /// here is GTK-only plumbing: which events this panel claims at all
     /// (`dominated`), pulling the metrics/backend/theme it needs, and
@@ -256,11 +254,19 @@ impl App {
         // methods on `dyn Backend`, so they must be set from here rather
         // than inside the shared function.
         let metrics = self.cached_explorer_metrics.get();
+        let anchor_metrics = self.context_menu_anchor_metrics();
         quadraui::Backend::set_current_line_height(backend, metrics.0 as f32);
         quadraui::Backend::set_current_char_width(backend, metrics.1 as f32);
         let tree_event = {
             let mut engine = self.engine.borrow_mut();
-            render::route_explorer_tree_event(&mut engine, &ev, rect, metrics, &theme, backend)
+            render::route_explorer_tree_event(
+                &mut engine,
+                &ev,
+                rect,
+                anchor_metrics,
+                &theme,
+                backend,
+            )
         };
 
         // `None` means either the event was fully resolved inside the tree routing
@@ -282,26 +288,34 @@ impl App {
                 &mut self.engine.borrow_mut(),
                 rect,
                 metrics,
+                anchor_metrics,
                 position,
             );
         }
-        if matches!(ev, quadraui::UiEvent::DoubleClick { .. }) {
-            self.engine
-                .borrow_mut()
-                .dispatch_explorer_tree_event(tree_event);
-        } else if matches!(ev, quadraui::UiEvent::MouseDown { .. }) {
-            // Record a potential drag-and-drop source — mirrors
-            // TUI's identical arm in `mouse::handle_mouse` — only a genuine
-            // row selection (not a chevron toggle or a scrollbar drag) arms
-            // one.
-            if let quadraui::TreeControllerEvent::RowSelected { ref path } = tree_event {
-                if let Some(&row_idx) = path.first() {
-                    self.explorer_drag_src = Some(row_idx as usize);
+        if let quadraui::Handled::Event(tree_event) = tree_event {
+            if matches!(ev, quadraui::UiEvent::DoubleClick { .. }) {
+                self.engine
+                    .borrow_mut()
+                    .dispatch_explorer_tree_event(tree_event);
+            } else if matches!(ev, quadraui::UiEvent::MouseDown { .. }) {
+                // Record a potential drag-and-drop source — mirrors
+                // TUI's identical arm in `mouse::handle_mouse` — only a genuine
+                // left-button row press (not a chevron toggle or a scrollbar
+                // drag) arms one.
+                if let quadraui::TreeEvent::RowClicked {
+                    ref path,
+                    button: quadraui::MouseButton::Left,
+                    ..
+                } = tree_event
+                {
+                    if let Some(&row_idx) = path.first() {
+                        self.explorer_drag_src = Some(row_idx as usize);
+                    }
                 }
+                self.engine
+                    .borrow_mut()
+                    .handle_explorer_mouse_event(tree_event);
             }
-            self.engine
-                .borrow_mut()
-                .handle_explorer_mouse_event(tree_event);
         }
         self.queue_explorer_draw();
         self.draw_needed.set(true);
@@ -419,7 +433,7 @@ impl App {
         // `handle_mouse_drag_msg`/`handle_mouse_up_msg` — the
         // `MouseDragRoute::ExplorerDnd` rung and `render::apply_explorer_drop`
         // — not loop back through here into `explorer_ui_event`, which would
-        // hand a plain `MouseMoved` to `TreeController::handle` and get its
+        // hand a plain `MouseMoved` to `TreeView::handle` and get its
         // *scrollbar*-drag `drag_to`, never the row-under-pointer tracking a
         // DnD gesture needs. The press itself still claims capture as usual
         // (`explorer_ui_event` arms `explorer_drag_src` from that same press).
@@ -485,7 +499,7 @@ impl App {
         // click on the diff's left pane (which happens to fall inside
         // `sidebar_content_bounds`, since the surface deliberately doesn't
         // resize/hide the sidebar it's painted over) drove the sidebar's own
-        // `TreeController`/panel row hit-test instead of ever reaching
+        // `TreeView`/panel row hit-test instead of ever reaching
         // `handle_mouse_click_msg`'s change-review block further down —
         // `route_and_apply_change_review_click` was correct but unreachable
         // for any click whose *coordinates* happened to land in that band.
@@ -521,6 +535,15 @@ impl App {
 
         let consumed = match &owner {
             render::SidebarOwner::Explorer => {
+                // Every other panel arm below grants its own keyboard-focus
+                // flag on `is_press` — Explorer must too, or a click here
+                // right after the editor dropped every sidebar's focus
+                // (`clear_sidebar_focus`, `mouse_tabs.rs`) leaves
+                // `explorer_has_focus` stale-false and the next keystroke
+                // falls through to the editor instead of the tree.
+                if is_press {
+                    self.engine.borrow_mut().explorer_has_focus = true;
+                }
                 // The view-actions toolbar row sits above the tree
                 // (`paint_sidebar_panel_rung`'s `PANEL_EXPLORER` arm), so a
                 // press is checked against it first — mirrors
@@ -574,10 +597,10 @@ impl App {
             render::SidebarOwner::ExtPanel(_) => {
                 // `render_content` now paints this panel through
                 // `render::ext_panel_to_tree_view` — the same adapter TUI
-                // uses — not `ext_sidebar_system` (the extension
+                // uses — not `ext_sidebar` (the extension
                 // marketplace), so routing goes through the shared
                 // `render::route_ext_panel_click` router instead, built on
-                // the `Backend::tree_layout` cached at paint time
+                // the `DrawsPrimitives::layout_primitive` cached at paint time
                 // (`Engine::ext_panel_tree_layout`) rather than a
                 // hand-rolled row formula (this backend pitches a tree's
                 // header rows shorter than its item rows — see that cache
@@ -587,7 +610,7 @@ impl App {
                     engine.ext_panel_has_focus = true;
                 }
                 // A view-backed panel painted a `quadraui::Form`, so its
-                // clicks resolve through `FormController` (and dispatch to the
+                // clicks resolve through `ScrolledForm` (and dispatch to the
                 // plugin's `on_event`), not through the tree-row router.
                 let is_view = engine
                     .ext_panel_active
@@ -599,9 +622,24 @@ impl App {
                 // empty panel padding belongs here rather than leaking to the
                 // editor underneath.
                 match event {
+                    // Right-click on a view's row offers the native context
+                    // menu built from whatever commands the view's plugin
+                    // declared with `vimcode.command(name, fn, { context_menu
+                    // = view_name, ... })` — this arm must come before the
+                    // generic `is_view` one below, which would otherwise
+                    // swallow every event (including this one) by routing it
+                    // to `ScrolledForm` first.
+                    UiEvent::MouseDown {
+                        button: quadraui::MouseButton::Right,
+                        ..
+                    } if is_view => {
+                        let name = engine.ext_panel_active.clone().unwrap_or_default();
+                        let (cx, cy) = self.context_menu_anchor_cell(pos.x as f64, pos.y as f64);
+                        engine.open_plugin_view_context_menu(&name, cx, cy);
+                    }
                     // A `ViewBody`-kind view routes through its own
                     // matching primitive's click/scroll resolution instead
-                    // of `FormController` — `render::route_plugin_view_body_
+                    // of `ScrolledForm` — `render::route_plugin_view_body_
                     // event`, shared with the tab-hosted arm below. See the
                     // paint arm (`paint_sidebar_panel_rung`'s `ext:` case)
                     // for the matching kind branch.
@@ -648,8 +686,25 @@ impl App {
                     } => {
                         render::route_ext_panel_click(&mut engine, pos, false);
                     }
-                    // Right-click context menu and mid-drag follow-through aren't wired yet;
-                    // still consumed below so neither leaks through to the editor.
+                    UiEvent::MouseDown {
+                        button: quadraui::MouseButton::Right,
+                        ..
+                    } => {
+                        // Mirrors `route_board_sidebar_event`'s right-click
+                        // arm: resolve the row against the cached layout,
+                        // select it, then let the engine fire
+                        // `panel_context_menu` and build the menu from
+                        // whatever the plugin declares via
+                        // `vimcode.panel.set_context_menu`.
+                        if let Some(flat_idx) = render::ext_panel_right_click_index(&engine, pos) {
+                            engine.ext_panel_selected = flat_idx;
+                            let (cx, cy) =
+                                self.context_menu_anchor_cell(pos.x as f64, pos.y as f64);
+                            engine.open_ext_panel_context_menu(cx, cy);
+                        }
+                    }
+                    // Mid-drag follow-through isn't wired yet; still
+                    // consumed below so it doesn't leak through to the editor.
                     _ => {}
                 }
                 true
@@ -678,7 +733,7 @@ impl App {
     ///
     /// `render_content` paints the title + action-button chrome and stashes its
     /// hit regions in `engine.dap_sidebar_action_hits` in absolute pixel space.
-    /// Everything below the chrome goes to the shared `SidebarSystem` at the body
+    /// Everything below the chrome goes to the shared `Sidebar` at the body
     /// rect it painted into ([`render::dispatch_dap_sidebar_body_event`]).
     pub(crate) fn route_debug_sidebar_event(
         &mut self,
@@ -764,10 +819,7 @@ impl App {
                 ..
             } => {
                 if let Some(card_id) = render::board_right_click_card(&engine, pos) {
-                    let cw = self.cached_char_width.max(1.0);
-                    let lh = self.cached_line_height.max(1.0);
-                    let cx = (pos.x as f64 / cw) as u16;
-                    let cy = (pos.y as f64 / lh) as u16;
+                    let (cx, cy) = self.context_menu_anchor_cell(pos.x as f64, pos.y as f64);
                     engine.open_board_context_menu(card_id, cx, cy);
                 }
             }
@@ -783,7 +835,7 @@ impl App {
     /// can never derive a different layout than the one actually on screen.
     /// The dispatch itself is [`render::route_ai_chat_event`],
     /// which needs a live `Backend` (like [`Self::route_debug_sidebar_event`])
-    /// for `ChatController::handle`'s own layout/hit-test math. Consumes the
+    /// for `Chat::handle`'s own layout/hit-test math. Consumes the
     /// press unconditionally like every other panel arm in
     /// `try_route_sidebar_mouse_event` — a click on empty panel padding still
     /// belongs to this panel, not the editor underneath it.
@@ -808,7 +860,7 @@ impl App {
             // insert buffered text.
             engine.ai_leader_toggle_pending.clear();
             // A press landing on the pinned plan block's band
-            // toggles its collapse state instead of reaching `ChatController`
+            // toggles its collapse state instead of reaching `Chat`
             // — checked first (before the metrics re-apply/`route_ai_chat_
             // event` call below) exactly like `route_board_sidebar_event`'s
             // right-click resolves against its own cached layout ahead of
@@ -990,6 +1042,25 @@ impl App {
             let (_consumed, action) = engine.handle_context_menu_key(&effective_key);
             action
         };
+        self.apply_confirmed_context_menu_action(action, target);
+        self.queue_explorer_draw();
+        self.draw_needed.set(true);
+    }
+
+    /// Apply the action a confirmed context-menu item returned
+    /// (`Engine::context_menu_confirm`), for the explorer-targeted actions
+    /// the engine leaves to the caller (`new_file`, `new_folder`, `rename`,
+    /// `delete`, `open_terminal`, `find_in_folder`, ...) — see
+    /// [`render::apply_explorer_context_action`]. `target` is
+    /// `Engine::context_menu_target_path`, captured *before* confirming,
+    /// since confirming closes the menu. Shared by the keyboard
+    /// (`dispatch_context_menu_key`) and pointer (`apply_context_menu_route`)
+    /// confirm paths so a clicked item does exactly what Enter on it does.
+    pub(crate) fn apply_confirmed_context_menu_action(
+        &mut self,
+        action: Option<String>,
+        target: Option<(std::path::PathBuf, bool)>,
+    ) {
         if let (Some(ref act), Some((ref path, is_dir))) = (action, target) {
             let engine_rc = self.engine.clone();
             // Was the `"open_terminal"` arm of the deleted
@@ -1021,7 +1092,5 @@ impl App {
         if needs_refresh {
             self.refresh_file_tree();
         }
-        self.queue_explorer_draw();
-        self.draw_needed.set(true);
     }
 }

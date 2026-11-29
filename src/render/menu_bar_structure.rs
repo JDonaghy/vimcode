@@ -56,7 +56,7 @@ pub struct DebugToolbarData {
 /// - Pause: `dap_session_active && dap_stopped_thread.is_none()`
 /// - Stop / Restart: `dap_session_active`
 ///
-/// Both backends call this and hand the result to `Backend::draw_toolbar`.
+/// Both backends call this and hand the result to `render::draw_toolbar`.
 pub fn debug_toolbar(engine: &Engine) -> quadraui::Toolbar {
     use crate::core::engine::DEBUG_BUTTON_IDS;
     use crate::icons;
@@ -74,6 +74,7 @@ pub fn debug_toolbar(engine: &Engine) -> quadraui::Toolbar {
             enabled,
             is_active: false,
             tooltip: String::new(),
+            spec: None,
         }
     };
 
@@ -148,7 +149,7 @@ pub fn draw_debug_toolbar(b: &mut dyn quadraui::Backend, engine: &Engine, rect: 
         .debug_button_pressed
         .and_then(Engine::debug_button_id);
     let interaction = quadraui::InteractionState::from_parts(hovered, pressed);
-    let layout = b.draw_toolbar_interactive(rect, &bar, &interaction);
+    let layout = crate::render::draw_toolbar(b, rect, &bar, &interaction);
     engine.debug_toolbar_layout.replace(Some(layout));
 }
 
@@ -157,7 +158,7 @@ pub fn draw_debug_toolbar(b: &mut dyn quadraui::Backend, engine: &Engine, rect: 
 /// backends paint this chrome through `SidebarPanelBody::render_with`
 /// (`tui_main::panels::render_debug_sidebar`, `App::paint_sidebar_panel_rung`'s
 /// `PANEL_DEBUG` arm) instead of slicing two rows off `area` by hand and calling
-/// `Backend::draw_status_bar` on each directly — `StatusBars` reserves one row
+/// `render::draw_status_bar` on each directly — `StatusBars` reserves one row
 /// per bar and paints each through the same rasteriser the old code called
 /// separately for each row, and surfaces its hit regions on
 /// `SidebarPanelBodyLayout::status_bar_hit_regions` in the same absolute space
@@ -293,6 +294,81 @@ pub fn explorer_toolbar_hit_at(engine: &Engine, pos: quadraui::Point) -> Option<
     })
 }
 
+/// Build a plugin panel's title + `toolbar` button-row `StatusBar` pair
+/// (`vimcode.panel.register`'s `toolbar` option) for `paint_sidebar_panel_rung`'s
+/// `ext:` arm. Mirrors `debug_sidebar_status_bars`'s two-bar shape: a title
+/// bar (no click targets) plus a button bar whose segments carry
+/// `action_id`s decoded by [`ext_panel_toolbar_hit_at`].
+///
+/// Unlike the Explorer toolbar's fixed 5-icon array, a plugin's `toolbar` is
+/// variable length, so each button's `action_id` encodes its index directly
+/// via `Engine::ext_toolbar_action_id` rather than indexing a static table.
+pub fn ext_panel_toolbar_status_bars(
+    title: &str,
+    buttons: &[crate::core::plugin::PanelToolbarButton],
+    theme: &Theme,
+) -> (quadraui::StatusBar, quadraui::StatusBar) {
+    let bg = theme.status_bg;
+    let fg = theme.status_fg;
+
+    let title_bar = quadraui::StatusBar {
+        id: quadraui::WidgetId::new("ext_panel:title"),
+        left_segments: vec![quadraui::StatusBarSegment {
+            text: format!("  {title}"),
+            fg,
+            bg,
+            bold: false,
+            action_id: None,
+        }],
+        right_segments: Vec::new(),
+    };
+
+    let toolbar_bar = quadraui::StatusBar {
+        id: quadraui::WidgetId::new("ext_panel:toolbar"),
+        left_segments: buttons
+            .iter()
+            .enumerate()
+            .map(|(idx, button)| {
+                let text = match button.icon {
+                    Some(icon) => format!(" {icon} {} ", button.label),
+                    None => format!(" {} ", button.label),
+                };
+                quadraui::StatusBarSegment {
+                    text,
+                    fg,
+                    bg,
+                    bold: false,
+                    action_id: Some(Engine::ext_toolbar_action_id(idx)),
+                }
+            })
+            .collect(),
+        right_segments: Vec::new(),
+    };
+
+    (title_bar, toolbar_bar)
+}
+
+/// Resolve a press against the active plugin panel's `toolbar` button row,
+/// given `pos` in the same absolute space `SidebarPanelBody::render`
+/// painted the chrome into — mirrors `explorer_toolbar_hit_at`'s contract.
+/// `engine.ext_panel_toolbar_hits` is populated straight from
+/// `SidebarPanelBodyLayout::status_bar_hit_regions` at paint time. Returns
+/// the matched button index, or `None` when `pos` doesn't land on a toolbar
+/// segment (the caller falls through to the panel's own tree-row click
+/// routing in that case).
+pub fn ext_panel_toolbar_hit_at(engine: &Engine, pos: quadraui::Point) -> Option<usize> {
+    let hits = engine.ext_panel_toolbar_hits.borrow();
+    hits.iter().find_map(|(rect, hit)| {
+        if !rect.contains(pos) {
+            return None;
+        }
+        match hit {
+            quadraui::StatusBarHit::Segment(id) => Engine::ext_toolbar_action_index(id),
+            _ => None,
+        }
+    })
+}
+
 /// `action_id` for each inline window-control button drawn by
 /// [`window_controls_status_bar`]. Shared with the GTK click handler so the
 /// two sides can't drift.
@@ -301,7 +377,7 @@ pub const WINDOW_MAXIMIZE_ACTION: &str = "window:maximize";
 pub const WINDOW_CLOSE_ACTION: &str = "window:close";
 
 /// Width, in pixels, of the outer-window resize grip passed to
-/// [`quadraui::AppShell::window_edge`].
+/// [`quadraui::ShellView::window_edge`].
 ///
 /// A few pixels — VS Code/Electron frameless windows use a comparable
 /// margin — is still comfortably grabbable with a mouse, is thinner than one
@@ -356,7 +432,7 @@ pub fn resize_edge_overlaps_change_review_band(edge: quadraui::ResizeEdge) -> bo
 pub fn window_controls_status_bar(theme: &Theme, maximized: bool) -> quadraui::StatusBar {
     let bg = theme.tab_bar_bg;
     // `tab_inactive_fg` — NOT `status_fg` — pairs with `tab_bar_bg` by theme
-    // design (it's what `draw_menu_bar` already uses for the File/Edit/...
+    // design (it's what the menu bar uses for the File/Edit/...
     // labels painted immediately to the left, against this exact background).
     // `status_fg` is paired with `status_bg` (the bottom status line's own
     // background) instead.
@@ -421,6 +497,7 @@ pub fn debug_output_to_text_display(
         has_focus: false,
         title: None,
         show_scrollbar: true,
+        items_window: None,
     }
 }
 
@@ -450,6 +527,7 @@ pub fn bottom_panel_placeholder_to_text_display(
         has_focus: false,
         title: None,
         show_scrollbar: false,
+        items_window: None,
     }
 }
 
@@ -501,6 +579,7 @@ mod tests {
                 ToolbarButton::Label { .. } => {
                     panic!("unexpected Label variant in debug toolbar");
                 }
+                other => panic!("unexpected ToolbarButton variant in debug toolbar: {other:?}"),
             }
         }
         assert_eq!(action_idx, 7, "expected 7 action buttons");
@@ -593,8 +672,9 @@ mod tests {
 
         let engine = engine_with_dap(true, Some(1u64));
         let bar = debug_toolbar(&engine);
-        let area = ratatui::layout::Rect::new(0, 0, 80, 1);
-        let layout = quadraui::tui::tui_toolbar_layout(&bar, area);
+        let area = quadraui::Rect::new(0.0, 0.0, 80.0, 1.0);
+        let cells = quadraui::LayoutCtx::new(1.0, 1.0, false);
+        let layout = quadraui::Primitive::layout(&bar, &cells, area).layout;
 
         // Hit-test each visible_item that is clickable and assert that it
         // resolves back to its expected DEBUG_BUTTON_IDS entry.
@@ -615,6 +695,7 @@ mod tests {
                         item.bounds
                     );
                 }
+                other => panic!("clickable item hit_test returned {other:?}"),
             }
         }
     }
@@ -626,8 +707,9 @@ mod tests {
         // No session → all buttons disabled.
         let engine = engine_with_dap(false, None);
         let bar = debug_toolbar(&engine);
-        let area = ratatui::layout::Rect::new(0, 0, 80, 1);
-        let layout = quadraui::tui::tui_toolbar_layout(&bar, area);
+        let area = quadraui::Rect::new(0.0, 0.0, 80.0, 1.0);
+        let cells = quadraui::LayoutCtx::new(1.0, 1.0, false);
+        let layout = quadraui::Primitive::layout(&bar, &cells, area).layout;
 
         // Every visible_item must be not clickable and hit_test must return Empty.
         for item in &layout.visible_items {
@@ -716,6 +798,7 @@ mod tests {
             input_active: false,
             help_open: false,
             help_bindings: vec![],
+            toolbar: vec![],
         };
 
         let theme = Theme::onedark();
@@ -770,6 +853,7 @@ mod tests {
             input_active: false,
             help_open: false,
             help_bindings: vec![],
+            toolbar: vec![],
         };
         let tv = ext_panel_to_tree_view(&panel, &Theme::onedark());
         assert_eq!(tv.selected_path, None);
@@ -1018,7 +1102,7 @@ mod tests {
     ///
     /// Note: as of the pending quadraui hook, `render::build_activity_bar`
     /// itself has no production caller — `App` renders through
-    /// `quadraui::compose::app_shell::AppShell::build_activity_bar` instead,
+    /// `quadraui::compose::app_shell::ShellView::build_activity_bar` instead,
     /// which hardcodes `active_accent: None`. This test pins the adapter's own
     /// field-mapping correctness so it's ready the moment such a hook lands and
     /// this function (or its theme field) is wired back in; it does not claim

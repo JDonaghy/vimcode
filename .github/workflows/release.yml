@@ -117,7 +117,7 @@ jobs:
         ## Status: use the TUI
 
         - **TUI (`vcd`) is the recommended way to use VimCode.** Usable on **Linux** and **macOS**. **Windows:** usable, with known rough edges (for example, the minimap viewport thumb is not visible in Windows Terminal, #1828).
-        - **GUI builds (`vimcode`) are not ready for use on any platform.** GUI artifacts are attached **for testing only**: GTK4 on Linux and macOS, and (new) the native Windows and native macOS GUIs.
+        - **GUI builds (`vimcode`) are not ready for use on any platform.** GUI artifacts are attached **for testing only**: GTK4 on Linux, native AppKit on macOS, and native Win32 on Windows.
 
         PREAMBLE
         cat "${RUNNER_TEMP}/changelog-section.md" >> "${RUNNER_TEMP}/release-body.md"
@@ -167,9 +167,11 @@ jobs:
         ./vcd
         ```
 
-        **GUI — testing only, not ready for use**
-        - **Native (AppKit, recommended):** `brew tap JDonaghy/vimcode && brew install vimcode` (then `ln -sf $(brew --prefix)/opt/vimcode/VimCode.app /Applications/VimCode.app` for Spotlight/Dock), or download `vimcode-macos-native-arm64.tar.gz`, extract and drag `VimCode.app` to `/Applications`. Ad-hoc signed — if macOS blocks it: `xattr -dr com.apple.quarantine VimCode.app`. No dependencies.
-        - **GTK4:** download `vimcode-macos-arm64.tar.gz`; requires GTK4 via Homebrew (`brew install gtk4`).
+        **GUI (native AppKit) — testing only, not ready for use**
+
+        `brew tap JDonaghy/vimcode && brew install vimcode` (then `ln -sf $(brew --prefix)/opt/vimcode/VimCode.app /Applications/VimCode.app` for Spotlight/Dock), or download `vimcode-macos-native-arm64.tar.gz`, extract and drag `VimCode.app` to `/Applications`. Ad-hoc signed — if macOS blocks it: `xattr -dr com.apple.quarantine VimCode.app`. No dependencies. Known rough edges: some activity-bar icons can paint as `?` boxes and text rendering is not yet crisp (#1824).
+
+        The macOS GTK4 build is no longer published; the native build above replaces it.
 
         ### Windows
 
@@ -181,7 +183,7 @@ jobs:
         Or rename to `vcd.exe` for convenience. Works in Windows Terminal, PowerShell, and cmd.exe.
 
         **GUI — testing only, not ready for use**
-        Download `vimcode-windows-x86_64.exe` (native Win32 + Direct2D, no installer) and run it. Known rough edges: activity-bar icons can render as letters if your settings have `"use_nerd_fonts": false` (#1855), and the tab-bar toolbar is clipped at the right edge (#1696).
+        Download `vimcode-windows-x86_64.exe` (native Win32 + Direct2D, no installer) and run it. Known rough edges: activity-bar icons render as letters unless `settings.json` sets `"use_nerd_fonts": true` (#1855), and the tab-bar toolbar is clipped at the right edge (#1696).
 
         <!-- Flatpak install section lives in git history (pre-v0.11.0
              revisions of this file). Restore it when RELEASE_FLATPAK is
@@ -193,6 +195,10 @@ jobs:
       uses: softprops/action-gh-release@v2
       with:
         tag_name: v${{ env.VERSION }}
+        # The commit this run built. Without it the action creates a missing
+        # tag at the repo's default branch (develop), not at main's merge
+        # commit -- v0.15.2's tag landed on a commit still versioned 0.15.1.
+        target_commitish: ${{ github.sha }}
         name: "VimCode v${{ env.VERSION }}"
         body_path: ${{ env.RELEASE_BODY_PATH }}
         prerelease: false
@@ -204,7 +210,7 @@ jobs:
 
   # ── macOS Apple Silicon ──────────────────────────────────────────────────────
   build-macos:
-    name: Build macOS ARM64 binaries
+    name: Build macOS ARM64 binaries (TUI + native AppKit GUI)
     runs-on: macos-latest     # Apple Silicon (M1+)
     # Opt-in: set repo variable RELEASE_MACOS=true to ship macOS artifacts.
     # Unset (the default, and the state for v0.11.0) skips this job.
@@ -216,9 +222,6 @@ jobs:
 
     steps:
     - uses: actions/checkout@v4
-
-    - name: Install GTK4 and build dependencies
-      run: brew install gtk4 pkg-config
 
     - name: Install Rust toolchain
       uses: dtolnay/rust-toolchain@master
@@ -242,21 +245,17 @@ jobs:
         key: macos-arm64-release-target-${{ hashFiles('**/Cargo.lock') }}
         restore-keys: macos-arm64-release-target-
 
+    # No GTK build: the native AppKit `vimcode` is the macOS GUI.
     - name: Build release binaries
       run: |
-        cargo build --release --bin vimcode
         cargo build --release --bin vcd --no-default-features
-        # Native AppKit GUI (testing only). Separate target dir so it
-        # doesn't overwrite the GTK `vimcode` binary above.
-        cargo build --release --bin vimcode --no-default-features --features macos --target-dir target-native
+        cargo build --release --bin vimcode --no-default-features --features macos
 
     - name: Strip and ad-hoc codesign
       run: |
-        strip target/release/vimcode
         strip target/release/vcd
-        codesign --sign - --force target/release/vimcode
         codesign --sign - --force target/release/vcd
-        strip target-native/release/vimcode
+        strip target/release/vimcode
 
     - name: Build native macOS .app bundle
       env:
@@ -264,7 +263,7 @@ jobs:
       run: |
         APP="VimCode.app"
         mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-        cp target-native/release/vimcode "$APP/Contents/MacOS/VimCode"
+        cp target/release/vimcode "$APP/Contents/MacOS/VimCode"
 
         # Convert PNG icon to .icns
         ICONSET=$(mktemp -d)/VimCode.iconset
@@ -316,7 +315,6 @@ jobs:
 
     - name: Package as tarballs
       run: |
-        tar czf vimcode-macos-arm64.tar.gz -C target/release vimcode
         tar czf vcd-macos-arm64.tar.gz -C target/release vcd
         tar czf vimcode-macos-native-arm64.tar.gz VimCode.app
 
@@ -325,7 +323,6 @@ jobs:
       with:
         tag_name: v${{ needs.build-and-release.outputs.version }}
         files: |
-          vimcode-macos-arm64.tar.gz
           vcd-macos-arm64.tar.gz
           vimcode-macos-native-arm64.tar.gz
 

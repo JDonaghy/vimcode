@@ -391,34 +391,62 @@ impl Engine {
                             .file_name()
                             .map(|n| n.to_string_lossy().to_string())
                             .unwrap_or_default();
-                        let is_dir = path.is_dir();
-                        let item_type = if is_dir { "folder" } else { "file" };
                         if !path.exists() {
                             self.message = format!("'{}' does not exist", name);
                         } else {
-                            let result = if is_dir {
-                                std::fs::remove_dir_all(&path)
-                            } else {
-                                std::fs::remove_file(&path)
-                            };
-                            match result {
-                                Ok(()) => {
-                                    self.message = format!("Deleted {}: '{}'", item_type, name);
-                                    // If deleted file was open, close its buffer
-                                    if !is_dir {
-                                        let path_str = path.to_string_lossy();
-                                        if let Some(buffer_id) =
-                                            self.buffer_manager.find_by_path(&path_str)
-                                        {
-                                            let _ = self.delete_buffer(buffer_id, true);
-                                        }
+                            let is_dir = path.is_dir();
+                            // Close every open buffer under `path` *before*
+                            // queuing the trash move, so none is left
+                            // pointing at a path that's about to vanish.
+                            // `confirm_delete_file` already listed any dirty
+                            // ones in the dialog the user just confirmed, so
+                            // `force: true` here is safe.
+                            let affected: Vec<BufferId> = self
+                                .buffer_manager
+                                .list()
+                                .into_iter()
+                                .filter(|&id| {
+                                    self.buffer_manager
+                                        .get(id)
+                                        .and_then(|s| s.file_path.as_ref())
+                                        .is_some_and(|p| {
+                                            if is_dir {
+                                                p.starts_with(&path)
+                                            } else {
+                                                p == &path
+                                            }
+                                        })
+                                })
+                                .collect();
+                            // If every remaining buffer is under `path`,
+                            // deleting them all would leave `BufferManager`
+                            // empty while windows still exist --
+                            // `active_buffer_state()` and friends unwrap the
+                            // active window's buffer, so that panics on the
+                            // next paint. Create a fresh scratch buffer and
+                            // re-point any window showing one of the
+                            // about-to-vanish buffers at it first, exactly
+                            // like a session restore clears its initial
+                            // scratch buffer only once real content exists.
+                            if affected.len() >= self.buffer_manager.list().len() {
+                                let scratch_id = self.buffer_manager.create();
+                                let affected_set: std::collections::HashSet<BufferId> =
+                                    affected.iter().copied().collect();
+                                for window in self.windows.values_mut() {
+                                    if affected_set.contains(&window.buffer_id) {
+                                        window.buffer_id = scratch_id;
+                                        window.view = View::new();
                                     }
-                                    self.explorer_needs_refresh = true;
-                                }
-                                Err(e) => {
-                                    self.message = format!("Error deleting: {}", e);
                                 }
                             }
+                            for buffer_id in affected {
+                                let _ = self.delete_buffer(buffer_id, true);
+                            }
+                            // The actual filesystem move needs the
+                            // runner-owned `backend`'s `PlatformServices` —
+                            // see `PendingPlatformAction`'s doc.
+                            self.pending_platform_actions
+                                .push(PendingPlatformAction::MoveToTrash { path, is_dir });
                         }
                     }
                 } else {
@@ -592,6 +620,16 @@ impl Engine {
             },
             "file_changed" => {
                 self.handle_file_watcher_action(action);
+                EngineAction::None
+            }
+            "crash_report" => {
+                if action == "report" {
+                    if let Some(report) = self.pending_crash_report.take() {
+                        self.open_url(&crate::core::swap::crash_report_issue_url(&report));
+                    }
+                } else {
+                    self.pending_crash_report = None;
+                }
                 EngineAction::None
             }
             "acp_permission" => {
@@ -815,6 +853,44 @@ impl Engine {
         self.swap_scan_stale();
     }
 
+    /// If the previous run left a crash log, show a dialog offering to file
+    /// it as a GitHub issue. Called once from `Engine::startup_inner` — see
+    /// that function's `offer_crash_report_if_pending` call for why it's
+    /// gated on `load_ambient_state` the same way `plugin_init`/
+    /// `ext_refresh_quiet` are.
+    ///
+    /// `swap_check_all_buffers`/`swap_scan_stale` (run earlier in the same
+    /// startup, via `restore_session_files`) already recovered any unsaved
+    /// buffer content into swap files, so this dialog is purely about
+    /// reporting the crash itself — it does not touch swap recovery state.
+    pub fn offer_crash_report_if_pending(&mut self) {
+        let Some(report) = crate::core::swap::take_crash_report() else {
+            return;
+        };
+        self.pending_crash_report = Some(report);
+        self.show_dialog(
+            "crash_report",
+            "VimCode Crashed Last Time",
+            vec![
+                "VimCode didn't exit cleanly on its last run.".to_string(),
+                "Any unsaved changes were recovered from swap files.".to_string(),
+                "Report this crash on GitHub?".to_string(),
+            ],
+            vec![
+                DialogButton {
+                    label: "Report on GitHub".to_string(),
+                    hotkey: 'r',
+                    action: "report".to_string(),
+                },
+                DialogButton {
+                    label: "Dismiss".to_string(),
+                    hotkey: 'd',
+                    action: "dismiss".to_string(),
+                },
+            ],
+        );
+    }
+
     /// Re-check open buffers for stale swaps after a recovery dialog is dismissed.
     /// Unlike `swap_check_all_buffers`, this does NOT scan for orphaned swaps.
     pub(crate) fn swap_recheck_open_buffers(&mut self) {
@@ -856,9 +932,57 @@ impl Engine {
             }
             // The file from this stale swap isn't open — open it and offer recovery.
             if !header.file_path.exists() {
-                // Original file was deleted — clean up the orphaned swap.
-                crate::core::swap::delete_swap(&swap_path);
-                continue;
+                // Original file is gone — the swap is the only remaining
+                // copy of its last saved content. Open an empty buffer at
+                // the missing path and offer the same Recover/Delete/Abort
+                // choice `swap_check_on_open` offers when the file still
+                // exists, instead of silently discarding that content.
+                let Some((_, content)) = crate::core::swap::read_swap(&swap_path) else {
+                    // Malformed swap file — nothing left to recover.
+                    crate::core::swap::delete_swap(&swap_path);
+                    continue;
+                };
+                self.open_file_in_tab(&header.file_path);
+                let buffer_id = self.active_buffer_id();
+                let fname = header
+                    .file_path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string();
+                self.pending_swap_recovery = Some(SwapRecovery {
+                    swap_path: swap_path.clone(),
+                    recovered_content: content,
+                    buffer_id,
+                    orphan: true,
+                });
+                self.show_dialog(
+                    "swap_recovery",
+                    "Swap File Found",
+                    vec![
+                        format!("\"{}\" no longer exists on disk,", fname),
+                        "but a swap file with its last saved content was found.".to_string(),
+                        format!("Original PID: {} (no longer running)", header.pid),
+                    ],
+                    vec![
+                        DialogButton {
+                            label: "Recover".into(),
+                            hotkey: 'r',
+                            action: "recover".into(),
+                        },
+                        DialogButton {
+                            label: "Delete swap".into(),
+                            hotkey: 'd',
+                            action: "delete".into(),
+                        },
+                        DialogButton {
+                            label: "Abort".into(),
+                            hotkey: 'a',
+                            action: "abort".into(),
+                        },
+                    ],
+                );
+                return;
             }
             // Open the file in a new tab.  `open_file_in_tab` calls
             // `swap_check_on_open` internally, which will detect the
@@ -2531,6 +2655,230 @@ mod diagnostics_json_for_line_tests {
              ({via_dotdot:?}); json: {json:?}"
         );
         assert_eq!(arr[0]["message"], "non-canonical code-action diagnostic");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod swap_scan_stale_orphan_tests {
+    use super::*;
+    use std::io::Write as _;
+
+    /// An orphaned swap — the swap file exists but its original file no
+    /// longer does, e.g. a restart after the containing folder was
+    /// deleted — must offer recovery into a new buffer at the missing
+    /// path, never be silently discarded.
+    ///
+    /// **Verified RED against unfixed `develop`:** before this fix,
+    /// `swap_scan_stale`'s `!header.file_path.exists()` branch called
+    /// `crate::core::swap::delete_swap` and `continue`d with no dialog at
+    /// all — `pending_swap_recovery` stayed `None` and the swap file (the
+    /// only remaining copy of the content) was gone before this assertion
+    /// could even run.
+    #[test]
+    fn orphaned_swap_offers_recovery_instead_of_silent_delete() {
+        let home = std::env::temp_dir().join(format!(
+            "vimcode_test_orphan_swap_recovery_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let _guard = crate::core::paths::set_test_home(&home);
+
+        let missing_file = home.join("deleted_project").join("gone.txt");
+        let swap_path = crate::core::swap::swap_path_for(&missing_file);
+        std::fs::create_dir_all(swap_path.parent().unwrap()).unwrap();
+
+        // Write the swap file directly — `crate::core::swap::write_swap`
+        // is a no-op under `cfg(test)`, same reasoning as
+        // `swap::tests::test_swap_roundtrip`.
+        let mut f = std::fs::File::create(&swap_path).unwrap();
+        writeln!(f, "VIMCODE_SWAP_V1").unwrap();
+        writeln!(f, "path: {}", missing_file.display()).unwrap();
+        writeln!(f, "pid: 999999999").unwrap(); // a definitely-dead PID
+        writeln!(f, "modified: 2026-01-01T00:00:00Z").unwrap();
+        writeln!(f, "---").unwrap();
+        f.write_all(b"recovered content\n").unwrap();
+        drop(f);
+
+        let mut e = Engine::new_for_test();
+        e.settings.swap_file = true;
+        e.swap_scan_stale();
+
+        assert!(
+            e.pending_swap_recovery.is_some(),
+            "an orphaned swap (original file missing) must open a \
+             recovery dialog, not be silently discarded"
+        );
+        assert!(
+            swap_path.exists(),
+            "the swap file itself must not be deleted before the user \
+             chooses Recover/Delete/Abort"
+        );
+        let dlg = e.dialog.as_ref().expect("recovery dialog must be shown");
+        assert_eq!(dlg.tag, "swap_recovery");
+        assert!(
+            dlg.body.iter().any(|l| l.contains("gone.txt")),
+            "dialog must name the missing file; body: {:?}",
+            dlg.body
+        );
+
+        let recovery = e.pending_swap_recovery.as_ref().unwrap();
+        assert_eq!(recovery.recovered_content, "recovered content\n");
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Choosing "Recover" on an orphaned swap must populate the new
+    /// buffer with the swap's content and mark it dirty, so the user can
+    /// save it back to the path it was recovered from.
+    #[test]
+    fn recovering_an_orphaned_swap_populates_the_new_buffer() {
+        let home = std::env::temp_dir().join(format!(
+            "vimcode_test_orphan_swap_recover_action_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let _guard = crate::core::paths::set_test_home(&home);
+
+        let missing_file = home.join("recovered.txt");
+        let swap_path = crate::core::swap::swap_path_for(&missing_file);
+        std::fs::create_dir_all(swap_path.parent().unwrap()).unwrap();
+
+        let mut f = std::fs::File::create(&swap_path).unwrap();
+        writeln!(f, "VIMCODE_SWAP_V1").unwrap();
+        writeln!(f, "path: {}", missing_file.display()).unwrap();
+        writeln!(f, "pid: 999999999").unwrap();
+        writeln!(f, "modified: 2026-01-01T00:00:00Z").unwrap();
+        writeln!(f, "---").unwrap();
+        f.write_all(b"the last saved content\n").unwrap();
+        drop(f);
+
+        let mut e = Engine::new_for_test();
+        e.settings.swap_file = true;
+        e.swap_scan_stale();
+        assert!(e.pending_swap_recovery.is_some());
+
+        let result = e.process_swap_dialog_action("recover");
+        assert!(matches!(result, EngineAction::None));
+        assert!(e.pending_swap_recovery.is_none());
+
+        let buffer_id = e.active_buffer_id();
+        let state = e.buffer_manager.get(buffer_id).unwrap();
+        assert_eq!(state.buffer.to_string(), "the last saved content\n");
+        assert!(
+            state.dirty,
+            "a recovered buffer must be marked dirty so the user is \
+             prompted to save it back to the missing path"
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Abort/cancel on an orphaned swap's recovery dialog must leave the
+    /// swap file on disk — it is the only remaining copy of the file's
+    /// last saved content, so a reflexive Escape (which maps straight to
+    /// `"cancel"`) must not be able to discard it. This is the same
+    /// "Abort" semantics Vim itself gives an orphaned swap.
+    #[test]
+    fn aborting_an_orphaned_swap_recovery_keeps_the_swap_file() {
+        let home = std::env::temp_dir().join(format!(
+            "vimcode_test_orphan_swap_abort_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let _guard = crate::core::paths::set_test_home(&home);
+
+        let missing_file = home.join("deleted_project").join("gone.txt");
+        let swap_path = crate::core::swap::swap_path_for(&missing_file);
+        std::fs::create_dir_all(swap_path.parent().unwrap()).unwrap();
+
+        let mut f = std::fs::File::create(&swap_path).unwrap();
+        writeln!(f, "VIMCODE_SWAP_V1").unwrap();
+        writeln!(f, "path: {}", missing_file.display()).unwrap();
+        writeln!(f, "pid: 999999999").unwrap();
+        writeln!(f, "modified: 2026-01-01T00:00:00Z").unwrap();
+        writeln!(f, "---").unwrap();
+        f.write_all(b"recovered content\n").unwrap();
+        drop(f);
+
+        let mut e = Engine::new_for_test();
+        e.settings.swap_file = true;
+        e.swap_scan_stale();
+        assert!(e.pending_swap_recovery.is_some());
+
+        let result = e.process_swap_dialog_action("abort");
+        assert!(matches!(result, EngineAction::None));
+        assert!(
+            e.pending_swap_recovery.is_none(),
+            "the dialog must still be dismissed"
+        );
+        assert!(
+            swap_path.exists(),
+            "Abort on an orphaned swap must leave the swap file on disk \
+             instead of deleting the only remaining copy of its content"
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}
+
+#[cfg(test)]
+mod confirm_delete_folder_buffer_guard_tests {
+    use super::*;
+
+    /// Deleting a folder that holds the *only* open buffer must not leave
+    /// `BufferManager` empty — `active_buffer_state()` and friends unwrap
+    /// the active window's buffer, so an empty manager panics on the very
+    /// next paint. This is exactly the state a restored session is in
+    /// once `restore_session`/`restore_session_from_tree` drop the
+    /// startup scratch buffer in favor of the one real file that was open.
+    #[test]
+    fn deleting_folder_with_only_open_buffer_leaves_a_usable_buffer() {
+        let dir = std::env::temp_dir().join(format!(
+            "vimcode_test_2207_delete_only_buffer_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let inner = dir.join("note.txt");
+        std::fs::write(&inner, "hello\n").unwrap();
+
+        let mut e = Engine::new_for_test();
+        let scratch_id = e.active_buffer_id();
+        e.open_file_in_tab(&inner);
+        // Simulate a restored session, which has already dropped its
+        // startup scratch buffer once the real file was open -- leaving
+        // exactly one buffer, shown in one window, before the delete.
+        let _ = e.delete_buffer(scratch_id, true);
+        assert_eq!(
+            e.buffer_manager.list().len(),
+            1,
+            "test setup sanity: exactly one buffer must be open"
+        );
+
+        e.pending_delete = Some(dir.clone());
+        let result = e.process_dialog_result("confirm_delete", "delete", None);
+        assert!(matches!(result, EngineAction::None));
+
+        assert!(
+            !e.buffer_manager.list().is_empty(),
+            "deleting the folder holding the only open buffer must leave \
+             a fresh buffer behind, never an empty BufferManager"
+        );
+        // Every window must reference a buffer that still exists --
+        // otherwise the very next paint unwraps a dangling id and panics.
+        for window in e.windows.values() {
+            assert!(
+                e.buffer_manager.get(window.buffer_id).is_some(),
+                "window {:?} still points at a deleted buffer",
+                window.buffer_id
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

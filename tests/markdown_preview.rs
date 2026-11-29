@@ -195,6 +195,9 @@ fn extension_readme_opens_in_own_tab() {
     let _ = std::fs::remove_dir_all(&home_dir);
     std::fs::create_dir_all(&home_dir).expect("create throwaway home dir");
     let _home_guard = EnvVarGuard::set("HOME", home_dir.as_os_str());
+    // Windows resolves the config dir from %APPDATA% instead of $HOME.
+    let appdata = home_dir.join(".config");
+    let _appdata_guard = EnvVarGuard::set("APPDATA", appdata.as_os_str());
 
     let mut e = engine_with("");
     // Simulate having an installed extension with a README on disk.

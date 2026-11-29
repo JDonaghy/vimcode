@@ -182,12 +182,16 @@ impl Engine {
         self.explorer_tree.borrow_mut().scroll_by(delta, viewport);
     }
 
-    /// Handle a TreeController event originating from a mouse click.
-    /// Single-click toggles dirs / previews files; double-click opens.
+    /// Handle a tree event originating from a mouse press.
+    /// A left click toggles dirs / previews files; a double-click opens.
     /// Returns `true` if the event was consumed.
-    pub fn handle_explorer_mouse_event(&mut self, event: quadraui::TreeControllerEvent) -> bool {
+    pub fn handle_explorer_mouse_event(&mut self, event: quadraui::TreeEvent) -> bool {
         match event {
-            quadraui::TreeControllerEvent::RowSelected { ref path } => {
+            quadraui::TreeEvent::RowClicked {
+                ref path,
+                button: quadraui::MouseButton::Left,
+                ..
+            } => {
                 let idx = path[0] as usize;
                 if idx < self.explorer_rows.len() {
                     if self.explorer_rows[idx].is_dir {
@@ -203,9 +207,10 @@ impl Engine {
         }
     }
 
-    pub fn dispatch_explorer_tree_event(&mut self, event: quadraui::TreeControllerEvent) -> bool {
+    pub fn dispatch_explorer_tree_event(&mut self, event: quadraui::TreeEvent) -> bool {
+        use quadraui::TreeEvent;
         match event {
-            quadraui::TreeControllerEvent::RowActivated { ref path } => {
+            TreeEvent::RowDoubleClicked { ref path } | TreeEvent::RowActivated { ref path } => {
                 let idx = path[0] as usize;
                 if idx < self.explorer_rows.len() {
                     if self.explorer_rows[idx].is_dir {
@@ -218,45 +223,29 @@ impl Engine {
                 }
                 true
             }
-            // A chevron-zone click resolves to
-            // `RowToggleExpand`, a distinct variant from the `RowActivated`
-            // a label-zone double-click (or Enter) produces. Before this
-            // arm existed, `RowToggleExpand` fell through the catch-all
-            // below and was silently swallowed — reported as consumed with
-            // no effect — so the chevron needed a second click to fold
-            // through `DoubleClickDetector` into a `RowActivated` it *did*
-            // handle. `explorer_toggle_dir` already flips expanded ->
-            // collapsed and back, so one click here toggles either
-            // direction, matching the label's one-click arity both ways.
-            quadraui::TreeControllerEvent::RowToggleExpand { ref path } => {
+            // A chevron-zone click resolves to `RowToggleExpand`, a distinct
+            // event from the `RowDoubleClicked` a label-zone double-click
+            // produces. `explorer_toggle_dir` flips expanded -> collapsed and
+            // back, so one click here toggles either direction, matching the
+            // label's one-click arity both ways.
+            TreeEvent::RowToggleExpand { ref path } => {
                 let idx = path[0] as usize;
                 if idx < self.explorer_rows.len() && self.explorer_rows[idx].is_dir {
                     self.explorer_toggle_dir(idx);
                 }
                 true
             }
-            quadraui::TreeControllerEvent::EditConfirmed {
-                ref path,
-                ref new_text,
-            } => {
-                self.handle_explorer_edit_confirmed(path, new_text);
+            TreeEvent::RowRenameCommitted { ref path, ref text } => {
+                self.handle_explorer_edit_confirmed(path, text);
                 true
             }
-            quadraui::TreeControllerEvent::EditCancelled { .. } => {
+            TreeEvent::RowRenameCancelled { .. } => {
                 self.handle_explorer_edit_cancelled();
                 true
             }
-            quadraui::TreeControllerEvent::RowSelected { .. } => true,
-            quadraui::TreeControllerEvent::Ignored => false,
-            // Each `TreeControllerEvent` variant is enumerated explicitly rather than
-            // caught by a `_ => true` catch-all. These are all legitimate no-ops today
-            // (scrollbar interaction, drag/hover, keystroke, context menu), but naming
-            // them means a new quadraui variant becomes a compile error here, not a
-            // silent swallow.
-            quadraui::TreeControllerEvent::ScrollChanged
-            | quadraui::TreeControllerEvent::Consumed
-            | quadraui::TreeControllerEvent::EditChanged { .. }
-            | quadraui::TreeControllerEvent::ContextMenuRequested { .. } => true,
+            // Selection, scroll, rename keystrokes, other buttons and context
+            // menus: the tree host has already stored what they changed.
+            _ => true,
         }
     }
 
@@ -276,17 +265,18 @@ impl Engine {
                     Ok(_) => self.message = format!("Created folder: {}", new_text),
                     Err(e) => self.message = format!("Error creating folder: {}", e),
                 }
+            } else if let Err(e) = target
+                .parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|_| std::fs::File::create(&target).map(|_| ()))
+            {
+                self.message = format!("Error creating file: {}", e);
             } else {
-                match std::fs::File::create(&target) {
-                    Ok(_) => {
-                        self.message = format!("Created: {}", new_text);
-                        self.explorer_rebuild_rows();
-                        self.open_file_in_tab(&target);
-                        self.explorer_has_focus = false;
-                        return;
-                    }
-                    Err(e) => self.message = format!("Error creating file: {}", e),
-                }
+                self.message = format!("Created: {}", new_text);
+                self.explorer_rebuild_rows();
+                self.open_file_in_tab(&target);
+                self.explorer_has_focus = false;
+                return;
             }
             self.explorer_rebuild_rows();
         } else {
@@ -314,8 +304,9 @@ impl Engine {
         ctrl: bool,
     ) -> ExplorerKeyResult {
         if self.explorer_tree.borrow().is_editing() {
-            let event = self.dispatch_explorer_edit_key(key_name, chr, ctrl);
-            self.dispatch_explorer_tree_event(event);
+            if let Some(event) = self.dispatch_explorer_edit_key(key_name, chr, ctrl) {
+                self.dispatch_explorer_tree_event(event);
+            }
             return ExplorerKeyResult::Consumed;
         }
 
@@ -344,13 +335,15 @@ impl Engine {
                 ExplorerKeyResult::Consumed
             }
             "Home" => {
-                self.explorer_tree.borrow_mut().jump_to_edge(true, viewport);
+                self.explorer_tree
+                    .borrow_mut()
+                    .move_selection_to_edge(quadraui::Edge::Start, viewport);
                 ExplorerKeyResult::Consumed
             }
             "End" => {
                 self.explorer_tree
                     .borrow_mut()
-                    .jump_to_edge(false, viewport);
+                    .move_selection_to_edge(quadraui::Edge::End, viewport);
                 ExplorerKeyResult::Consumed
             }
             "Page_Up" | "PageUp" => {
@@ -398,7 +391,7 @@ impl Engine {
         key_name: &str,
         chr: Option<char>,
         ctrl: bool,
-    ) -> quadraui::TreeControllerEvent {
+    ) -> Option<quadraui::TreeEvent> {
         use quadraui::{Key, Modifiers, NamedKey};
 
         let modifiers = Modifiers {
@@ -407,74 +400,29 @@ impl Engine {
             alt: false,
             cmd: false,
         };
-
-        match key_name {
-            "Return" | "KP_Enter" => {
-                let key = Key::Named(NamedKey::Enter);
-                self.explorer_tree
-                    .borrow_mut()
-                    .handle_edit_key_via(&key, &modifiers)
-            }
-            "Escape" => {
-                let key = Key::Named(NamedKey::Escape);
-                self.explorer_tree
-                    .borrow_mut()
-                    .handle_edit_key_via(&key, &modifiers)
-            }
-            "BackSpace" => {
-                let key = Key::Named(NamedKey::Backspace);
-                self.explorer_tree
-                    .borrow_mut()
-                    .handle_edit_key_via(&key, &modifiers)
-            }
-            "Delete" => {
-                let key = Key::Named(NamedKey::Delete);
-                self.explorer_tree
-                    .borrow_mut()
-                    .handle_edit_key_via(&key, &modifiers)
-            }
-            "Left" => {
-                let key = Key::Named(NamedKey::Left);
-                self.explorer_tree
-                    .borrow_mut()
-                    .handle_edit_key_via(&key, &modifiers)
-            }
-            "Right" => {
-                let key = Key::Named(NamedKey::Right);
-                self.explorer_tree
-                    .borrow_mut()
-                    .handle_edit_key_via(&key, &modifiers)
-            }
-            "Home" => {
-                let key = Key::Named(NamedKey::Home);
-                self.explorer_tree
-                    .borrow_mut()
-                    .handle_edit_key_via(&key, &modifiers)
-            }
-            "End" => {
-                let key = Key::Named(NamedKey::End);
-                self.explorer_tree
-                    .borrow_mut()
-                    .handle_edit_key_via(&key, &modifiers)
-            }
-            _ => {
-                if ctrl {
-                    if let Some(c) = chr {
-                        let key = Key::Char(c);
-                        return self
-                            .explorer_tree
-                            .borrow_mut()
-                            .handle_edit_key_via(&key, &modifiers);
-                    }
-                }
-                if let Some(c) = chr {
-                    if !c.is_control() {
-                        return self.explorer_tree.borrow_mut().edit_insert_char_via(c);
-                    }
-                }
-                quadraui::TreeControllerEvent::Consumed
-            }
+        let named = match key_name {
+            "Return" | "KP_Enter" => Some(NamedKey::Enter),
+            "Escape" => Some(NamedKey::Escape),
+            "BackSpace" => Some(NamedKey::Backspace),
+            "Delete" => Some(NamedKey::Delete),
+            "Left" => Some(NamedKey::Left),
+            "Right" => Some(NamedKey::Right),
+            "Home" => Some(NamedKey::Home),
+            "End" => Some(NamedKey::End),
+            _ => None,
+        };
+        let mut tree = self.explorer_tree.borrow_mut();
+        if let Some(named) = named {
+            return tree.rename_key(&Key::Named(named), modifiers);
         }
+        let c = chr?;
+        if ctrl {
+            return tree.rename_key(&Key::Char(c), modifiers);
+        }
+        if c.is_control() {
+            return None;
+        }
+        tree.rename_insert(&c.to_string())
     }
 
     fn explorer_collapse_or_parent(&mut self) -> ExplorerKeyResult {
@@ -559,6 +507,15 @@ impl Engine {
                     None,
                     Some(placeholder.to_string()),
                 );
+                drop(tree);
+                // Starting the inline edit must grant engine-level explorer
+                // focus regardless of what had focus a moment before — on
+                // TUI, `route_focus_key` gates every panel arm (including
+                // `Explorer`) on `sidebar_band_focused`, and a prior click
+                // into the editor (`src/app/mouse_tabs.rs`'s
+                // `clear_sidebar_focus`) can leave this flag stale-false
+                // even while the explorer tree is visibly mid-edit.
+                self.explorer_has_focus = true;
             }
             ExplorerAction::Delete => {
                 if idx < self.explorer_rows.len() {
@@ -578,6 +535,9 @@ impl Engine {
                         Some(0),
                         None,
                     );
+                    // Same stale-focus hazard as the `NewFile`/`NewFolder`
+                    // arm above — see its comment.
+                    self.explorer_has_focus = true;
                 }
             }
             ExplorerAction::MoveFile => {
@@ -1177,6 +1137,45 @@ mod explorer_exclude_tests {
         assert!(
             walk_entry_is_excluded(nested_entry, &exclude),
             "a nested '.git' entry (depth > 0) must still be excluded"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod new_file_nested_path_tests {
+    use super::*;
+
+    /// New File with a name containing a path separator (typed as
+    /// `nested/made.txt` into the tree's inline edit) must create the
+    /// intermediate directory rather than failing with "No such file or
+    /// directory" — `File::create` alone never creates parent
+    /// directories.
+    ///
+    /// Drives `handle_explorer_edit_confirmed` directly (private to this
+    /// module) rather than through a `TreeController` event, the same
+    /// way `explorer_exclude_tests` above reaches other private helpers
+    /// in this file.
+    #[test]
+    fn new_file_with_nested_path_creates_parent_dirs() {
+        let dir = std::env::temp_dir().join(format!(
+            "vimcode_test_2207_new_file_nested_path_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut engine = Engine::new_for_test();
+        engine.explorer_new_entry_pending = Some((dir.clone(), false));
+        engine.handle_explorer_edit_confirmed(&[], "nested/made.txt");
+
+        assert!(
+            dir.join("nested").join("made.txt").exists(),
+            "the nested file must be created, with its parent directory, \
+             not fail silently; message was {:?}",
+            engine.message
         );
 
         let _ = std::fs::remove_dir_all(&dir);

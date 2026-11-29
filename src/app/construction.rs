@@ -286,6 +286,87 @@ mod terminal_poll_rearm_tests {
     }
 }
 
+#[cfg(test)]
+mod build_portable_engine_no_workspace_tests {
+    //! Isolated coverage for [`App::build_portable_engine`]'s GUI-vs-TUI
+    //! fork: a no-arg launch on a GUI `UnitProfile` must enter
+    //! `Engine::startup_into_no_workspace`'s state, while a no-arg TUI
+    //! launch (and any launch with a path argument, on either backend)
+    //! keeps today's `Engine::startup` behaviour. `quadraui::tui::
+    //! TuiBackend` stands in as the throwaway `Backend` here purely because
+    //! it's unconditionally compiled (`src/lib.rs`'s `tui_main` module has
+    //! no feature gate) — this test exercises `units.is_gui_backend`, the
+    //! `UnitProfile` flag, not the concrete backend type.
+
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use quadraui::tui::TuiBackend;
+
+    use super::*;
+
+    fn tui_backend() -> Rc<RefCell<Box<dyn quadraui::Backend>>> {
+        Rc::new(RefCell::new(Box::new(TuiBackend::new())))
+    }
+
+    #[test]
+    fn no_arg_gui_launch_enters_no_workspace_state() {
+        let backend = tui_backend();
+        let (engine, _) = App::build_portable_engine(None, &backend, render::UnitProfile::px());
+        assert!(
+            engine.borrow().has_no_workspace(),
+            "a no-arg launch on a GUI UnitProfile must enter the \
+             no-workspace state rather than adopt the process cwd"
+        );
+    }
+
+    #[test]
+    fn no_arg_tui_launch_keeps_adopting_cwd() {
+        let backend = tui_backend();
+        let (engine, _) = App::build_portable_engine(None, &backend, render::UnitProfile::cell());
+        assert!(
+            !engine.borrow().has_no_workspace(),
+            "a no-arg launch on a TUI UnitProfile must keep today's \
+             behaviour of adopting the process cwd as the workspace"
+        );
+    }
+
+    #[test]
+    fn a_path_argument_adopts_a_workspace_on_either_backend() {
+        // Both `build_portable_engine` calls below open a *directory*, which
+        // `Engine::startup` → `open_folder` turns into
+        // `std::env::set_current_dir` — a process-wide write that must be
+        // excluded from every concurrent harness paint (see `test_cwd`'s
+        // module doc).
+        let _cwd = crate::test_cwd::CwdGuard::new();
+        let dir = crate::harness::scratch_dir("vimcode_build_portable_engine_path_arg");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let gui_backend = tui_backend();
+        let (gui_engine, _) =
+            App::build_portable_engine(Some(dir.clone()), &gui_backend, render::UnitProfile::px());
+        assert!(
+            !gui_engine.borrow().has_no_workspace(),
+            "a directory argument must adopt a workspace even on a GUI \
+             UnitProfile"
+        );
+
+        let tui_backend_handle = tui_backend();
+        let (tui_engine, _) = App::build_portable_engine(
+            Some(dir.clone()),
+            &tui_backend_handle,
+            render::UnitProfile::cell(),
+        );
+        assert!(
+            !tui_engine.borrow().has_no_workspace(),
+            "a directory argument must adopt a workspace on a TUI \
+             UnitProfile too"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// Create a new `App` instance.
 ///
 /// All widget-dependent setup (window handle) is deferred to
@@ -361,7 +442,17 @@ impl App {
             // `is_gui_backend` is `true`, so this stops assuming the answer.
             crate::icons::set_gui_backend(units.is_gui_backend);
             crate::icons::set_nerd_fonts(e.settings.use_nerd_fonts());
-            e.startup(file_path.as_deref());
+            // A no-arg GUI launch gets the explicit no-workspace state
+            // rather than adopting the process cwd and restoring its
+            // session — see `Engine::startup_into_no_workspace`'s doc. The
+            // TUI keeps today's behaviour (`vimcode` with no args opens the
+            // cwd's session), and a path argument on either backend is
+            // unaffected either way.
+            if file_path.is_none() && units.is_gui_backend {
+                e.startup_into_no_workspace();
+            } else {
+                e.startup(file_path.as_deref());
+            }
             e
         };
         setup_gtk_clipboard(&mut engine, backend.clone());
@@ -430,7 +521,7 @@ impl App {
     /// state — the backend-neutral core of what every GUI entry point needs
     /// before calling `run_with_shell`.
     ///
-    /// The engine's `AppShell` initialises every `PanelDefinition.icon` to
+    /// The engine's `ShellView` initialises every `PanelDefinition.icon` to
     /// `""` because the engine is backend-agnostic, so the panel-icon
     /// mapping happens here — a product decision, not a platform one.
     ///
@@ -468,7 +559,7 @@ impl App {
             .into_iter()
             .partition(|p| !p.id.as_str().starts_with("bottom:"));
         // Plugin-provided panels (e.g. the Git Insights extension) live
-        // in `engine.ext_panels`, not in the engine's `AppShell` — nothing
+        // in `engine.ext_panels`, not in the engine's `ShellView` — nothing
         // registers them there — so they have to be appended explicitly or
         // the runner's activity bar renders no icon for them at all.
         // `ext_activity_panels` already carries each panel's resolved icon,
@@ -586,7 +677,7 @@ impl App {
             resolve_editor_font(&self.engine.borrow().settings, &**self.backend.borrow());
         cfg = cfg.with_editor_font(editor_family, editor_size_pt);
         // The width the sidebar *opens* at is a line-height
-        // **multiple** (quadraui's `AppShell::compute_layout` multiplies it
+        // **multiple** (quadraui's `ShellView::compute_layout` multiplies it
         // by `line_height`), so leaving it at `ShellConfig::new`'s generic
         // `20.0` meant a 20-column strip on TUI but a ~460px slab on a GUI
         // backend — which left an 800px-wide window no room to paint a
@@ -614,11 +705,11 @@ impl App {
         cfg.max_sidebar_width = render::ALT_SIDEBAR_WIDTH_MAX as f32;
         // Reserve one line-height each for the always-present
         // command line and the (near-always-present) status line at the
-        // *shell* level.  With `AppShell::with_status_bar_under_main_column`
+        // *shell* level.  With `ShellView::with_status_bar_under_main_column`
         // the activity bar and sidebar now run the full window
         // height and these bands are carved from the main column only,
         // matching VS Code's layout.  The reservations themselves are
-        // still needed: they tell `AppShell::compute_layout` how much
+        // still needed: they tell `ShellView::compute_layout` how much
         // vertical space to subtract from `main_content_bounds` for the
         // status bar and command line — the new mode only changes
         // *where* that subtraction is applied (main-column width, not
@@ -628,7 +719,7 @@ impl App {
         // `line_height.round()` row — not vimcode's own dynamic
         // `render::status_bar_height_px`/wildmenu/quickfix bottom-chrome
         // total, which quadraui's `ShellConfig` has no knob for (`#[cfg]`-
-        // gating a dynamic per-frame height onto `AppShellLayout` would be
+        // gating a dynamic per-frame height onto `ShellLayout` would be
         // new backend-shaped decision logic, not thin wiring — see
         // `CLAUDE.md`'s Platform-Neutrality Rule). Two static rows exactly
         // matches the common case (one status row + the always-present
@@ -657,6 +748,50 @@ impl App {
             .with_status_bar_under_main_column()
             .with_command_line()
             .with_status_bar();
+        // Seed the runner's *real* `ShellView` sidebar bit from the shadow
+        // `app_shell`'s own current `sidebar_visible()`, but only for the
+        // two launch kinds `Engine::sidebar_forced_hidden_by_launch` names
+        // (no-workspace, file-argument) — `quadraui::ShellConfig::new`'s
+        // own `sidebar_visible: true` default would otherwise always win
+        // the first frame regardless of engine state, and the runner
+        // would only pick up the shadow's actual verdict once a
+        // `UiEvent` had dispatched (`sync_runner_sidebar_visibility`,
+        // `src/render/menu_and_chrome_routing.rs`), painting an
+        // uncollapsed Explorer on frame 1 for both launches.
+        //
+        // Reads the shadow's *current* bit rather than hardcoding
+        // `false` so a caller that explicitly re-opens the sidebar on
+        // `app_shell` after one of these two launches (a test fixture
+        // pinning a sidebar panel to check a startup-time auto-reveal,
+        // same as production code would via `toggle_sidebar`/
+        // `show_panel`) is respected, not silently overridden back to
+        // hidden.
+        //
+        // Deliberately *not* a general, ungated "always match the
+        // shadow's current `sidebar_visible()`" seed: every other launch
+        // (a directory argument, or a test fixture that never ran either
+        // forced-hidden startup path) keeps `ShellConfig`'s own default
+        // in place. A directory launch whose settings/session genuinely
+        // derive the sidebar hidden (`autohide_panels`, or
+        // `explorer_visible_on_startup`/`session.explorer_visible` both
+        // false) still shows an uncollapsed Explorer on this one frame,
+        // the same frame-1 flash this method exists to remove — just not
+        // covered here. Widening the seed to every launch would fix that
+        // too, but a directory launch's shadow `app_shell` is not
+        // guaranteed to already equal `Engine::derived_sidebar_visible()`
+        // the way the two forced-hidden kinds are (`Engine::open_folder`
+        // never calls `sync_app_shell_sidebar_visibility`, by its own
+        // doc), so a large number of existing TUI-harness test fixtures
+        // across the codebase set `session.explorer_visible`/open a panel
+        // directly on `app_shell` without re-syncing it and rely on
+        // `ShellConfig`'s always-visible default to paint anyway —
+        // widening this seed unconditionally would need auditing and
+        // fixing all of those fixtures too, out of scope here. Tracked as
+        // a deliberate follow-up rather than done in this pass.
+        if self.engine.borrow().sidebar_forced_hidden_by_launch() {
+            let sidebar_visible = self.engine.borrow().app_shell.sidebar_visible();
+            cfg = cfg.with_sidebar_visible(sidebar_visible);
+        }
         cfg
     }
 
@@ -729,10 +864,9 @@ impl App {
             separated_status_bar_rect: Rc::new(Cell::new(None)),
             global_status_zones: Rc::new(RefCell::new(Vec::new())),
             cached_screen_layout: Rc::new(RefCell::new(None)),
-            cached_frame_hit_map: Rc::new(RefCell::new(None)),
+            cached_editor_band_hits: Rc::new(RefCell::new(None)),
             sidebar_pointer_captured: Cell::new(false),
             cached_sc_bands: Cell::new(None),
-            cached_tab_bar_zones: Rc::new(RefCell::new(HashMap::new())),
             cached_drop_ctx: Rc::new(RefCell::new(render::TabDropCtx::default())),
             cached_explorer_metrics: Rc::new(Cell::new((16.0, 8.0))),
             cached_ai_chat_metrics: Rc::new(Cell::new((16.0, 8.0))),
@@ -781,7 +915,7 @@ impl App {
             backend,
             units,
             // Seeded to `None` rather than the active panel — GTK
-            // has no hamburger `PanelDefinition` (unlike TUI's `AppShell`,
+            // has no hamburger `PanelDefinition` (unlike TUI's `ShellView`,
             // which activates index 0 = hamburger at construction while
             // the shadow starts on Explorer), so the runner's initial
             // active panel already matches the shadow's default

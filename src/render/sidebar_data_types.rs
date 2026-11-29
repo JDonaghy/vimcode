@@ -41,12 +41,12 @@ use super::*;
 //     TUI paints its tab-drag ghost in the editor band and has neither an app
 //     icon nor in-canvas window controls. The app icon and window controls are
 //     painted from the [`FrameOp::MenuDropdown`] arm, because
-//     `MenuSystem::render` repaints the whole title-bar band and would erase
+//     `AppMenu::render` repaints the whole title-bar band and would erase
 //     anything laid down before it.
 //
 // **Why here and not in quadraui** (`CLAUDE.md`'s "check quadraui first"):
-// quadraui already owns the *shell* composition — `compose::app_shell::AppShell`
-// hands both backends `AppShellLayout` (title-bar / activity-bar / sidebar /
+// quadraui already owns the *shell* composition — `compose::app_shell::ShellView`
+// hands both backends `ShellLayout` (title-bar / activity-bar / sidebar /
 // bottom-panel / main-content bounds), and vimcode consumes it verbatim. The
 // overlay tail is a different thing: it is vimcode's own set of app-level
 // surfaces, and quadraui's nearest neighbour — `ModalStack` — explicitly
@@ -91,6 +91,7 @@ pub(crate) fn frame_sequence_fixture() -> Vec<FrameOp> {
         context_menu: true,
         change_review: false,
         settings_modal: false,
+        plugin_view_modal: false,
         dialog: true,
         toast_stack: false,
     })
@@ -252,7 +253,7 @@ pub struct BranchPickerData {
 
 // The live path is `Engine::populate_ext_sidebar_system`
 // (`core/engine/ext_panel.rs`), which paints straight into
-// `engine.ext_sidebar_system` (`quadraui::SidebarSystem`).
+// `engine.ext_sidebar` (`quadraui::Sidebar`).
 
 // ─── BoardData ─────────────────────────────────────────────────────────────────
 
@@ -289,6 +290,11 @@ pub struct ExtPanelData {
     pub input_active: bool,
     pub help_open: bool,
     pub help_bindings: Vec<(String, String)>,
+    /// `vimcode.panel.register`'s `toolbar` option — a button row painted
+    /// below the header (and above the search row, when present). Empty for
+    /// panels that never set `toolbar`, which keeps today's header-only
+    /// chrome unchanged.
+    pub toolbar: Vec<crate::core::plugin::PanelToolbarButton>,
 }
 
 /// A single section within an extension panel.
@@ -355,6 +361,7 @@ pub fn panel_hover_to_quadraui_rich_text(
         padding: 0.0,
         fg: Some(theme.hover_fg),
         bg: Some(theme.hover_bg),
+        font_role: Default::default(),
     }
 }
 
@@ -491,7 +498,7 @@ fn panel_hover_anchor_y(
 /// dwell tooltip, rendered markdown) through the shared
 /// `quadraui::RichTextPopup` primitive — the panel-hover twin of
 /// [`editor_hover_popup_paint`]. This reuses the same `RichTextPopup` /
-/// `Backend::draw_rich_text_popup` path that both backends route through, so
+/// `draw_dyn` paint path that both backends route through, so
 /// the two backends can't drift on the markdown rendering itself — only the
 /// anchor geometry (source-control section walk vs. uniform per-row offset)
 /// is backend-specific, and that's shared too via [`panel_hover_anchor_y`].
@@ -565,7 +572,7 @@ pub fn panel_hover_popup_paint(
         },
     );
 
-    backend.draw_rich_text_popup(&popup, &layout);
+    let _ = crate::render::draw_widget_plain(backend, layout.bounds, &popup);
 
     let link_rects: Vec<(quadraui::Rect, String, bool)> = layout
         .link_hit_regions
@@ -691,7 +698,7 @@ pub fn terminal_scrollbar_geometry(
     })
 }
 
-/// Pre-built terminal primitives ready for `Backend::draw_terminal`.
+/// Pre-built terminal primitives ready for the `Terminal` widget's paint.
 /// Both backends call `build_terminal_draw_data` and then just do the
 /// backend-specific drawing (clear background, enter frame scope, divider).
 pub struct TerminalDrawData {

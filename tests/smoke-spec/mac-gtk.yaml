@@ -1,3 +1,10 @@
+# NOTE (v0.16.0): `release.yml` no longer publishes the macOS GTK artifact
+# (`vimcode-macos-arm64.tar.gz`); the native AppKit build is the macOS GUI
+# (`mac-gui.yaml`). This spec still drives a GTK build on macOS, but you
+# build it yourself (`cargo build --release --bin vimcode` with Homebrew
+# gtk4) rather than extracting a release tarball. The header below
+# describes the pre-v0.16.0 shipping state.
+#
 # Tier-2 "first five minutes" smoke spec for vimcode#1831 — the shipped
 # **macOS GTK artifact** (`vimcode-macos-arm64.tar.gz`, the Homebrew-GTK4
 # build `release.yml`'s `build-macos` job tars straight out of

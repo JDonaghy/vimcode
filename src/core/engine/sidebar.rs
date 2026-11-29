@@ -15,19 +15,56 @@ impl Engine {
     /// Pulled out on its own so there is exactly one place that formula
     /// lives — see [`Self::sync_app_shell_sidebar_visibility`]'s
     /// doc for why a *second*, independent copy of it went stale.
+    ///
+    /// Always `false` in the no-workspace state
+    /// ([`Engine::has_no_workspace`]) and on a file-argument launch
+    /// (`self.file_argument_startup`, matching `nvim <file>` / `code
+    /// <file>` — see that field's own doc, including where it gets
+    /// cleared again): there is either no workspace tree to show, or the
+    /// launch named one specific file to edit, regardless of what
+    /// `autohide_panels`/`explorer_visible_on_startup` otherwise say.
     pub fn derived_sidebar_visible(&self) -> bool {
-        if self.settings.autohide_panels {
+        if self.has_no_workspace() || self.settings.autohide_panels || self.file_argument_startup {
             false
         } else {
             self.session.explorer_visible || self.settings.explorer_visible_on_startup
         }
     }
 
+    /// The subset of [`Self::derived_sidebar_visible`]'s force-`false`
+    /// conditions that name a specific *launch kind* rather than an
+    /// ordinary settings/session toggle: the no-workspace state and a
+    /// file-argument launch. `App::shell_config()` reads this — not the
+    /// full `derived_sidebar_visible()` formula — to decide whether to
+    /// seed `quadraui::ShellConfig::with_sidebar_visible` from the shadow
+    /// `app_shell`'s own current `sidebar_visible()` before the runner's
+    /// first frame.
+    ///
+    /// Deliberately excludes `autohide_panels` and the
+    /// `session.explorer_visible`/`settings.explorer_visible_on_startup`
+    /// pair: `shell_config()` leaves `ShellConfig`'s own default
+    /// (visible) in place for every launch *other* than these two, so a
+    /// caller that opened or hid a sidebar panel directly on the shadow
+    /// `app_shell` before `shell_config()` ever ran — a test fixture
+    /// built from a plain `Engine::new_for_test()` with zero-value
+    /// settings, or any of the other engine mutators `Self::sync_app_
+    /// shell_sidebar_visibility`'s own doc lists — is not silently
+    /// overridden by a fresh re-derivation that knows nothing about that
+    /// mutation. For the two launch kinds this *does* gate on,
+    /// `shell_config()` still reads the shadow's current bit rather than
+    /// hardcoding `false` — see that call site's own doc for why a later,
+    /// explicit re-open of the sidebar (production's `toggle_sidebar`/
+    /// `show_panel`, or a test fixture doing the same to check a
+    /// startup-time auto-reveal) must win over the launch-time force.
+    pub(crate) fn sidebar_forced_hidden_by_launch(&self) -> bool {
+        self.has_no_workspace() || self.file_argument_startup
+    }
+
     /// Make `self.app_shell`'s sidebar visibility agree with
     /// [`Self::derived_sidebar_visible`], regardless of which direction it
     /// currently disagrees in.
     ///
-    /// `self.app_shell` is a fully independent [`quadraui::AppShell`]
+    /// `self.app_shell` is a fully independent [`quadraui::ShellView`]
     /// instance from the one the TUI runner actually paints through. It only
     /// gets to the right answer at construction time (`Engine::new_from_state`
     /// derives it there, once, before anything else can touch it) — a
@@ -77,9 +114,9 @@ pub const PANEL_SETTINGS: &str = "bottom:settings";
 /// Activity-bar item id for the hamburger (menu) slot — keyboard index 0.
 ///
 /// This slot is the one activity-bar id shared across both the fixed panel
-/// id space and the [`quadraui::AppShell`] instance's own id space.
+/// id space and the [`quadraui::ShellView`] instance's own id space.
 /// `render::build_activity_bar` mints this id for its hamburger
-/// `ActivityItem`, and the engine's shadow `AppShell` registers it as a
+/// `ActivityItem`, and the engine's shadow `ShellView` registers it as a
 /// panel.
 ///
 /// GTK paints no hamburger (`include_hamburger = false`), but the slot still
@@ -116,7 +153,7 @@ pub fn ext_panel_name_from_id(id: &str) -> Option<&str> {
 
 /// The single source of truth for the fixed (non-hamburger, non-settings,
 /// non-dynamic-extension) activity-bar panel order. `render::build_activity_bar`
-/// and the engine's shadow `AppShell` construction both iterate this rather
+/// and the engine's shadow `ShellView` construction both iterate this rather
 /// than hand-transcribing the order twice — a reordering here is now a
 /// one-line change both call sites pick up.
 ///
@@ -133,7 +170,7 @@ pub const FIXED_ACTIVITY_PANEL_IDS: [&str; 7] = [
     PANEL_BOARD,
 ];
 
-/// Title/tooltip pair the engine's own "shadow" `AppShell` (see
+/// Title/tooltip pair the engine's own "shadow" `ShellView` (see
 /// [`Engine::sync_app_shell_sidebar_visibility`]'s doc for what that means)
 /// shows for a built-in panel id — one entry per id in
 /// [`FIXED_ACTIVITY_PANEL_IDS`] plus [`PANEL_SETTINGS`].
@@ -156,7 +193,7 @@ fn fixed_panel_title_tooltip(id: &str) -> (&'static str, &'static str) {
     }
 }
 
-/// The engine's shadow `AppShell`'s panel list: [`FIXED_ACTIVITY_PANEL_IDS`]
+/// The engine's shadow `ShellView`'s panel list: [`FIXED_ACTIVITY_PANEL_IDS`]
 /// in order, then [`PANEL_SETTINGS`] last, each with an empty icon (the
 /// engine is backend-agnostic — see `App::shell_config`'s doc for who fills
 /// icons in) and title/tooltip from [`fixed_panel_title_tooltip`].
@@ -186,8 +223,8 @@ pub fn engine_app_shell_panel_definitions() -> Vec<quadraui::PanelDefinition> {
 /// The activity bar's *painted* order is hamburger, the fixed panels, the
 /// dynamic extension panels, then Settings pinned to the bottom — but the
 /// legacy `activity_bar_selected` index space numbers Settings **before**
-/// the extension panels, a mismatch that predates the `AppShell` migration.
-/// Since the migration, stepping is done by `AppShell`'s cursor over the
+/// the extension panels, a mismatch that predates the `ShellView` migration.
+/// Since the migration, stepping is done by `ShellView`'s cursor over the
 /// *painted* order and these constants are a lookup table rather than a
 /// sequencing rule.
 pub const TOOLBAR_IDX_SETTINGS: u16 = FIXED_ACTIVITY_PANEL_IDS.len() as u16 + 1;
@@ -203,7 +240,7 @@ impl Engine {
     ///
     /// Both backends' `ShellConfig` builders append this to their static
     /// panel list, and the TUI additionally re-syncs it into the live
-    /// `AppShell` after every dispatch so a plugin that registers a panel
+    /// `ShellView` after every dispatch so a plugin that registers a panel
     /// *after* startup still gets an icon.
     ///
     /// Sorted by name to match the order both the legacy rendering path and
@@ -230,6 +267,11 @@ impl Engine {
     /// sidebar is already visible, hide it. Otherwise switch to the panel and
     /// show the sidebar. Focus flags are set/cleared automatically.
     pub fn toggle_sidebar_panel(&mut self, panel_id: &str) {
+        // An explicit sidebar action consumes any one-shot launch-time
+        // force still pinning the Explorer hidden — see
+        // `file_argument_startup`'s own doc for why leaving it set here
+        // would re-hide whatever this call just did.
+        self.file_argument_startup = false;
         let same = self
             .app_shell
             .active_panel_id()
@@ -261,6 +303,8 @@ impl Engine {
     /// Show a sidebar panel and give it focus (no toggle). Used for programmatic
     /// reveals like DAP session start.
     pub fn focus_sidebar_panel(&mut self, panel_id: &str) {
+        // See the matching comment in `toggle_sidebar_panel`.
+        self.file_argument_startup = false;
         self.app_shell
             .show_panel(&quadraui::WidgetId::new(panel_id));
         self.clear_sidebar_focus();
@@ -378,6 +422,8 @@ impl Engine {
 
     /// Toggle sidebar visibility without changing the active panel.
     pub fn toggle_sidebar(&mut self) {
+        // See the matching comment in `toggle_sidebar_panel`.
+        self.file_argument_startup = false;
         self.app_shell.toggle_sidebar();
         if !self.app_shell.sidebar_visible() {
             self.clear_sidebar_focus();
@@ -437,8 +483,8 @@ impl Engine {
         self.app_shell.set_activity_keyboard_focused(false);
     }
 
-    /// Sync the engine's toolbar index to the real `AppShell` cursor so the
-    /// TUI path (which reads `AppShell::build_activity_bar`) highlights the
+    /// Sync the engine's toolbar index to the real `ShellView` cursor so the
+    /// TUI path (which reads `ShellView::build_activity_bar`) highlights the
     /// correct row.
     fn sync_activity_cursor_to_app_shell(&mut self) {
         let Some(id) = self.activity_bar_selected_item_id() else {
@@ -463,12 +509,12 @@ impl Engine {
     }
 
     /// The activity bar's items **in painted order**, as a throwaway
-    /// [`quadraui::AppShell`] whose keyboard cursor does the stepping for
+    /// [`quadraui::ShellView`] whose keyboard cursor does the stepping for
     /// [`Self::activity_bar_move_down`] / [`Self::activity_bar_move_up`].
     ///
     /// Panel list and bottom-item list mirror the TUI's live `ShellConfig`:
     /// hamburger, the fixed panels, the dynamic extension panels sorted by
-    /// name, then Settings pinned to the bottom. `AppShell`'s cursor spans
+    /// name, then Settings pinned to the bottom. `ShellView`'s cursor spans
     /// `panels` then `bottom_items` as one sequence and saturates at both ends,
     /// which is vimcode's ordering — no vimcode-side arithmetic is needed.
     ///
@@ -478,7 +524,7 @@ impl Engine {
     ///
     /// Only ids matter here, so icon/tooltip/title are left empty — nothing
     /// paints this shell.
-    fn activity_nav_shell(&self) -> quadraui::AppShell {
+    fn activity_nav_shell(&self) -> quadraui::ShellView {
         fn def(id: &str) -> quadraui::PanelDefinition {
             quadraui::PanelDefinition {
                 id: quadraui::WidgetId::new(id),
@@ -493,7 +539,7 @@ impl Engine {
         // Same list, same sort order, that both backends' `ShellConfig`
         // builders and `render::build_activity_bar` use.
         panels.extend(self.ext_activity_panels());
-        quadraui::AppShell::new(panels, 0.0).with_bottom_items(vec![def(PANEL_SETTINGS)])
+        quadraui::ShellView::new(panels, 0.0).with_bottom_items(vec![def(PANEL_SETTINGS)])
     }
 
     /// The activity-bar item id at keyboard (toolbar) index `idx`, or `None`
@@ -565,7 +611,7 @@ impl Engine {
     }
 
     /// Step the activity-bar keyboard cursor by delegating to
-    /// [`quadraui::AppShell`]'s `activity_select_next`/`activity_select_prev`
+    /// [`quadraui::ShellView`]'s `activity_select_next`/`activity_select_prev`
     /// over [`Self::activity_nav_shell`].
     ///
     /// Translates the stored `activity_bar_selected` index into the shell's
@@ -574,7 +620,7 @@ impl Engine {
     ///
     /// A selection that names no item — a stale extension index left behind
     /// when `:PluginReload` dropped a panel — is clamped to the last item
-    /// before stepping, mirroring what `AppShell::remove_panel` does to its
+    /// before stepping, mirroring what `ShellView::remove_panel` does to its
     /// own cursor. Without that the cursor would be wedged: every subsequent
     /// `j`/`k` would find no id to start from and refuse to move.
     fn activity_bar_step(&mut self, forward: bool) {

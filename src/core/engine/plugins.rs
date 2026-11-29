@@ -20,6 +20,82 @@ fn unpack_completion_request_id(request_id: u64) -> (u64, u64) {
     (request_id >> 32, request_id & 0xFFFF_FFFF)
 }
 
+/// Map an engine key event to the `quadraui::Key` [`quadraui::ComboBox::
+/// handle_key`] recognises, for [`Engine::handle_plugin_view_key`]'s
+/// `combo_box` branch.
+///
+/// `None` for a key the primitive has no path for at all (`Home`/`End`/
+/// `Delete`/`Left`/`Right`/function keys, or a `ctrl`-chord whose `unicode`
+/// is `None`) — unlike the vimcode-owned `Text`/`Password` cursor model,
+/// `quadraui::ComboBox` only ever appends to or backspaces from the *end*
+/// of `text` (see that primitive's own doc), so there is no richer
+/// fallback to hand an unclaimed key off to; it simply falls through to
+/// whatever the caller does for an unrecognised key on any other field.
+fn combo_box_key_from(key: &str, unicode: Option<char>) -> Option<quadraui::Key> {
+    match key {
+        "Up" => Some(quadraui::Key::Named(quadraui::NamedKey::Up)),
+        "Down" => Some(quadraui::Key::Named(quadraui::NamedKey::Down)),
+        "Return" | "Enter" => Some(quadraui::Key::Named(quadraui::NamedKey::Enter)),
+        "Escape" => Some(quadraui::Key::Named(quadraui::NamedKey::Escape)),
+        "BackSpace" => Some(quadraui::Key::Named(quadraui::NamedKey::Backspace)),
+        "Space" | " " => Some(quadraui::Key::Char(' ')),
+        _ => unicode.filter(|c| !c.is_control()).map(quadraui::Key::Char),
+    }
+}
+
+/// Map an engine key event to the `quadraui::Key`
+/// [`quadraui::primitives::number_input::NumberInput::handle_key`]
+/// recognises, for [`Engine::handle_plugin_view_key`]'s `number_input`
+/// branch.
+///
+/// `None` for a key the primitive has no path for at all (`Left`/`Right`/
+/// `Home`/`End`/function keys, letters, or a `ctrl`-chord whose `unicode`
+/// is `None`) — unlike [`combo_box_key_from`]'s "any non-control character"
+/// fallback, `NumberInput::handle_key` only accepts an ASCII digit, `-` or
+/// `.` as typed input (see its own `is_number_char`), so a key outside that
+/// set simply falls through to whatever the caller does for an unrecognised
+/// key on any other field.
+fn number_input_key_from(key: &str, unicode: Option<char>) -> Option<quadraui::Key> {
+    match key {
+        "Up" => Some(quadraui::Key::Named(quadraui::NamedKey::Up)),
+        "Down" => Some(quadraui::Key::Named(quadraui::NamedKey::Down)),
+        "Return" | "Enter" => Some(quadraui::Key::Named(quadraui::NamedKey::Enter)),
+        "Escape" => Some(quadraui::Key::Named(quadraui::NamedKey::Escape)),
+        "BackSpace" => Some(quadraui::Key::Named(quadraui::NamedKey::Backspace)),
+        _ => unicode
+            .filter(|c| c.is_ascii_digit() || *c == '-' || *c == '.')
+            .map(quadraui::Key::Char),
+    }
+}
+
+/// Indices, within a `Buttons` or `Toggles` row's own item list, that the
+/// keyboard can land sub-focus on — every item for `Toggles` (no per-toggle
+/// `disabled` key exists), the non-`disabled` ones for `Buttons`. `None` for
+/// any other field kind, including a `Buttons`/`Toggles` row with no
+/// enabled items at all.
+///
+/// Shared by [`Engine::plugin_view_focus_field`] (seeding sub-focus on the
+/// first enabled item whenever a row gains field-level focus) and
+/// [`Engine::handle_plugin_view_key`]'s `Left`/`Right`/`h`/`l` arm (moving
+/// within it).
+fn plugin_view_row_item_indices(
+    kind: &crate::core::plugin_ui::ViewFieldKind,
+) -> Option<Vec<usize>> {
+    use crate::core::plugin_ui::ViewFieldKind;
+    match kind {
+        ViewFieldKind::Buttons { buttons } => Some(
+            buttons
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| !b.disabled)
+                .map(|(i, _)| i)
+                .collect(),
+        ),
+        ViewFieldKind::Toggles { toggles } => Some((0..toggles.len()).collect()),
+        _ => None,
+    }
+}
+
 /// Upper bound on nested plugin events queued during one dispatch. A plugin
 /// whose edit fires an event whose handler edits again could otherwise cascade
 /// without end; past this point the queue stops growing and the extra events
@@ -77,21 +153,63 @@ fn spawn_cwd(cwd: &std::path::Path) -> std::borrow::Cow<'_, std::path::Path> {
 }
 
 /// Which surface currently owns a `vimcode.ui.register_view` view's keyboard
-/// focus / selection index — the sidebar body or an editor-area tab
-/// (`Engine::open_plugin_view_tab`, #1627).
+/// focus / selection index — the sidebar body, an editor-area tab
+/// (`Engine::open_plugin_view_tab`), or the bottom-panel dock
+/// (`Engine::open_plugin_view_dock`).
 ///
-/// The two never hold keyboard focus at once (`Engine::handle_key`'s
+/// No two ever hold keyboard focus at once (`Engine::handle_key`'s
 /// `ext_panel_has_focus` check always wins over a plugin-view tab's own key
-/// routing — see `keys.rs`), but both may be *painted* in the same frame,
-/// hosting different views, so each keeps its own selection/scroll index and
-/// `FormController` rather than sharing `ext_panel_selected`/
-/// `ext_panel_scroll_top`/`plugin_view_form_controller` — see
-/// `Engine::plugin_view_tab_selected`'s doc for why sharing would be wrong,
-/// not just redundant.
+/// routing — see `keys.rs`; the dock does not take keyboard focus at all,
+/// mirroring the bottom panel's other non-Terminal content), but any
+/// combination may be *painted* in the same frame, hosting different views,
+/// so each keeps its own selection/scroll index and `ScrolledForm` rather
+/// than sharing one — see `Engine::plugin_view_tab_selected`'s doc for why
+/// sharing would be wrong, not just redundant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PluginViewHost {
     Sidebar,
     Tab,
+    Dock,
+    /// A centred modal over the editor (`Engine::open_plugin_view_modal`).
+    /// Unlike the dock it *does* take keyboard focus — a modal owns every
+    /// key until it is dismissed.
+    Modal,
+    /// A floating overlay anchored to the cursor, a screen cell, or a
+    /// window edge (`Engine::open_plugin_view_float`). Unlike every other
+    /// host, any number of named floats can be open at once — see
+    /// `Engine::plugin_views_float`'s doc — so this variant carries no
+    /// per-host selection/scroll/focus state of its own yet. A click or key
+    /// *is* routed to the float that owns it (`render::
+    /// route_plugin_view_float_click`, `quadraui::ModalStack::top_focusable`
+    /// gating keyboard focus on the `crate::core::plugin_ui::
+    /// PluginViewFloatSpec::focusable` flag), but every exhaustive match
+    /// over `PluginViewHost` below still treats it the same way the dock
+    /// treats a key it can never actually receive, since none of them have
+    /// a cached layout/selection/scroll slot for this host yet.
+    Float,
+}
+
+/// Who owned the keyboard the moment the plugin-view modal took it
+/// (`Engine::open_plugin_view_modal`), so dismissing the modal can hand
+/// focus back instead of always dropping the user into the editor.
+///
+/// Exactly the flags `Engine::clear_sidebar_focus` and the modal's own
+/// `terminal_has_focus = false` clear. A partially typed `<leader>ai`
+/// gesture (`ai_leader_toggle_pending`) is deliberately *not* captured:
+/// `clear_sidebar_focus` discards it on purpose whenever focus moves.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PluginViewModalFocus {
+    terminal: bool,
+    explorer: bool,
+    search: bool,
+    source_control: bool,
+    debug: bool,
+    extensions: bool,
+    ai: bool,
+    settings: bool,
+    settings_modal_open: bool,
+    ext_panel: bool,
+    activity_bar: bool,
 }
 
 impl Engine {
@@ -224,6 +342,21 @@ impl Engine {
                     .store(true, std::sync::atomic::Ordering::Relaxed);
             }
         }
+        // Same staleness pattern for `vimcode.terminal.open` — a
+        // pane whose owning manager just went away is closed outright
+        // (`Self::ext_terminal_close`, the same teardown `handle:close()`
+        // uses) rather than calling into the dead Lua state, matching
+        // "closing the extension closes its terminals" from the issue.
+        let dead_terminals: Vec<u64> = self
+            .plugin_terminals
+            .iter()
+            .filter(|(_, mgr)| mgr.upgrade().is_none())
+            .map(|(id, _)| *id)
+            .collect();
+        for id in dead_terminals {
+            self.plugin_terminals.remove(&id);
+            self.ext_terminal_close(id);
+        }
     }
 
     // ── Plugin-declared UI views ───────────────────────────────────────────
@@ -231,6 +364,24 @@ impl Engine {
     /// Whether `name` names a `vimcode.ui.register_view` view.
     pub fn is_plugin_view(&self, name: &str) -> bool {
         self.plugin_views.contains_key(name)
+    }
+
+    /// The display title to use for a plugin view's tab/window title.
+    ///
+    /// Reads the view's own declared `title` via `PluginManager::view_title`,
+    /// which every registered view has (tab-only `sidebar = false` views
+    /// included, even though they have no `PanelRegistration` in
+    /// `ext_panels`). The `ext_panels` lookup and the `name` fallback below
+    /// are unreachable for a view that is actually registered — they exist
+    /// only so a caller that somehow asks for an unregistered name gets a
+    /// sane title instead of a panic.
+    pub(crate) fn plugin_view_title(&self, name: &str) -> String {
+        self.plugin_manager
+            .as_ref()
+            .and_then(|pm| pm.view_title(name))
+            .map(str::to_string)
+            .or_else(|| self.ext_panels.get(name).map(|p| p.title.clone()))
+            .unwrap_or_else(|| name.to_string())
     }
 
     /// Re-run `name`'s `render` callback and store the widget tree it returns.
@@ -355,11 +506,7 @@ impl Engine {
         if !self.is_plugin_view(name) {
             return false;
         }
-        let title = self
-            .ext_panels
-            .get(name)
-            .map(|p| p.title.clone())
-            .unwrap_or_else(|| name.to_string());
+        let title = self.plugin_view_title(name);
         self.new_tab(None);
         let buf_id = self.active_buffer_id();
         if let Some(state) = self.buffer_manager.get_mut(buf_id) {
@@ -393,37 +540,458 @@ impl Engine {
         true
     }
 
-    /// Read the selection index for `host`.
+    /// Open `name` (a `vimcode.ui.register_view` view) as a new window
+    /// split alongside the active window, the way `vimcode.ui.open_view(
+    /// name, {location = "split"/"vsplit"})` is wired. `direction`/
+    /// `new_first` map onto quadraui's split-tree the same way
+    /// `Engine::split_window_with_new_first` does for an ordinary file
+    /// split — via the same `Engine::split_active_window_for_buffer`
+    /// helper, just handed a fresh scratch buffer instead of a file's.
+    ///
+    /// Shares every buffer-level and focus-level detail with
+    /// `Engine::open_plugin_view_tab` (`BufferState::plugin_view`,
+    /// `scratch_name`, `read_only`, deferred refresh,
+    /// `PluginViewHost::Tab`): rendering and key/event routing both key off
+    /// `BufferState::plugin_view` on the *active window's* buffer
+    /// (`Engine::active_plugin_view_tab`), which doesn't care whether that
+    /// window is a tab's sole window or a split sibling — only how the
+    /// window was placed into the layout differs between the two entry
+    /// points.
+    pub fn open_plugin_view_split(
+        &mut self,
+        name: &str,
+        direction: SplitDirection,
+        new_first: bool,
+    ) -> bool {
+        if !self.is_plugin_view(name) {
+            return false;
+        }
+        let title = self.plugin_view_title(name);
+        let buf_id = self.buffer_manager.create();
+        self.split_active_window_for_buffer(buf_id, direction, new_first);
+        if let Some(state) = self.buffer_manager.get_mut(buf_id) {
+            state.read_only = true;
+            state.dirty = false;
+            state.scratch_name = Some(title);
+            state.plugin_view = Some(name.to_string());
+        }
+        // See `open_plugin_view_tab`'s doc for why the refresh must be
+        // deferred when called from inside an already-running plugin
+        // callback.
+        if self.plugin_dispatch_depth == 0 {
+            self.refresh_plugin_view(name);
+        } else {
+            self.plugin_view_tab_pending_refresh.push(name.to_string());
+        }
+        let first = self
+            .plugin_views
+            .get(name)
+            .and_then(|v| v.first_focusable())
+            .unwrap_or(0);
+        self.plugin_view_focus_field(name, PluginViewHost::Tab, first);
+        true
+    }
+
+    /// Open or re-focus `name` (a `vimcode.ui.register_view` view) as the
+    /// bottom panel's docked content, the way `vimcode.ui.open_view(name,
+    /// {location = "dock"})` is wired.
+    ///
+    /// Unlike `Engine::open_plugin_view_tab`/`open_plugin_view_split`, this
+    /// never creates a new buffer/window/tab — it just re-points
+    /// `Engine::bottom_panel_kind` at `BottomPanelKind::Plugin(name)` and
+    /// opens the bottom panel, so calling this again for the same name is a
+    /// no-op beyond the refresh: "reuse by name" falls out of there being
+    /// only one dock slot, rather than needing any dedupe logic of its own.
+    ///
+    /// Only `Form`- and `TextView`-kind views paint anything useful in the
+    /// dock today (`render::paint_bottom_panel_rung`'s `Plugin` arm) —
+    /// `List`/`Tree`/`Table` kinds are accepted here (so a plugin can still
+    /// dock one) but currently paint as an empty panel, matching
+    /// `BottomPanelKind::Problems`/`Output`'s own "accepted, not yet wired"
+    /// precedent.
+    pub fn open_plugin_view_dock(&mut self, name: &str) -> bool {
+        if !self.is_plugin_view(name) {
+            return false;
+        }
+        self.bottom_panel_kind = BottomPanelKind::Plugin(name.to_string());
+        self.bottom_panel_open = true;
+        self.terminal_has_focus = false;
+        // See `open_plugin_view_tab`'s doc for why the refresh must be
+        // deferred when called from inside an already-running plugin
+        // callback.
+        if self.plugin_dispatch_depth == 0 {
+            self.refresh_plugin_view(name);
+        } else {
+            self.plugin_view_tab_pending_refresh.push(name.to_string());
+        }
+        true
+    }
+
+    /// Open or re-focus `name` (a `vimcode.ui.register_view` view) as a
+    /// centred modal over the editor, the way `vimcode.ui.open_view(name,
+    /// {location = "modal"})` is wired.
+    ///
+    /// Like the dock there is exactly one modal slot, so "reuse by name"
+    /// falls out of re-pointing [`Engine::plugin_view_modal`]: opening the
+    /// same view twice never stacks a second dialog, and opening a different
+    /// view replaces the current one. Unlike the dock, the modal takes
+    /// keyboard focus — every other panel's focus is cleared and the first
+    /// focusable field is selected, so a form is typeable the moment it
+    /// appears. `Escape` (when not consumed by the focused field), a click
+    /// outside the modal, or `vimcode.ui.close_view(name)` dismisses it
+    /// ([`Self::dismiss_plugin_view_modal`]).
+    ///
+    /// Whoever owned the keyboard beforehand (a terminal, a focused sidebar
+    /// panel, or the editor) is remembered in
+    /// [`Engine::plugin_view_modal_prev_focus`] and handed it back on
+    /// dismissal, so a modal opened over a focused panel doesn't silently
+    /// move the user to the editor. Re-opening into an already-open modal
+    /// keeps the *original* owner rather than recording "the modal".
+    ///
+    /// The modal paints `Form`- and `TextView`-kind views; other body kinds
+    /// are accepted (so a plugin can still open one) but paint an empty
+    /// modal, the same "accepted, not yet wired" precedent the dock follows.
+    pub fn open_plugin_view_modal(&mut self, name: &str) -> bool {
+        if !self.is_plugin_view(name) {
+            return false;
+        }
+        if let Some(prev) = self.plugin_view_modal.clone() {
+            self.blur_plugin_view_text_edit(&prev, PluginViewHost::Modal);
+        } else {
+            self.plugin_view_modal_prev_focus = Some(self.capture_focus_owner());
+        }
+        self.clear_sidebar_focus();
+        self.terminal_has_focus = false;
+        self.plugin_view_modal = Some(name.to_string());
+        self.plugin_view_modal_scroll_top = 0;
+        // See `open_plugin_view_tab`'s doc for why the refresh must be
+        // deferred when called from inside an already-running plugin
+        // callback.
+        if self.plugin_dispatch_depth == 0 {
+            self.refresh_plugin_view(name);
+        } else {
+            self.plugin_view_tab_pending_refresh.push(name.to_string());
+        }
+        let first = self
+            .plugin_views
+            .get(name)
+            .and_then(|v| v.first_focusable())
+            .unwrap_or(0);
+        self.plugin_view_focus_field(name, PluginViewHost::Modal, first);
+        true
+    }
+
+    /// Dismiss the plugin-view modal the way the *user* dismisses it —
+    /// `Escape`, or a click on the scrim outside the dialog. The view's
+    /// `on_event` sees a [`crate::core::plugin_ui::ViewEventKind::Dismissed`] event
+    /// (`widget_id = ""`, since no field was activated), which is how a
+    /// plugin tells "the user abandoned the dialog" from "nothing happened".
+    ///
+    /// A `TextArea` edit in progress commits on the way out (the same blur
+    /// rule every host follows); a `Text`/`Password` edit is discarded.
+    /// Focus returns to whoever held it when the modal opened. Returns
+    /// whether a modal was open.
+    ///
+    /// [`Self::close_plugin_view`] uses [`Self::close_plugin_view_modal`]
+    /// instead: a plugin that called `vimcode.ui.close_view` itself already
+    /// knows the dialog is going away.
+    pub fn dismiss_plugin_view_modal(&mut self) -> bool {
+        let Some(name) = self.close_plugin_view_modal() else {
+            return false;
+        };
+        self.dispatch_plugin_view_event(crate::core::plugin_ui::PluginViewEvent {
+            view: name,
+            widget_id: String::new(),
+            kind: crate::core::plugin_ui::ViewEventKind::Dismissed,
+        });
+        true
+    }
+
+    /// Close the plugin-view modal without telling the view it was
+    /// dismissed, returning the view it was showing (`None` when no modal
+    /// was open). The mechanical half of [`Self::dismiss_plugin_view_modal`]
+    /// — blur the in-progress edit, drop the slot, restore focus.
+    pub(crate) fn close_plugin_view_modal(&mut self) -> Option<String> {
+        let name = self.plugin_view_modal.take()?;
+        // `blur_plugin_view_text_edit` reads the modal's selection, which
+        // survives `take()` above — only the slot's name is cleared.
+        self.blur_plugin_view_text_edit(&name, PluginViewHost::Modal);
+        self.plugin_view_combo_edit = None;
+        self.plugin_view_number_edit = None;
+        if let Some(prev) = self.plugin_view_modal_prev_focus.take() {
+            self.restore_focus_owner(prev);
+        }
+        Some(name)
+    }
+
+    /// Open (or re-declare) `name` (a `vimcode.ui.register_view` view) as a
+    /// floating overlay, the way `vimcode.ui.open_view(name, {location =
+    /// "float", anchor = {...}, ...})` is wired.
+    ///
+    /// Unlike every other host, calling this again for a `name` that is
+    /// already an open float does not re-focus anything — a float never
+    /// takes the keyboard by itself (`spec.focusable` is stored for a later
+    /// rung to read, nothing in this crate consults it yet) — it just
+    /// overwrites the stored [`crate::core::plugin_ui::PluginViewFloatSpec`],
+    /// so re-opening with a new `anchor` moves it. Any number of distinctly
+    /// named floats may be open at once; see [`Engine::plugin_views_float`]'s
+    /// doc for why this is a map rather than a single reusable slot.
+    ///
+    /// Resolving `spec.anchor` into an on-screen rect and actually painting
+    /// the view's content is later wiring this method does not do — it only
+    /// records that `name` is now a declared float and (deferred-)refreshes
+    /// its content, the same as every other `open_plugin_view_*`.
+    pub fn open_plugin_view_float(
+        &mut self,
+        name: &str,
+        spec: crate::core::plugin_ui::PluginViewFloatSpec,
+    ) -> bool {
+        if !self.is_plugin_view(name) {
+            return false;
+        }
+        self.plugin_views_float.insert(name.to_string(), spec);
+        // See `open_plugin_view_tab`'s doc for why the refresh must be
+        // deferred when called from inside an already-running plugin
+        // callback.
+        if self.plugin_dispatch_depth == 0 {
+            self.refresh_plugin_view(name);
+        } else {
+            self.plugin_view_tab_pending_refresh.push(name.to_string());
+        }
+        true
+    }
+
+    /// Close the float named `name`, the way `vimcode.ui.close_view(name)`
+    /// is wired for a `location = "float"` view. Returns whether a float by
+    /// that name was open.
+    pub(crate) fn close_plugin_view_float(&mut self, name: &str) -> bool {
+        if self.plugin_views_float.remove(name).is_none() {
+            return false;
+        }
+        // Mirrors `close_plugin_view_modal`'s own blur call — a no-op today
+        // since nothing primes `plugin_view_text_edit` for a float-hosted
+        // field yet (`PluginViewHost::Float`'s doc), but kept so a closed
+        // float can never leave behind a stale text-edit buffer tagged with
+        // its own view name once that wiring exists.
+        self.blur_plugin_view_text_edit(name, PluginViewHost::Float);
+        true
+    }
+
+    /// Snapshot the keyboard-focus owners [`Self::open_plugin_view_modal`]
+    /// is about to clear.
+    fn capture_focus_owner(&self) -> PluginViewModalFocus {
+        PluginViewModalFocus {
+            terminal: self.terminal_has_focus,
+            explorer: self.explorer_has_focus,
+            search: self.search_has_focus,
+            source_control: self.sc_has_focus,
+            debug: self.dap_sidebar_has_focus,
+            extensions: self.ext_sidebar_has_focus,
+            ai: self.ai_has_focus,
+            settings: self.settings_has_focus,
+            settings_modal_open: self.settings_modal_open,
+            ext_panel: self.ext_panel_has_focus,
+            activity_bar: self.activity_bar_focused,
+        }
+    }
+
+    /// Hand the keyboard back to whoever [`Self::capture_focus_owner`]
+    /// recorded. An all-`false` snapshot (the editor had focus) restores
+    /// nothing, which is exactly right: the modal already left every flag
+    /// cleared.
+    fn restore_focus_owner(&mut self, prev: PluginViewModalFocus) {
+        self.terminal_has_focus = prev.terminal;
+        self.explorer_has_focus = prev.explorer;
+        // Assigned rather than routed through `search_set_focus`: that is a
+        // focus-*grant* path, which re-seeds the search query from the
+        // visual selection. Handing focus back must not rewrite what the
+        // user had typed.
+        self.search_has_focus = prev.search;
+        // `sc_set_focus` keeps the engine flag and `sc_sidebar` in
+        // sync; setting the flag alone would leave the panel painting
+        // unfocused.
+        self.sc_set_focus(prev.source_control);
+        self.dap_sidebar_has_focus = prev.debug;
+        self.ext_sidebar_has_focus = prev.extensions;
+        self.ai_has_focus = prev.ai;
+        self.settings_has_focus = prev.settings;
+        self.settings_modal_open = prev.settings_modal_open;
+        self.ext_panel_has_focus = prev.ext_panel;
+        self.activity_bar_focused = prev.activity_bar;
+        self.app_shell
+            .set_activity_keyboard_focused(prev.activity_bar);
+    }
+
+    /// Route a key to the open plugin-view modal. Every key is consumed
+    /// while a modal is open — it is modal — and an `Escape` the focused
+    /// field doesn't claim for itself dismisses the modal. Returns `false`
+    /// only when no modal is open.
+    pub(crate) fn handle_plugin_view_modal_key(
+        &mut self,
+        key: &str,
+        ctrl: bool,
+        unicode: Option<char>,
+    ) -> bool {
+        let Some(name) = self.plugin_view_modal.clone() else {
+            return false;
+        };
+        let claimed = self.handle_plugin_view_key(&name, key, ctrl, unicode, PluginViewHost::Modal);
+        if !claimed && key == "Escape" {
+            self.dismiss_plugin_view_modal();
+        }
+        true
+    }
+
+    /// Close every tab, split window, dock slot and modal showing `name`
+    /// (a `vimcode.ui.register_view` view), the way
+    /// `vimcode.ui.close_view(name)` is wired.
+    ///
+    /// `None` when `name` isn't a registered view at all — the Lua wrapper
+    /// turns that into a loud error, matching `vimcode.ui.open_view`'s "fail
+    /// loudly at the Lua/Rust boundary" convention. `Some(false)` when `name`
+    /// is registered but not currently open as a tab, split, dock or modal — with
+    /// one caveat: if `name`'s only remaining window is the editor's one
+    /// remaining window overall, the "refuse to close the last window"
+    /// guard below also reports `Some(false)`, even though the view is
+    /// still open. A caller cannot tell the two apart from the return value
+    /// alone; `vimcode.ui.close_view`'s doc in `EXTENSIONS.md` covers this.
+    ///
+    /// Each matching editor-area window is closed via `Engine::close_window`
+    /// — the same path `<C-w>c`/`:q` use — so its "refuse to close the very
+    /// last window in the very last tab of the very last group" guard
+    /// applies here too: a plugin cannot use this to quit vimcode. Closing a
+    /// window that is the sole window of its tab therefore closes the tab,
+    /// matching `Engine::open_plugin_view_tab`'s doc ("closes like any
+    /// tab"). That guard's own side effect of setting `self.message` is
+    /// swallowed here — it names an engine-internal action the caller never
+    /// asked for, and the boolean return already carries "didn't close".
+    ///
+    /// Picks windows to close in ascending `WindowId` order (rather than
+    /// `HashMap` iteration order) so which window is closed — and, when the
+    /// guard above stops the loop partway through several matches, which
+    /// one survives — is reproducible rather than incidental to hashing.
+    /// Restores the caller's own active window afterwards, provided that
+    /// window wasn't itself one of the ones just closed — closing a
+    /// background view must not leave the user's own active tab/group
+    /// switched to wherever the last closed window happened to leave focus.
+    pub fn close_plugin_view(&mut self, name: &str) -> Option<bool> {
+        if !self.is_plugin_view(name) {
+            return None;
+        }
+        let caller_active = self.active_window_id();
+        let message_before_close = self.message.clone();
+        let mut closed = false;
+        if self.plugin_view_modal.as_deref() == Some(name) {
+            // No `Dismissed` event: the plugin asked for this close itself.
+            self.close_plugin_view_modal();
+            closed = true;
+        }
+        if self.close_plugin_view_float(name) {
+            closed = true;
+        }
+        if let BottomPanelKind::Plugin(dock_name) = &self.bottom_panel_kind {
+            if self.bottom_panel_open && dock_name == name {
+                self.bottom_panel_open = false;
+                closed = true;
+            }
+        }
+        // One window at a time, re-scanning after each close: `close_window`
+        // mutates `self.windows` and the active tab's layout (and may remove
+        // a whole tab), so holding an iterator across it would be invalid.
+        loop {
+            let windows = &self.windows;
+            let buffer_manager = &self.buffer_manager;
+            let mut matches: Vec<WindowId> = windows
+                .iter()
+                .filter(|(_, w)| {
+                    buffer_manager
+                        .get(w.buffer_id)
+                        .is_some_and(|s| s.plugin_view.as_deref() == Some(name))
+                })
+                .map(|(&wid, _)| wid)
+                .collect();
+            matches.sort_by_key(|wid| wid.0);
+            let Some(window_id) = matches.into_iter().next() else {
+                break;
+            };
+            self.activate_window(window_id);
+            if self.close_window() {
+                closed = true;
+            } else {
+                // Only fails when this is the editor's one remaining window
+                // overall — further attempts would just loop forever on the
+                // same window. Undo the guard's "Cannot close last window"
+                // message; it is an editor-internal detail the caller never
+                // asked for, not something `vimcode.ui.close_view` should
+                // surface as a side effect of its return value.
+                self.message = message_before_close;
+                break;
+            }
+        }
+        if self.windows.contains_key(&caller_active) && self.active_window_id() != caller_active {
+            self.activate_window(caller_active);
+        }
+        Some(closed)
+    }
+
+    /// Handle a scroll event on the bottom panel's docked plugin view
+    /// (`"plugin_dock"`'s scroll surface). No-op when the bottom panel
+    /// isn't currently showing a `BottomPanelKind::Plugin`, or that view
+    /// isn't `TextView`-kind (`List`/`Tree`/`Table`/`Form` dock bodies don't
+    /// scroll via this path yet).
+    pub fn handle_plugin_view_dock_scroll(&mut self, delta_y: f32) {
+        let BottomPanelKind::Plugin(name) = &self.bottom_panel_kind else {
+            return;
+        };
+        let name = name.clone();
+        let step = (delta_y.abs() * 3.0).ceil() as i32 * delta_y.signum() as i32;
+        crate::render::scroll_plugin_view_text(self, &name, PluginViewHost::Dock, step);
+    }
+
+    /// Read the selection index for `host`. Always `0` for `Float` — see
+    /// `PluginViewHost::Float`'s doc.
     pub(crate) fn plugin_view_selected(&self, host: PluginViewHost) -> usize {
         match host {
             PluginViewHost::Sidebar => self.ext_panel_selected,
             PluginViewHost::Tab => self.plugin_view_tab_selected,
+            PluginViewHost::Dock => self.plugin_view_dock_selected,
+            PluginViewHost::Modal => self.plugin_view_modal_selected,
+            PluginViewHost::Float => 0,
         }
     }
 
-    /// Write the selection index for `host`.
+    /// Write the selection index for `host`. A no-op for `Float`.
     pub(crate) fn set_plugin_view_selected(&mut self, host: PluginViewHost, idx: usize) {
         match host {
             PluginViewHost::Sidebar => self.ext_panel_selected = idx,
             PluginViewHost::Tab => self.plugin_view_tab_selected = idx,
+            PluginViewHost::Dock => self.plugin_view_dock_selected = idx,
+            PluginViewHost::Modal => self.plugin_view_modal_selected = idx,
+            PluginViewHost::Float => {}
         }
     }
 
     /// Read the scroll offset for `host` (#1631 — `List`/`Table`/`TextView`
     /// body kinds reuse the same flat scroll state a field-stack view uses,
-    /// rather than a parallel field per body kind).
+    /// rather than a parallel field per body kind). Always `0` for `Float`.
     pub(crate) fn plugin_view_scroll_top(&self, host: PluginViewHost) -> usize {
         match host {
             PluginViewHost::Sidebar => self.ext_panel_scroll_top,
             PluginViewHost::Tab => self.plugin_view_tab_scroll_top,
+            PluginViewHost::Dock => self.plugin_view_dock_scroll_top,
+            PluginViewHost::Modal => self.plugin_view_modal_scroll_top,
+            PluginViewHost::Float => 0,
         }
     }
 
-    /// Write the scroll offset for `host`.
+    /// Write the scroll offset for `host`. A no-op for `Float`.
     pub(crate) fn set_plugin_view_scroll_top(&mut self, host: PluginViewHost, offset: usize) {
         match host {
             PluginViewHost::Sidebar => self.ext_panel_scroll_top = offset,
             PluginViewHost::Tab => self.plugin_view_tab_scroll_top = offset,
+            PluginViewHost::Dock => self.plugin_view_dock_scroll_top = offset,
+            PluginViewHost::Modal => self.plugin_view_modal_scroll_top = offset,
+            PluginViewHost::Float => {}
         }
     }
 
@@ -432,18 +1000,52 @@ impl Engine {
     /// editable column (`render::handle_plugin_view_table_key`'s
     /// `current_col`) do that themselves, the same "read-time clamp"
     /// contract `Engine::plugin_view_selected` uses for a stale row index.
+    /// Always `0` for `Float`.
     pub(crate) fn plugin_view_table_col(&self, host: PluginViewHost) -> usize {
         match host {
             PluginViewHost::Sidebar => self.ext_panel_table_col,
             PluginViewHost::Tab => self.plugin_view_tab_table_col,
+            PluginViewHost::Dock => self.plugin_view_dock_table_col,
+            PluginViewHost::Modal => self.plugin_view_modal_table_col,
+            PluginViewHost::Float => 0,
         }
     }
 
-    /// Write the selected-column index for `host`'s `Table`-kind view.
+    /// Write the selected-column index for `host`'s `Table`-kind view. A
+    /// no-op for `Float`.
     pub(crate) fn set_plugin_view_table_col(&mut self, host: PluginViewHost, col: usize) {
         match host {
             PluginViewHost::Sidebar => self.ext_panel_table_col = col,
             PluginViewHost::Tab => self.plugin_view_tab_table_col = col,
+            PluginViewHost::Dock => self.plugin_view_dock_table_col = col,
+            PluginViewHost::Modal => self.plugin_view_modal_table_col = col,
+            PluginViewHost::Float => {}
+        }
+    }
+
+    /// Read the sub-focus index within `host`'s currently-focused `Buttons`/
+    /// `Toggles` row — see `Engine::ext_panel_row_focus`'s doc. Meaningless
+    /// when the focused field isn't one of those two kinds; callers that
+    /// care always check the field kind first. Always `0` for `Float`.
+    pub(crate) fn plugin_view_row_focus(&self, host: PluginViewHost) -> usize {
+        match host {
+            PluginViewHost::Sidebar => self.ext_panel_row_focus,
+            PluginViewHost::Tab => self.plugin_view_tab_row_focus,
+            PluginViewHost::Dock => self.plugin_view_dock_row_focus,
+            PluginViewHost::Modal => self.plugin_view_modal_row_focus,
+            PluginViewHost::Float => 0,
+        }
+    }
+
+    /// Write the sub-focus index within `host`'s currently-focused `Buttons`/
+    /// `Toggles` row. A no-op for `Float`.
+    pub(crate) fn set_plugin_view_row_focus(&mut self, host: PluginViewHost, idx: usize) {
+        match host {
+            PluginViewHost::Sidebar => self.ext_panel_row_focus = idx,
+            PluginViewHost::Tab => self.plugin_view_tab_row_focus = idx,
+            PluginViewHost::Dock => self.plugin_view_dock_row_focus = idx,
+            PluginViewHost::Modal => self.plugin_view_modal_row_focus = idx,
+            PluginViewHost::Float => {}
         }
     }
 
@@ -469,24 +1071,84 @@ impl Engine {
                     self.plugin_view_tab_scroll_top = sel.saturating_sub(ROWS - 1);
                 }
             }
+            PluginViewHost::Dock => {
+                const ROWS: usize = 20;
+                let sel = self.plugin_view_dock_selected;
+                if sel < self.plugin_view_dock_scroll_top {
+                    self.plugin_view_dock_scroll_top = sel;
+                } else if sel >= self.plugin_view_dock_scroll_top + ROWS {
+                    self.plugin_view_dock_scroll_top = sel.saturating_sub(ROWS - 1);
+                }
+            }
+            PluginViewHost::Modal => {
+                const ROWS: usize = 20;
+                let sel = self.plugin_view_modal_selected;
+                if sel < self.plugin_view_modal_scroll_top {
+                    self.plugin_view_modal_scroll_top = sel;
+                } else if sel >= self.plugin_view_modal_scroll_top + ROWS {
+                    self.plugin_view_modal_scroll_top = sel.saturating_sub(ROWS - 1);
+                }
+            }
+            PluginViewHost::Float => {}
         }
     }
 
     /// Move `host`'s keyboard focus to field `idx` of view `name`: blurs
     /// whatever text edit was in progress on the previously-focused field
     /// (committing it first if it was a `TextArea`, discarding otherwise —
-    /// see [`Self::blur_plugin_view_text_edit`]), moves the selection, and
-    /// primes [`Engine::plugin_view_text_edit`] if the newly-focused field is
-    /// a `Text`/`Password`/`TextArea` kind.
+    /// see [`Self::blur_plugin_view_text_edit`]), discards whatever
+    /// `combo_box` edit was in progress *for a field other than `idx`*
+    /// (same "discard, don't commit" contract as `Text`/`Password` — there
+    /// is no equivalent of `TextArea`'s blur-commits-the-buffer carve-out
+    /// here), moves the selection, and primes [`Engine::plugin_view_text_edit`]
+    /// if the newly-focused field is a `Text`/`Password`/`TextArea` kind.
     ///
     /// The single entry point for changing which field a plugin view's
     /// keyboard focus is on — every navigation path (initial panel/tab focus,
     /// `j`/`k`/`Tab`/`BackTab`, a mouse click) routes through this so blur/
-    /// prime can never be skipped on one path and not another.
+    /// prime can never be skipped on one path and not another. That includes
+    /// `render::handle_plugin_view_ui_event`'s own re-assertion of the
+    /// *already*-focused field after every mouse click or forwarded key (so
+    /// selection follows a click) — a `combo_box` key is itself forwarded
+    /// through that same function (see
+    /// `Engine::handle_plugin_view_key`'s combo-box branch), so this must
+    /// not discard the edit state a key's own handling just wrote when
+    /// `idx` still names the field that state belongs to.
     pub(crate) fn plugin_view_focus_field(&mut self, name: &str, host: PluginViewHost, idx: usize) {
         self.blur_plugin_view_text_edit(name, host);
+        let still_focused = self.plugin_view_combo_edit.as_ref().is_some_and(|state| {
+            self.plugin_views
+                .get(name)
+                .and_then(|v| v.fields.get(idx))
+                .is_some_and(|f| state.view == name && state.field_id == f.id)
+        });
+        if !still_focused {
+            self.plugin_view_combo_edit = None;
+        }
+        let still_focused_number = self.plugin_view_number_edit.as_ref().is_some_and(|state| {
+            self.plugin_views
+                .get(name)
+                .and_then(|v| v.fields.get(idx))
+                .is_some_and(|f| state.view == name && state.field_id == f.id)
+        });
+        if !still_focused_number {
+            self.plugin_view_number_edit = None;
+        }
         self.set_plugin_view_selected(host, idx);
         self.prime_plugin_view_text_edit(name, idx);
+        // Reseed the row sub-focus (see `Engine::ext_panel_row_focus`'s doc)
+        // to the newly-focused field's first enabled item every time focus
+        // moves — including re-entering the same `Buttons`/`Toggles` row —
+        // so a stale position from a different field, or from this same
+        // row's last visit, never carries over.
+        let first_enabled = self
+            .plugin_views
+            .get(name)
+            .and_then(|v| v.fields.get(idx))
+            .and_then(|f| plugin_view_row_item_indices(&f.kind))
+            .and_then(|indices| indices.first().copied())
+            .unwrap_or(0);
+        self.set_plugin_view_row_focus(host, first_enabled);
     }
 
     /// Commit-or-discard whatever [`Engine::plugin_view_text_edit`] holds for
@@ -568,15 +1230,31 @@ impl Engine {
     /// chrome to fall through to (`keys.rs`'s caller just drops the key).
     ///
     /// Navigation skips rows that cannot emit events (`label`, `read_only`,
-    /// `disabled`), so `j`/`k`/`Tab`/`BackTab` never park the selection
-    /// somewhere `Enter` does nothing.
+    /// `disabled`), so `j`/`k`/`Tab`/`BackTab`/`ISO_Left_Tab` never park the
+    /// selection somewhere `Enter` does nothing.
     ///
     /// When the focused row is a `Text`/`Password`/`TextArea` field, every key
-    /// except `Tab`/`BackTab` (field-to-field navigation always wins, so a
-    /// view is never a keyboard trap) is handed to
+    /// except `Tab`/`BackTab`/`ISO_Left_Tab` (field-to-field navigation always
+    /// wins, so a view is never a keyboard trap) is handed to
     /// [`Self::handle_plugin_view_text_key`] instead — typed characters must
     /// insert into the field rather than double as `j`/`k` navigation once a
     /// field can actually take text.
+    ///
+    /// When the focused row is a `Date` field, `Left`/`Right`/`Up`/`Down`/
+    /// `PageUp`/`PageDown`/`Enter` are forwarded to the shared
+    /// `quadraui::ScrolledForm` as a `KeyPressed` event — the same
+    /// controller a mouse click on the field already routes through (see
+    /// `render::handle_plugin_view_ui_event`) — because `quadraui::DatePicker`
+    /// only exposes keyboard scrub-and-confirm navigation; there is no
+    /// click-driven day selection to fall back to. `j`/`k`/`g`/`G` keep their
+    /// ordinary field-to-field meaning so vim navigation is never shadowed.
+    ///
+    /// When the focused row is a `combo_box` field, every key the embedded
+    /// `quadraui::ComboBox` recognises — typed characters, `Backspace`,
+    /// `Up`/`Down`, `Enter`, `Escape` — is forwarded the same way, through
+    /// [`combo_box_key_from`]: `j`/`k`/`g`/`G` are *not* preserved as
+    /// navigation here (unlike `Date`'s), since this field is free text and
+    /// those letters must be insertable.
     pub(crate) fn handle_plugin_view_key(
         &mut self,
         name: &str,
@@ -606,16 +1284,18 @@ impl Engine {
                 "text_view" => {
                     crate::render::handle_plugin_view_text_key(self, name, host, key, 10)
                 }
+                "message_list" => {
+                    crate::render::handle_plugin_view_message_list_key(self, name, host, key, 10)
+                }
+                // `Image` is display-only — no keyboard handling of its own.
                 _ => false,
             };
         }
 
         let focusable: Vec<usize> = view
-            .fields
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| f.is_interactive() && !f.disabled)
-            .map(|(i, _)| i)
+            .visible_field_indices()
+            .into_iter()
+            .filter(|&i| view.fields[i].is_interactive() && !view.fields[i].disabled)
             .collect();
         let selected = self.plugin_view_selected(host);
         let is_text_field = view.fields.get(selected).is_some_and(|f| {
@@ -625,6 +1305,29 @@ impl Engine {
                     ViewFieldKind::Text { .. }
                         | ViewFieldKind::Password { .. }
                         | ViewFieldKind::TextArea { .. }
+                )
+        });
+        let is_date_field = view
+            .fields
+            .get(selected)
+            .is_some_and(|f| !f.disabled && matches!(f.kind, ViewFieldKind::Date { .. }));
+        let is_combo_box_field = view
+            .fields
+            .get(selected)
+            .is_some_and(|f| !f.disabled && matches!(f.kind, ViewFieldKind::ComboBox { .. }));
+        let is_number_input_field = view
+            .fields
+            .get(selected)
+            .is_some_and(|f| !f.disabled && matches!(f.kind, ViewFieldKind::NumberInput { .. }));
+        let is_radio_group_field = view
+            .fields
+            .get(selected)
+            .is_some_and(|f| !f.disabled && matches!(f.kind, ViewFieldKind::RadioGroup { .. }));
+        let is_button_row_field = view.fields.get(selected).is_some_and(|f| {
+            !f.disabled
+                && matches!(
+                    f.kind,
+                    ViewFieldKind::Buttons { .. } | ViewFieldKind::Toggles { .. }
                 )
         });
 
@@ -642,7 +1345,11 @@ impl Engine {
                 self.plugin_view_ensure_visible(host);
                 return true;
             }
-            "BackTab" => {
+            // `"ISO_Left_Tab"` is what `render::engine_key_from_ui` actually
+            // emits for Shift+Tab on both backends (`NamedKey::BackTab` ->
+            // `"ISO_Left_Tab"`); `"BackTab"` is kept so a caller that passes
+            // the raw named-key spelling still works.
+            "BackTab" | "ISO_Left_Tab" => {
                 let prev = focusable
                     .iter()
                     .rev()
@@ -658,8 +1365,210 @@ impl Engine {
             _ => {}
         }
 
+        if is_date_field {
+            let named = match key {
+                "Left" => Some(quadraui::NamedKey::Left),
+                "Right" => Some(quadraui::NamedKey::Right),
+                "Up" => Some(quadraui::NamedKey::Up),
+                "Down" => Some(quadraui::NamedKey::Down),
+                "PageUp" | "Page_Up" => Some(quadraui::NamedKey::PageUp),
+                "PageDown" | "Page_Down" => Some(quadraui::NamedKey::PageDown),
+                "Enter" | "Return" => Some(quadraui::NamedKey::Enter),
+                _ => None,
+            };
+            if let Some(named) = named {
+                let event = quadraui::UiEvent::KeyPressed {
+                    key: quadraui::Key::Named(named),
+                    modifiers: quadraui::Modifiers {
+                        ctrl,
+                        ..Default::default()
+                    },
+                    repeat: false,
+                };
+                return match host {
+                    PluginViewHost::Sidebar => {
+                        let rect = self.plugin_view_form_rect.get();
+                        crate::render::handle_plugin_view_ui_event(self, &event, rect)
+                    }
+                    PluginViewHost::Tab => {
+                        let rect = self.plugin_view_tab_form_rect.get();
+                        crate::render::handle_plugin_view_tab_ui_event(self, name, &event, rect)
+                    }
+                    PluginViewHost::Modal => {
+                        let rect = self.plugin_view_modal_form_rect.get();
+                        crate::render::handle_plugin_view_modal_ui_event(self, name, &event, rect)
+                    }
+                    // Neither the dock nor a float holds keyboard focus
+                    // (see `PluginViewHost::Float`'s doc), so a Date-field
+                    // key never actually reaches this arm in practice; it
+                    // exists only to keep the match exhaustive.
+                    PluginViewHost::Dock | PluginViewHost::Float => false,
+                };
+            }
+        }
+
+        // `combo_box`: forward every key the embedded `quadraui::ComboBox`
+        // recognises (typed characters, `Backspace`, `Up`/`Down`, `Enter`,
+        // `Escape`) to the shared `quadraui::ScrolledForm`, which drives
+        // its filtering/highlight/commit/cancel logic directly — see
+        // `combo_box_key_from`'s doc for why a key it has no path for at
+        // all (`Home`/`End`/`Delete`/`Left`/`Right`/function keys) instead
+        // falls through to the generic dispatch below, same as an
+        // unclaimed key on any other field kind.
+        if is_combo_box_field {
+            if let Some(quadraui_key) = combo_box_key_from(key, unicode) {
+                let event = quadraui::UiEvent::KeyPressed {
+                    key: quadraui_key,
+                    modifiers: quadraui::Modifiers {
+                        ctrl,
+                        ..Default::default()
+                    },
+                    repeat: false,
+                };
+                return match host {
+                    PluginViewHost::Sidebar => {
+                        let rect = self.plugin_view_form_rect.get();
+                        crate::render::handle_plugin_view_ui_event(self, &event, rect)
+                    }
+                    PluginViewHost::Tab => {
+                        let rect = self.plugin_view_tab_form_rect.get();
+                        crate::render::handle_plugin_view_tab_ui_event(self, name, &event, rect)
+                    }
+                    PluginViewHost::Modal => {
+                        let rect = self.plugin_view_modal_form_rect.get();
+                        crate::render::handle_plugin_view_modal_ui_event(self, name, &event, rect)
+                    }
+                    // Neither the dock nor a float holds keyboard focus
+                    // (see the `Date` arm's identical comment above), so a
+                    // `combo_box` key never actually reaches this arm in
+                    // practice.
+                    PluginViewHost::Dock | PluginViewHost::Float => false,
+                };
+            }
+        }
+
+        // `number_input`: forward every key the embedded
+        // `quadraui::NumberInput` recognises (digits/`-`/`.`, `Backspace`,
+        // `Up`/`Down`, `Enter`, `Escape`) to the shared
+        // `quadraui::ScrolledForm`, which drives its draft/step/commit/
+        // cancel logic directly — see `number_input_key_from`'s doc for why
+        // a key it has no path for at all (letters, `Home`/`End`/`Left`/
+        // `Right`/function keys) instead falls through to the generic
+        // dispatch below, same as an unclaimed key on any other field kind.
+        if is_number_input_field {
+            if let Some(quadraui_key) = number_input_key_from(key, unicode) {
+                let event = quadraui::UiEvent::KeyPressed {
+                    key: quadraui_key,
+                    modifiers: quadraui::Modifiers {
+                        ctrl,
+                        ..Default::default()
+                    },
+                    repeat: false,
+                };
+                return match host {
+                    PluginViewHost::Sidebar => {
+                        let rect = self.plugin_view_form_rect.get();
+                        crate::render::handle_plugin_view_ui_event(self, &event, rect)
+                    }
+                    PluginViewHost::Tab => {
+                        let rect = self.plugin_view_tab_form_rect.get();
+                        crate::render::handle_plugin_view_tab_ui_event(self, name, &event, rect)
+                    }
+                    PluginViewHost::Modal => {
+                        let rect = self.plugin_view_modal_form_rect.get();
+                        crate::render::handle_plugin_view_modal_ui_event(self, name, &event, rect)
+                    }
+                    // Neither the dock nor a float holds keyboard focus
+                    // (see the `Date` arm's identical comment above), so a
+                    // `number_input` key never actually reaches this arm in
+                    // practice.
+                    PluginViewHost::Dock | PluginViewHost::Float => false,
+                };
+            }
+        }
+
+        // `radio_group`: forward `Up`/`Left`/`Down`/`Right` to the shared
+        // `quadraui::ScrolledForm`, which drives the embedded
+        // `RadioGroup`'s own cursor movement (wrapping, skipping disabled
+        // options) and fires `FormEvent::RadioChanged` immediately — no
+        // separate confirm step, so there is nothing for `Enter`/`Space` to
+        // do on this field kind (unlike `Dropdown`/`Segmented`'s own
+        // Enter/Space-cycles-the-value handling below). Every other key
+        // falls through to the generic dispatch, same as an unclaimed key
+        // on any other field kind.
+        if is_radio_group_field {
+            let named = match key {
+                "Left" => Some(quadraui::NamedKey::Left),
+                "Right" => Some(quadraui::NamedKey::Right),
+                "Up" => Some(quadraui::NamedKey::Up),
+                "Down" => Some(quadraui::NamedKey::Down),
+                _ => None,
+            };
+            if let Some(named) = named {
+                let event = quadraui::UiEvent::KeyPressed {
+                    key: quadraui::Key::Named(named),
+                    modifiers: quadraui::Modifiers {
+                        ctrl,
+                        ..Default::default()
+                    },
+                    repeat: false,
+                };
+                return match host {
+                    PluginViewHost::Sidebar => {
+                        let rect = self.plugin_view_form_rect.get();
+                        crate::render::handle_plugin_view_ui_event(self, &event, rect)
+                    }
+                    PluginViewHost::Tab => {
+                        let rect = self.plugin_view_tab_form_rect.get();
+                        crate::render::handle_plugin_view_tab_ui_event(self, name, &event, rect)
+                    }
+                    PluginViewHost::Modal => {
+                        let rect = self.plugin_view_modal_form_rect.get();
+                        crate::render::handle_plugin_view_modal_ui_event(self, name, &event, rect)
+                    }
+                    // Neither the dock nor a float holds keyboard focus
+                    // (see the `Date` arm's identical comment above), so a
+                    // `radio_group` key never actually reaches this arm in
+                    // practice.
+                    PluginViewHost::Dock | PluginViewHost::Float => false,
+                };
+            }
+        }
+
         if is_text_field {
             return self.handle_plugin_view_text_key(name, host, selected, key, ctrl, unicode);
+        }
+
+        // `buttons`/`toggles`: `Left`/`Right` (and vim's `h`/`l`) move the
+        // sub-focus within the row, skipping disabled items, never wrapping
+        // past either end — see `Engine::ext_panel_row_focus`'s doc for how
+        // it's seeded/reset. `Enter`/`Space`'s own arm below reads this same
+        // index instead of always resolving to the row's first item.
+        if is_button_row_field {
+            let step: i32 = match key {
+                "Left" | "h" => -1,
+                "Right" | "l" => 1,
+                _ => 0,
+            };
+            if step != 0 {
+                let indices = self
+                    .plugin_views
+                    .get(name)
+                    .and_then(|v| v.fields.get(selected))
+                    .and_then(|f| plugin_view_row_item_indices(&f.kind))
+                    .unwrap_or_default();
+                if !indices.is_empty() {
+                    let current = self.plugin_view_row_focus(host);
+                    let pos = indices.iter().position(|&i| i == current).unwrap_or(0);
+                    let next_pos = if step < 0 {
+                        pos.saturating_sub(1)
+                    } else {
+                        (pos + 1).min(indices.len() - 1)
+                    };
+                    self.set_plugin_view_row_focus(host, indices[next_pos]);
+                }
+                return true;
+            }
         }
 
         match key {
@@ -695,6 +1604,9 @@ impl Engine {
                 match host {
                     PluginViewHost::Sidebar => self.ext_panel_scroll_top = 0,
                     PluginViewHost::Tab => self.plugin_view_tab_scroll_top = 0,
+                    PluginViewHost::Dock => self.plugin_view_dock_scroll_top = 0,
+                    PluginViewHost::Modal => self.plugin_view_modal_scroll_top = 0,
+                    PluginViewHost::Float => {}
                 }
                 true
             }
@@ -719,20 +1631,41 @@ impl Engine {
                 // the activation implies and the next `render` reflects whatever
                 // the handler decided to store. Nothing is mutated here.
                 let (widget_id, kind) = match &field.kind {
-                    ViewFieldKind::Button => (field.id.clone(), ViewEventKind::ButtonClicked),
+                    ViewFieldKind::Button { .. } => {
+                        (field.id.clone(), ViewEventKind::ButtonClicked)
+                    }
                     ViewFieldKind::Toggle { value } => (
                         field.id.clone(),
                         ViewEventKind::ToggleChanged { value: !*value },
                     ),
-                    ViewFieldKind::Toggles { toggles } => match toggles.first() {
-                        Some(t) => (
-                            t.id.clone(),
-                            ViewEventKind::ToggleChanged { value: !t.value },
-                        ),
-                        None => return true,
-                    },
+                    ViewFieldKind::Toggles { toggles } => {
+                        // `ext_panel_row_focus`'s sub-focus index, when it
+                        // names a toggle that still exists; the row's first
+                        // one otherwise (freshly focused, or a stale index
+                        // from a `render` that shrank the list without a
+                        // refocus).
+                        let current = self.plugin_view_row_focus(host);
+                        match toggles.get(current).or_else(|| toggles.first()) {
+                            Some(t) => (
+                                t.id.clone(),
+                                ViewEventKind::ToggleChanged { value: !t.value },
+                            ),
+                            None => return true,
+                        }
+                    }
                     ViewFieldKind::Buttons { buttons } => {
-                        match buttons.iter().find(|b| !b.disabled) {
+                        // Same sub-focus contract as `Toggles` above, but
+                        // additionally skipping over a disabled button —
+                        // `Engine::plugin_view_focus_field` never seeds the
+                        // index onto one, but a `render` can disable the
+                        // currently sub-focused button without moving
+                        // field-level focus off the row.
+                        let current = self.plugin_view_row_focus(host);
+                        let chosen = buttons
+                            .get(current)
+                            .filter(|b| !b.disabled)
+                            .or_else(|| buttons.iter().find(|b| !b.disabled));
+                        match chosen {
                             Some(b) => (b.id.clone(), ViewEventKind::ButtonClicked),
                             None => return true,
                         }
@@ -757,6 +1690,15 @@ impl Engine {
                             ViewEventKind::SegmentedChanged { selected: next },
                         )
                     }
+                    ViewFieldKind::ComboBox { .. } => {
+                        // Unreachable: `is_combo_box_field` routes every key
+                        // for a focused `combo_box` field to the shared
+                        // `quadraui::ScrolledForm` above, including
+                        // `Enter`/`Space` (`Space` is just `Key::Char(' ')`
+                        // to the embedded `ComboBox`, appended to the filter
+                        // text like any other character).
+                        return true;
+                    }
                     ViewFieldKind::Text { .. }
                     | ViewFieldKind::Password { .. }
                     | ViewFieldKind::TextArea { .. } => {
@@ -766,6 +1708,73 @@ impl Engine {
                         return true;
                     }
                     ViewFieldKind::Label | ViewFieldKind::ReadOnly { .. } => return true,
+                    ViewFieldKind::Date { .. } => {
+                        // Reached only for `Space`, which is not one of the
+                        // `DatePicker`'s own navigation keys: Enter is already
+                        // intercepted above (see `is_date_field`) and forwarded to
+                        // the `ScrolledForm` to confirm the scrubbed day.
+                        return true;
+                    }
+                    ViewFieldKind::Slider {
+                        value,
+                        min,
+                        max,
+                        step,
+                    } => {
+                        // `quadraui::ScrolledForm` has no native keyboard path
+                        // for a slider (unlike `Date`'s scrub-and-confirm), so
+                        // Enter/Space steps and reaches the plugin directly —
+                        // there is no separate confirm step.
+                        let next = (*value + *step).min(*max).max(*min);
+                        (
+                            field.id.clone(),
+                            ViewEventKind::SliderChanged { value: next },
+                        )
+                    }
+                    ViewFieldKind::Color { .. } => {
+                        // No native click or keyboard path exists anywhere
+                        // for `ColorPicker` (see `ViewFieldKind::Color`'s
+                        // doc) — display-only until a popup/hex editor is
+                        // designed.
+                        return true;
+                    }
+                    ViewFieldKind::NumberInput { .. } => {
+                        // Reached only for `Space`, which is not one of
+                        // `NumberInput::handle_key`'s own claimed keys
+                        // (it is not an ASCII digit/`-`/`.`): every other
+                        // key is intercepted above (see
+                        // `is_number_input_field`) and forwarded to the
+                        // `ScrolledForm`, including `Enter`/`Up`/`Down`.
+                        return true;
+                    }
+                    ViewFieldKind::RadioGroup { .. } => {
+                        // `RadioGroup::handle_key` claims only `Up`/`Down`/
+                        // `Left`/`Right` (see `is_radio_group_field` above),
+                        // which already select-and-fire with no separate
+                        // confirm step, so `Enter`/`Space` have nothing
+                        // left to do on this field kind.
+                        return true;
+                    }
+                    ViewFieldKind::Toolbar { buttons } => {
+                        match buttons.iter().find(|b| !b.disabled) {
+                            Some(b) => (b.id.clone(), ViewEventKind::ToolbarButtonClicked),
+                            None => return true,
+                        }
+                    }
+                    ViewFieldKind::Section {
+                        collapsible,
+                        collapsed,
+                    } => {
+                        if !*collapsible {
+                            return true;
+                        }
+                        (
+                            field.id.clone(),
+                            ViewEventKind::SectionToggled {
+                                collapsed: !*collapsed,
+                            },
+                        )
+                    }
                 };
                 self.dispatch_plugin_view_event(PluginViewEvent {
                     view: name.to_string(),
@@ -949,11 +1958,9 @@ impl Engine {
                     .plugin_views
                     .get(name)
                     .map(|v| {
-                        v.fields
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, f)| f.is_interactive() && !f.disabled)
-                            .map(|(i, _)| i)
+                        v.visible_field_indices()
+                            .into_iter()
+                            .filter(|&i| v.fields[i].is_interactive() && !v.fields[i].disabled)
                             .collect()
                     })
                     .unwrap_or_default();
@@ -1145,7 +2152,9 @@ impl Engine {
                     .get(&name)
                     .and_then(|v| v.first_focusable())
                 {
-                    if self.active_plugin_view_tab().as_deref() == Some(name.as_str()) {
+                    if self.plugin_view_modal.as_deref() == Some(name.as_str()) {
+                        self.plugin_view_focus_field(&name, PluginViewHost::Modal, first);
+                    } else if self.active_plugin_view_tab().as_deref() == Some(name.as_str()) {
                         self.plugin_view_focus_field(&name, PluginViewHost::Tab, first);
                     }
                 }
@@ -1407,6 +2416,79 @@ impl Engine {
             return true;
         }
         false
+    }
+
+    /// Make `win` the focused window, switching `active_group` and the
+    /// owning tab's `active_tab`/`active_window` as needed so the rest of
+    /// the engine (status line, LSP-active-buffer tracking, tab-bar scroll)
+    /// is consistent afterwards — the cross-group twin of
+    /// `activate_group_for_window` plus `goto_tab`'s active-tab bookkeeping,
+    /// driven by `find_window_tab` rather than a linear tab-index. Returns
+    /// false if `win` is invalid.
+    pub(crate) fn plugin_api_win_focus(&mut self, win: i64) -> bool {
+        let Some(id) = self.plugin_api_resolve_win(win) else {
+            return false;
+        };
+        let Some((group_id, tab_idx)) = self.find_window_tab(id) else {
+            return false;
+        };
+        self.active_group = group_id;
+        if let Some(group) = self.editor_groups.get_mut(&group_id) {
+            group.active_tab = tab_idx;
+        }
+        self.active_tab_mut().focus_window(id);
+        self.lsp_ensure_active_buffer();
+        self.ensure_active_tab_visible();
+        true
+    }
+
+    /// Split `win`, giving the new window `direction`'s sibling slot
+    /// (`new_first` picks which side) and leaving the new window focused.
+    /// Returns the new window's handle, or `None` if `win` is invalid.
+    pub(crate) fn plugin_api_win_split(
+        &mut self,
+        win: i64,
+        direction: SplitDirection,
+        new_first: bool,
+    ) -> Option<i64> {
+        if !self.plugin_api_win_focus(win) {
+            return None;
+        }
+        self.split_window_with_new_first(direction, None, new_first);
+        Some(self.active_window_id().0 as i64)
+    }
+
+    /// Close `win`. Returns false if `win` is invalid or it is the last
+    /// window in the editor, matching `Engine::close_window`'s own
+    /// "can't close the last window" refusal.
+    pub(crate) fn plugin_api_win_close(&mut self, win: i64) -> bool {
+        if !self.plugin_api_win_focus(win) {
+            return false;
+        }
+        self.close_window()
+    }
+
+    /// Move `win` into a brand-new editor group placed at `direction`'s
+    /// edge of the group layout (`forward` = after/below/right of the
+    /// existing layout, else before/above/left of it) — the plugin-facing
+    /// twin of the `<C-w>H`/`<C-w>J`/`<C-w>K`/`<C-w>L` drag-to-edge
+    /// gesture, which drives the same `Engine::move_window_to_edge`.
+    /// `move_window_to_edge` reports success only by whether it grew the
+    /// group count, since it has no `bool` return of its own. Returns false
+    /// if `win` is invalid or it was the last window overall (nothing left
+    /// to move).
+    pub(crate) fn plugin_api_win_move_to_group(
+        &mut self,
+        win: i64,
+        direction: SplitDirection,
+        forward: bool,
+    ) -> bool {
+        if !self.plugin_api_win_focus(win) {
+            return false;
+        }
+        let groups_before = self.group_layout.group_ids().len();
+        self.move_window_to_edge(direction, forward);
+        self.group_layout.group_ids().len() > groups_before
     }
 
     /// Keep every window showing `buf` inside its (possibly shrunken) bounds
@@ -1770,6 +2852,10 @@ impl Engine {
                 // only the Lua scripts are gated here.
                 let manifests = self.ext_available_manifests();
                 let mut skipped_incompatible: Vec<String> = Vec::new();
+                // Rebuilt fresh on every `plugin_init()` call (a reload after
+                // install/uninstall/enable/disable included) — stale entries
+                // for an extension that is no longer loaded must not survive.
+                self.ext_plugin_names.clear();
                 if has_extensions {
                     if let Ok(entries) = std::fs::read_dir(&extensions_dir) {
                         let mut dirs: Vec<_> = entries
@@ -1809,7 +2895,18 @@ impl Engine {
                                     continue;
                                 }
                             }
+                            // Capture exactly the plugin (file-stem) names
+                            // this extension's own directory just contributed
+                            // to `mgr.plugins` — not `manifest.scripts`,
+                            // which only names what the registry *declared*
+                            // and can drift from what is actually on disk.
+                            let before = mgr.plugins.len();
                             mgr.load_plugins_dir(&ext_dir, &self.settings.disabled_plugins);
+                            let loaded: Vec<String> = mgr.plugins[before..]
+                                .iter()
+                                .map(|p| p.name.clone())
+                                .collect();
+                            self.ext_plugin_names.insert(ext_name, loaded);
                         }
                     }
                 }
@@ -1914,8 +3011,17 @@ impl Engine {
             .map(|(k, (text, ty))| (*k, (text.clone(), ty.is_linewise())))
             .collect();
 
-        // Marks snapshot for the active buffer (1-indexed)
-        let marks_snapshot = self
+        // Marks snapshot for the active buffer (1-indexed). `<`/`>` (the
+        // visual-selection marks) live outside `self.marks` since they apply
+        // across buffers rather than per-buffer letter marks, so they're
+        // merged in here from `visual_mark_start`/`visual_mark_end` — falling
+        // back to the live selection the same way `ex_mark_line` does, so a
+        // callback invoked while Visual mode is still active (no `'<`/`'>`
+        // recorded yet) sees the same selection `:'<,'>` would resolve, and
+        // clamping the line in case the buffer shrank since the selection
+        // was made.
+        let last_line_idx = self.buffer().len_lines().saturating_sub(1);
+        let mut marks_snapshot: HashMap<char, (usize, usize)> = self
             .marks
             .get(&buf_id)
             .map(|m| {
@@ -1924,6 +3030,20 @@ impl Engine {
                     .collect()
             })
             .unwrap_or_default();
+        let visual_lt = self.visual_mark_start.or_else(|| {
+            self.get_visual_selection_range()
+                .map(|(s, _)| (s.line, s.col))
+        });
+        let visual_gt = self.visual_mark_end.or_else(|| {
+            self.get_visual_selection_range()
+                .map(|(_, e)| (e.line, e.col))
+        });
+        if let Some((line, col)) = visual_lt {
+            marks_snapshot.insert('<', (line.min(last_line_idx) + 1, col + 1));
+        }
+        if let Some((line, col)) = visual_gt {
+            marks_snapshot.insert('>', (line.min(last_line_idx) + 1, col + 1));
+        }
 
         // Filetype from active buffer's language ID
         let filetype = self
@@ -2370,6 +3490,23 @@ impl Engine {
         for (panel_name, text) in ctx.panel_input_values {
             self.ext_panel_input_text.insert(panel_name, text);
         }
+        // Stash the last `set_context_menu` call this turn — read (and
+        // cleared) by `open_ext_panel_context_menu` right after it fires
+        // `panel_context_menu`, so a stale call from an earlier turn never
+        // lingers.
+        if let Some((panel_name, entries)) = ctx.panel_context_menu_items.into_iter().last() {
+            let items = entries
+                .into_iter()
+                .map(|e| ContextMenuItem {
+                    label: e.label,
+                    action: e.id,
+                    shortcut: String::new(),
+                    separator_after: false,
+                    enabled: !e.disabled,
+                })
+                .collect();
+            self.ext_panel_context_menu_pending = Some((panel_name, items));
+        }
         // Register editor hover content from plugin callbacks
         for (line, markdown) in ctx.editor_hover_entries {
             self.editor_hover_content.insert(line, markdown);
@@ -2582,6 +3719,55 @@ impl Engine {
         fired
     }
 
+    /// Deliver a `vimcode.platform.show_*_dialog` result to its callback and
+    /// drop the now-spent registration. Called from
+    /// `run_pending_plugin_dialog` once the native (or TUI-fallback) dialog
+    /// call has returned, with `path` already `None` if the user cancelled
+    /// or the backend lacks the dialog capability.
+    pub(crate) fn deliver_plugin_dialog_result(&mut self, id: u64, path: Option<PathBuf>) {
+        let path = path.map(|p| p.to_string_lossy().into_owned());
+        let ctx = self.make_plugin_ctx(true);
+        let Some(ctx) =
+            self.with_plugin_dispatch(|pm| pm.call_platform_dialog_result(id, path, ctx))
+        else {
+            return;
+        };
+        self.apply_plugin_ctx(ctx);
+        if let Some(pm) = self.plugin_manager.clone() {
+            pm.remove_platform_dialog_callback(id);
+        }
+    }
+
+    /// `vimcode.platform.show_open_dialog`/`show_save_dialog`/
+    /// `show_folder_dialog`: register `callback` and queue a
+    /// [`PendingPlatformAction::PluginDialog`] for the runner to resolve on
+    /// the next tick. A no-op (the callback is dropped unfired) if there is
+    /// no live plugin manager — mirrors `plugin_api_spawn`'s `?` early-out.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn plugin_api_show_dialog(
+        &mut self,
+        kind: PluginDialogKind,
+        title: Option<String>,
+        initial_dir: Option<PathBuf>,
+        initial_filename: Option<String>,
+        filters: Vec<(String, Vec<String>)>,
+        callback: mlua::RegistryKey,
+    ) {
+        let Some(pm) = self.plugin_manager.clone() else {
+            return;
+        };
+        let callback_id = pm.register_platform_dialog_callback(callback);
+        self.pending_platform_actions
+            .push(PendingPlatformAction::PluginDialog(PluginDialogRequest {
+                kind,
+                title,
+                initial_dir,
+                initial_filename,
+                filters,
+                callback_id,
+            }));
+    }
+
     // ─── `vimcode.loop.spawn` ───────────────────────────────────────────────
 
     /// `vimcode.loop.spawn(cmd, args, opts)`: launch a child process and wire
@@ -2754,6 +3940,83 @@ impl Engine {
             }
         }
         redraw
+    }
+
+    // ─── `vimcode.terminal.open` ───────────────────────────────────
+
+    /// `vimcode.terminal.open{cmd, cwd, env, title, placement, on_output,
+    /// on_exit}`: run `cmd` in a new, visible integrated-terminal pane and
+    /// wire its captured output/exit status to the given (optional)
+    /// callbacks. Returns the handle id, or `Err` if the terminal could not
+    /// be started (the Lua binding surfaces that as a runtime error,
+    /// matching `plugin_api_spawn`'s convention) or there is no live
+    /// plugin manager.
+    ///
+    /// Registers the callbacks (and the `plugin_terminals` liveness entry)
+    /// *before* spawning the pane, deregistering again on failure — same
+    /// "register first" ordering `plugin_api_http_request` uses, so a
+    /// failed open never leaks a callback registry slot.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn plugin_api_terminal_open(
+        &mut self,
+        cmd: String,
+        args: Vec<String>,
+        cwd: Option<PathBuf>,
+        env: Vec<(String, String)>,
+        title: Option<String>,
+        placement: String,
+        on_output: Option<mlua::RegistryKey>,
+        on_exit: Option<mlua::RegistryKey>,
+    ) -> Result<i64, String> {
+        let Some(pm) = self.plugin_manager.clone() else {
+            return Err("no live plugin manager".to_string());
+        };
+        let id = pm.register_terminal_callbacks(on_output, on_exit);
+        self.plugin_terminals
+            .insert(id, std::rc::Rc::downgrade(&pm));
+        match self.ext_terminal_open(&cmd, &args, &env, cwd.as_deref(), title, &placement, id) {
+            Ok(()) => Ok(id as i64),
+            Err(e) => {
+                self.plugin_terminals.remove(&id);
+                pm.remove_terminal_callbacks(id);
+                Err(e)
+            }
+        }
+    }
+
+    /// `vimcode.terminal.open(...):send(text)` — write to the pane's PTY.
+    /// Returns `false` if the handle is unknown or its pane already closed.
+    pub(crate) fn plugin_api_terminal_send(&mut self, id: i64, text: &str) -> bool {
+        if id < 0 {
+            return false;
+        }
+        self.ext_terminal_send(id as u64, text)
+    }
+
+    /// `vimcode.terminal.open(...):focus()` — show the terminal panel and
+    /// give this pane keyboard focus. Returns `false` if the handle is
+    /// unknown or its pane already closed.
+    pub(crate) fn plugin_api_terminal_focus(&mut self, id: i64) -> bool {
+        if id < 0 {
+            return false;
+        }
+        self.ext_terminal_focus(id as u64)
+    }
+
+    /// `vimcode.terminal.open(...):close()` — close the pane. Also drops
+    /// the handle's callback registration, same as a natural exit. Returns
+    /// `false` if the handle is unknown or its pane already closed.
+    pub(crate) fn plugin_api_terminal_close(&mut self, id: i64) -> bool {
+        if id < 0 {
+            return false;
+        }
+        let id = id as u64;
+        let closed = self.ext_terminal_close(id);
+        self.plugin_terminals.remove(&id);
+        if let Some(pm) = self.plugin_manager.clone() {
+            pm.remove_terminal_callbacks(id);
+        }
+        closed
     }
 
     // ─── `vimcode.http` ─────────────────────────────────────────────────────
@@ -3685,6 +4948,242 @@ mod requires_vimcode_loader_gate_tests {
     }
 }
 
+/// Extensions panel "Provides" listing: an installed extension's
+/// commands, keymaps, panels and views, surfaced by prefixing them onto
+/// its README when it's opened (Enter/double-click in the sidebar, or
+/// `ext_open_selected_readme`). Verifies the plugin (file-stem) name
+/// tracking survives the exact path a real extension takes: a script
+/// filename that does *not* match the extension's own name (mirroring
+/// `sql-tool`'s `sql_tool.lua`), loaded through `Engine::plugin_init`'s
+/// real extensions-directory loop rather than a shortcut.
+#[cfg(test)]
+mod ext_contributions_tests {
+    use crate::core::engine::Engine;
+
+    /// Write `extensions/<ext_name>/{manifest.toml, README.md,
+    /// <script_name>.lua}` under an isolated `$HOME` and mark the
+    /// extension installed. Returns just the `Engine` — each caller
+    /// creates and holds its own `set_test_home` guard, so there is no
+    /// separate guard to return here.
+    fn install_fixture_extension_with_script(
+        home: &std::path::Path,
+        ext_name: &str,
+        script_name: &str,
+        lua_code: &str,
+        readme_body: &str,
+    ) -> Engine {
+        let ext_dir = home
+            .join(".config")
+            .join("vimcode")
+            .join("extensions")
+            .join(ext_name);
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(
+            ext_dir.join("manifest.toml"),
+            format!("name = \"{ext_name}\"\ndisplay_name = \"2142 Fixture\"\n"),
+        )
+        .unwrap();
+        std::fs::write(ext_dir.join("README.md"), readme_body).unwrap();
+        std::fs::write(ext_dir.join(format!("{script_name}.lua")), lua_code).unwrap();
+
+        let mut engine = Engine::new();
+        engine.extension_state.mark_installed(ext_name);
+        engine
+    }
+
+    const FIXTURE_LUA: &str = r#"
+        vimcode.command("SqlNewConnection", function(_) end, {
+            title = "New Connection",
+            category = "SQL",
+        })
+        vimcode.keymap.set("n", "<leader>r", function(_) end, {
+            desc = "Run query",
+        })
+        vimcode.panel.register("sql", {
+            title = "SQL",
+            sections = {"Connections"},
+        })
+        vimcode.ui.register_view("sql_conn", {
+            title = "SQL Connection",
+            sidebar = false,
+            render = function() return { fields = {} } end,
+        })
+    "#;
+
+    /// `Engine::ext_plugin_names` must capture the loaded script's own
+    /// file-stem (`"sql_tool"`), not the extension's name (`"sql-tool"`) —
+    /// they deliberately differ here, the same way a real extension's
+    /// script filename need not match its own package name.
+    #[test]
+    fn plugin_init_records_the_loaded_script_name_under_the_extension_name() {
+        let home = std::env::temp_dir().join(format!(
+            "vimcode_test_2142_plugin_names_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let _home_guard = crate::core::paths::set_test_home(&home);
+
+        let mut engine = install_fixture_extension_with_script(
+            &home,
+            "sql-tool",
+            "sql_tool",
+            FIXTURE_LUA,
+            "A database connection tool.",
+        );
+        engine.plugin_init();
+
+        assert_eq!(
+            engine.ext_plugin_names.get("sql-tool"),
+            Some(&vec!["sql_tool".to_string()]),
+            "ext_plugin_names: {:?}",
+            engine.ext_plugin_names
+        );
+
+        drop(_home_guard);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The combined content `ext_show_readme_or_fetch_async` opens in the
+    /// README preview tab must list the extension's command (with its
+    /// palette title/category), its leader keymap (lhs expanded, desc
+    /// included), its panel and its view — *and* still contain the
+    /// original README body beneath that listing.
+    #[test]
+    fn opening_the_readme_lists_commands_keymaps_panels_and_views() {
+        let home = std::env::temp_dir().join(format!(
+            "vimcode_test_2142_readme_provides_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let _home_guard = crate::core::paths::set_test_home(&home);
+
+        let mut engine = install_fixture_extension_with_script(
+            &home,
+            "sql-tool",
+            "sql_tool",
+            FIXTURE_LUA,
+            "A database connection tool.",
+        );
+        // A visible, non-whitespace leader so the expanded `<leader>r`
+        // lhs is legible in the assertion below (the default leader is a
+        // literal space, which `<leader>r` would expand into " r").
+        engine.settings.leader = ',';
+        engine.plugin_init();
+
+        engine.ext_show_readme_or_fetch_async("sql-tool", "SQL Tool", "", true);
+        let content = engine
+            .buffer_manager
+            .get(engine.active_buffer_id())
+            .map(|s| s.buffer.content.to_string())
+            .unwrap_or_default();
+
+        // `buffer.content` holds the *rendered* markdown (`open_markdown_
+        // preview_in_tab` runs it through `render_markdown` before storing
+        // it), so headings lose their `#`/`##` marker and bullets render as
+        // `•` rather than the generated `-` — assert against that rendered
+        // form, not the raw markdown `ext_contributions_markdown` built.
+        for expected in [
+            "Provides",
+            "SQL: New Connection",
+            ",r",
+            "Run query",
+            "Panels",
+            "Views",
+            "SQL Connection",
+            "database connection tool",
+        ] {
+            assert!(
+                content.contains(expected),
+                "expected tab content to contain {expected:?}; got:\n{content}"
+            );
+        }
+        // The Panels heading's own row must be followed by the panel's
+        // title as a distinct bullet line, strictly before the Views
+        // heading — not merely present anywhere in the content, which
+        // `"SQL: New Connection"`'s `"SQL"` substring would otherwise let
+        // a missing Panels row slip past.
+        let panels_idx = content
+            .find("Panels\n")
+            .expect("Panels heading must be present");
+        let views_idx = content
+            .find("Views\n")
+            .expect("Views heading must be present");
+        assert!(
+            panels_idx < views_idx,
+            "Panels heading must come before Views heading; got:\n{content}"
+        );
+        let panels_section = &content[panels_idx..views_idx];
+        assert!(
+            panels_section.contains("SQL\n") && !panels_section.contains("SQL Connection"),
+            "expected a distinct 'SQL' panel row (and not the tab-only \
+             view's title) between the Panels and Views headings; \
+             got:\n{panels_section}"
+        );
+        let views_section = &content[views_idx..];
+        assert!(
+            views_section.contains("SQL Connection"),
+            "expected the tab-only view's title under the Views heading; \
+             got:\n{views_section}"
+        );
+
+        drop(_home_guard);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// An installed extension with no `README.md` on disk (and nowhere to
+    /// fetch one from, `base_url == ""`) must still open a tab listing its
+    /// contributions — the fallback that keeps the Provides listing from
+    /// being reachable only through an extension's README.
+    #[test]
+    fn opening_the_readme_falls_back_to_contributions_when_no_readme_exists() {
+        let home = std::env::temp_dir().join(format!(
+            "vimcode_test_2142_no_readme_fallback_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let _home_guard = crate::core::paths::set_test_home(&home);
+
+        // Write the extension's manifest + script directly (skipping
+        // `install_fixture_extension_with_script`'s README.md write) so
+        // there is genuinely no README on disk.
+        let ext_dir = home
+            .join(".config")
+            .join("vimcode")
+            .join("extensions")
+            .join("sql-tool");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(
+            ext_dir.join("manifest.toml"),
+            "name = \"sql-tool\"\ndisplay_name = \"2142 Fixture\"\n",
+        )
+        .unwrap();
+        std::fs::write(ext_dir.join("sql_tool.lua"), FIXTURE_LUA).unwrap();
+
+        let mut engine = Engine::new();
+        engine.extension_state.mark_installed("sql-tool");
+        engine.plugin_init();
+
+        engine.ext_show_readme_or_fetch_async("sql-tool", "SQL Tool", "", true);
+        let content = engine
+            .buffer_manager
+            .get(engine.active_buffer_id())
+            .map(|s| s.buffer.content.to_string())
+            .unwrap_or_default();
+
+        assert!(
+            content.contains("SQL: New Connection"),
+            "a README-less installed extension must still open a tab \
+             listing its contributions; got:\n{content}"
+        );
+
+        drop(_home_guard);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}
+
 #[cfg(test)]
 mod settings_snapshot_tests {
     use crate::core::engine::Engine;
@@ -3705,5 +5204,102 @@ mod settings_snapshot_tests {
             Some("claude-code-acp"),
             "settings_snapshot() must surface acp_agent_command: {snapshot:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod plugin_view_float_tests {
+    use super::*;
+    use crate::core::plugin_ui::{PluginView, PluginViewFloatAnchor, PluginViewFloatSpec};
+
+    fn engine_with_registered_view(name: &str) -> Engine {
+        let mut engine = Engine::new_for_test();
+        engine
+            .plugin_views
+            .insert(name.to_string(), PluginView::default());
+        engine
+    }
+
+    #[test]
+    fn open_rejects_a_name_that_is_not_a_registered_view() {
+        let mut engine = Engine::new_for_test();
+        let spec = PluginViewFloatSpec::new(PluginViewFloatAnchor::Cursor { dx: 0, dy: 1 });
+        assert!(!engine.open_plugin_view_float("nope", spec));
+        assert!(engine.plugin_views_float.is_empty());
+    }
+
+    #[test]
+    fn open_stores_the_spec_under_the_view_name() {
+        let mut engine = engine_with_registered_view("popup");
+        let spec = PluginViewFloatSpec::new(PluginViewFloatAnchor::Cell { row: 3, col: 7 });
+        assert!(engine.open_plugin_view_float("popup", spec));
+        assert_eq!(engine.plugin_views_float.get("popup"), Some(&spec));
+    }
+
+    #[test]
+    fn opening_the_same_name_again_overwrites_the_stored_spec() {
+        let mut engine = engine_with_registered_view("popup");
+        engine.open_plugin_view_float(
+            "popup",
+            PluginViewFloatSpec::new(PluginViewFloatAnchor::Cell { row: 0, col: 0 }),
+        );
+        let moved = PluginViewFloatSpec::new(PluginViewFloatAnchor::Cell { row: 9, col: 9 });
+        engine.open_plugin_view_float("popup", moved);
+        assert_eq!(engine.plugin_views_float.get("popup"), Some(&moved));
+        assert_eq!(engine.plugin_views_float.len(), 1);
+    }
+
+    #[test]
+    fn distinctly_named_floats_can_be_open_at_the_same_time() {
+        let mut engine = Engine::new_for_test();
+        engine
+            .plugin_views
+            .insert("completion".to_string(), PluginView::default());
+        engine
+            .plugin_views
+            .insert("signature-help".to_string(), PluginView::default());
+        engine.open_plugin_view_float(
+            "completion",
+            PluginViewFloatSpec::new(PluginViewFloatAnchor::Cursor { dx: 0, dy: 1 }),
+        );
+        engine.open_plugin_view_float(
+            "signature-help",
+            PluginViewFloatSpec::new(PluginViewFloatAnchor::Cursor { dx: 0, dy: -1 }),
+        );
+        assert_eq!(engine.plugin_views_float.len(), 2);
+        assert!(engine.plugin_views_float.contains_key("completion"));
+        assert!(engine.plugin_views_float.contains_key("signature-help"));
+    }
+
+    #[test]
+    fn close_removes_only_the_named_float() {
+        let mut engine = Engine::new_for_test();
+        engine
+            .plugin_views
+            .insert("a".to_string(), PluginView::default());
+        engine
+            .plugin_views
+            .insert("b".to_string(), PluginView::default());
+        let spec = PluginViewFloatSpec::new(PluginViewFloatAnchor::Cell { row: 0, col: 0 });
+        engine.open_plugin_view_float("a", spec);
+        engine.open_plugin_view_float("b", spec);
+        assert!(engine.close_plugin_view_float("a"));
+        assert!(!engine.plugin_views_float.contains_key("a"));
+        assert!(engine.plugin_views_float.contains_key("b"));
+    }
+
+    #[test]
+    fn close_on_a_name_with_no_open_float_returns_false() {
+        let mut engine = Engine::new_for_test();
+        assert!(!engine.close_plugin_view_float("nothing-open"));
+    }
+
+    #[test]
+    fn generic_close_plugin_view_also_closes_a_float_by_name() {
+        let mut engine = engine_with_registered_view("popup");
+        let spec = PluginViewFloatSpec::new(PluginViewFloatAnchor::Cursor { dx: 0, dy: 1 });
+        engine.open_plugin_view_float("popup", spec);
+        assert_eq!(engine.close_plugin_view("popup"), Some(true));
+        assert!(engine.plugin_views_float.is_empty());
     }
 }

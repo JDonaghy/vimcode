@@ -246,23 +246,16 @@ fn ext_sidebar_setup(e: &mut vimcode_core::Engine, section: usize, idx: usize) {
     e.ext_sidebar_has_focus = true;
     e.ext_sidebar_body_rect
         .set(quadraui::Rect::new(0.0, 0.0, 200.0, 400.0));
-    e.ext_sidebar_system.borrow_mut().set_backend_info(
-        16.0,
-        quadraui::MsvLayoutMetrics {
-            header_size: 16.0,
-            divider_size: 1.0,
-            scrollbar_size: 8.0,
-            cell_quantum: 0.0,
-        },
-    );
+    e.ext_sidebar
+        .borrow_mut()
+        .record_metrics(&quadraui::tui::TuiBackend::new());
     e.populate_ext_sidebar_system();
-    e.ext_sidebar_system.borrow_mut().set_has_focus(true);
-    e.ext_sidebar_system
-        .borrow_mut()
-        .set_active_section(Some(section));
-    e.ext_sidebar_system
-        .borrow_mut()
-        .set_selected_path(section, Some(vec![idx as u16]));
+    let mut host = e.ext_sidebar.borrow_mut();
+    host.sidebar.has_focus = true;
+    host.sidebar.active_section = Some(section);
+    if let Some(tree) = host.sidebar.tree_mut(section) {
+        tree.selected_path = Some(vec![idx as u16]);
+    }
 }
 
 // ── :ExtList ──────────────────────────────────────────────────────────────────
@@ -1116,9 +1109,9 @@ fn ext_sidebar_tab_toggles_installed_section() {
     e.extension_state.mark_installed("csharp");
     ext_sidebar_setup(&mut e, 0, 0);
     e.dispatch_ext_sidebar_key_unified("Tab", None);
-    let sidebar = e.ext_sidebar_system.borrow();
+    let host = e.ext_sidebar.borrow();
     assert_eq!(
-        sidebar.active_section(),
+        host.sidebar.active_section,
         Some(1),
         "Tab should cycle from installed (0) to available (1)"
     );
@@ -1129,9 +1122,9 @@ fn ext_sidebar_tab_toggles_available_section_when_no_installed() {
     let mut e = engine_with_registry("");
     ext_sidebar_setup(&mut e, 1, 0);
     e.dispatch_ext_sidebar_key_unified("Tab", None);
-    let sidebar = e.ext_sidebar_system.borrow();
+    let host = e.ext_sidebar.borrow();
     assert_eq!(
-        sidebar.active_section(),
+        host.sidebar.active_section,
         Some(0),
         "Tab should cycle from available (1) back to installed (0)"
     );
@@ -1621,7 +1614,7 @@ fn ext_install_via_return_resets_selection_to_installed_item() {
 fn ext_delete_last_installed_expands_available_if_collapsed() {
     let mut e = engine_with_registry("");
     e.extension_state.mark_installed("bash");
-    e.ext_sidebar_system.borrow_mut().set_collapsed(1, true);
+    e.ext_sidebar.borrow_mut().sidebar.sections[1].collapsed = true;
     ext_sidebar_setup(&mut e, 0, 0);
 
     let installed_before = e.ext_installed_items();
@@ -1642,9 +1635,9 @@ fn ext_delete_last_installed_expands_available_if_collapsed() {
         "bash should be removed"
     );
 
-    // The available section should now be expanded in the SidebarSystem
+    // The available section should now be expanded in the Sidebar
     assert!(
-        !e.ext_sidebar_system.borrow().is_collapsed(1),
+        !e.ext_sidebar.borrow().sidebar.sections[1].collapsed,
         "available section should be expanded after deleting last installed item"
     );
 
@@ -4154,9 +4147,10 @@ fn ext_install_with_acquire_runs_no_terminal_command_and_registers_lsp() {
     let _ = std::fs::remove_dir_all(&data_home);
     std::fs::create_dir_all(&data_home).unwrap();
     let _data_home_guard = EnvVarGuard::set("VIMCODE_TEST_DATA_HOME", data_home.as_os_str());
-    // `file://` download URLs are a test-build allowance only (second review round on
-    // #1345: a registry manifest must not turn `curl` into arbitrary-file-read). This
-    // integration test must opt in explicitly since library `cfg(test)` doesn't apply.
+    // `file://` download URLs are a test-build allowance only — a registry
+    // manifest must not turn `curl` into arbitrary-file-read in production.
+    // This integration test must opt in explicitly since library
+    // `cfg(test)` doesn't apply.
     let _file_url_guard = EnvVarGuard::set(
         vimcode_core::core::tool_acquire::ALLOW_FILE_URL_DOWNLOADS_ENV,
         std::ffi::OsStr::new("1"),
@@ -6048,6 +6042,264 @@ fn unloading_plugin_stops_its_timers_and_spawns_from_calling_back() {
     );
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// Plugin API — `vimcode.terminal.open`: run a command in the
+// integrated terminal from Lua, with a `send`/`close`/`focus` handle and
+// `on_output`/`on_exit` callbacks.
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// Same "real PTY on a background thread, poll-until-condition-or-timeout"
+// shape as the `loop.spawn` tests above — `vimcode.terminal.open` reuses the
+// exact same `TerminalSession` primitive the editor's own integrated
+// terminal panel uses (`Engine::terminal_panes`), just driven from Lua
+// instead of a keypress.
+
+/// Serializes the one test in this section that overrides the
+/// process-global `$SHELL` (`terminal_open_reuses_the_real_terminal_pane_
+/// and_delivers_output_and_exit`, below) against itself only — no other
+/// test in this file reads `$SHELL` — mirroring `new_vim_features.rs`'s
+/// `SHELL_ENV_LOCK` for the same reason: a bare `EnvVarGuard` restores the
+/// value on drop but does nothing to stop a second thread's `set` landing
+/// in the middle of this one's window.
+static TERMINAL_OPEN_SHELL_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[test]
+#[cfg(unix)]
+fn terminal_open_reuses_the_real_terminal_pane_and_delivers_output_and_exit() {
+    let _lock = TERMINAL_OPEN_SHELL_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    // `vimcode.terminal.open` spawns the user's own `$SHELL` (same as the
+    // editor's own terminal panel) and injects the wrapped command as PTY
+    // input. Pinning it to a plain `/bin/sh` keeps the marker-delimited
+    // output this test asserts on independent of the host's interactive
+    // shell config (a login banner, a slow prompt plugin, …) — same
+    // reasoning as `tests/terminal_wheel.rs`.
+    let _shell_guard = EnvVarGuard::set("SHELL", std::ffi::OsStr::new("/bin/sh"));
+    // Absolute `cat`, not a `PATH` lookup — see `posix_tool`'s doc.
+    let cat = posix_tool("cat");
+    let mut e = engine_with_plugin(
+        "",
+        "terminal_open_2180",
+        &format!(
+            r#"
+        _G.out = ""
+        _G.exit_code = nil
+        vimcode.command("OpenTerm", function(_)
+            _G.h = vimcode.terminal.open({{
+                cmd = {{ "{cat}" }},
+                on_output = function(chunk) _G.out = _G.out .. chunk end,
+                on_exit = function(code) _G.exit_code = code end,
+            }})
+        end)
+        vimcode.command("SendInput", function(_)
+            _G.h:send("hello_2180\n")
+            _G.h:send("\4")
+        end)
+        vimcode.command("ReadState", function(_)
+            vimcode.message(_G.out .. "|" .. tostring(_G.exit_code))
+        end)
+        "#
+        ),
+    );
+    exec(&mut e, "OpenTerm");
+
+    // The handle opened a *real* pane in the same `terminal_panes` the
+    // built-in terminal panel paints from — no separate, hidden process
+    // table of its own, and no new rendering surface for this issue to add.
+    assert_eq!(
+        e.terminal_panes.len(),
+        1,
+        "vimcode.terminal.open must spawn into Engine::terminal_panes, the \
+         same pane vector the integrated terminal panel renders"
+    );
+
+    // `cat` echoes stdin back to stdout; EOT (Ctrl-D, 0x04) closes its
+    // stdin so it exits cleanly once `hello_2180` has been echoed.
+    exec(&mut e, "SendInput");
+
+    let reached = poll_until(&mut e, std::time::Duration::from_secs(10), |e| {
+        exec(e, "ReadState");
+        e.message.contains("hello_2180") && e.message.ends_with("|0")
+    });
+    assert!(
+        reached,
+        "on_output must deliver the command's echoed input and on_exit must \
+         fire with exit code 0; last message: {:?}",
+        e.message
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn unloading_plugin_closes_its_terminal_open_panes() {
+    // Absolute `sleep`, not a `PATH` lookup; see `posix_tool`'s doc.
+    let sleep = posix_tool("sleep");
+    let mut e = engine_with_plugin(
+        "",
+        "terminal_open_unload_2180",
+        &format!(
+            r#"
+        vimcode.command("OpenTerm", function(_)
+            vimcode.terminal.open({{ cmd = {{ "{sleep}", "30" }} }})
+        end)
+        "#
+        ),
+    );
+    exec(&mut e, "OpenTerm");
+    assert_eq!(
+        e.terminal_panes.len(),
+        1,
+        "setup: the terminal pane must be open before unload"
+    );
+
+    // "Unload" = install a fresh `PluginManager`, exactly the mechanism
+    // `unloading_plugin_stops_its_timers_and_spawns_from_calling_back` above
+    // uses for `loop.timer`/`loop.spawn`.
+    let fresh = vimcode_core::core::plugin::PluginManager::new().unwrap();
+    e.set_plugin_manager(fresh);
+
+    assert!(
+        e.terminal_panes.is_empty(),
+        "closing the extension (replacing its PluginManager) must close \
+         every terminal pane it opened via vimcode.terminal.open; panes \
+         remaining: {}",
+        e.terminal_panes.len()
+    );
+}
+
+/// Unlike `unloading_plugin_closes_its_terminal_open_panes` above (whose
+/// wrapped command is still running when the plugin is unloaded), this
+/// covers the pane whose wrapped command has *already exited* and delivered
+/// `on_exit` — the pane's own shell stays open afterwards (documented in
+/// EXTENSIONS.md: `h:send(...)` still works), so `Engine::plugin_terminals`
+/// must keep tracking it until the pane itself is removed. Dropping that
+/// tracking as soon as `on_exit` fires would make this reload's reap unable
+/// to find and close the still-open pane, leaving it orphaned.
+#[test]
+#[cfg(unix)]
+fn unloading_plugin_closes_terminal_pane_whose_command_already_exited() {
+    let _lock = TERMINAL_OPEN_SHELL_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _shell_guard = EnvVarGuard::set("SHELL", std::ffi::OsStr::new("/bin/sh"));
+    // Absolute `true`, not a `PATH` lookup; see `posix_tool`'s doc.
+    let true_bin = posix_tool("true");
+    let mut e = engine_with_plugin(
+        "",
+        "terminal_open_unload_exited_2180",
+        &format!(
+            r#"
+        _G.exit_code = nil
+        vimcode.command("OpenTerm", function(_)
+            vimcode.terminal.open({{
+                cmd = {{ "{true_bin}" }},
+                on_exit = function(code) _G.exit_code = code end,
+            }})
+        end)
+        vimcode.command("ReadExit", function(_)
+            vimcode.message(tostring(_G.exit_code))
+        end)
+        "#
+        ),
+    );
+    exec(&mut e, "OpenTerm");
+
+    let reached = poll_until(&mut e, std::time::Duration::from_secs(10), |e| {
+        exec(e, "ReadExit");
+        e.message == "0"
+    });
+    assert!(
+        reached,
+        "on_exit must fire with code 0 once `true` exits; last message: {:?}",
+        e.message
+    );
+    assert_eq!(
+        e.terminal_panes.len(),
+        1,
+        "the pane's shell stays open after the wrapped command exits, so \
+         the pane must still be present here"
+    );
+
+    let fresh = vimcode_core::core::plugin::PluginManager::new().unwrap();
+    e.set_plugin_manager(fresh);
+
+    assert!(
+        e.terminal_panes.is_empty(),
+        "unloading the extension must close this pane even though its \
+         wrapped command had already exited before the reload; panes \
+         remaining: {}",
+        e.terminal_panes.len()
+    );
+}
+
+/// Regression test for a `poll_ext_terminals` dispatch loop that holds pane
+/// *indices* across a Lua callback: `h1`'s `on_output` closes `h1` itself
+/// from inside the loop, which removes a pane out from under the
+/// in-flight iteration and shifts every later pane's index down by one.
+/// The loop must re-resolve each pane by handle id after every dispatch
+/// instead of continuing to use a stale index — otherwise it either indexes
+/// past the end of the now-shorter `terminal_panes` (a panic, with only one
+/// pane open) or silently delivers `h1`'s state onto whatever pane shifted
+/// into its old slot (with a sibling pane open, as here).
+#[test]
+#[cfg(unix)]
+fn terminal_open_close_from_on_output_does_not_panic_or_corrupt_sibling_pane() {
+    let _lock = TERMINAL_OPEN_SHELL_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _shell_guard = EnvVarGuard::set("SHELL", std::ffi::OsStr::new("/bin/sh"));
+    let cat = posix_tool("cat");
+    let mut e = engine_with_plugin(
+        "",
+        "terminal_open_close_in_output_2180",
+        &format!(
+            r#"
+        _G.out2 = ""
+        _G.exit2 = nil
+        vimcode.command("OpenBoth", function(_)
+            _G.h1 = vimcode.terminal.open({{
+                cmd = {{ "{cat}" }},
+                on_output = function(_) _G.h1:close() end,
+            }})
+            _G.h2 = vimcode.terminal.open({{
+                cmd = {{ "{cat}" }},
+                on_output = function(chunk) _G.out2 = _G.out2 .. chunk end,
+                on_exit = function(code) _G.exit2 = code end,
+            }})
+        end)
+        vimcode.command("Poke", function(_)
+            _G.h1:send("x\n")
+            _G.h2:send("hello_2180\n")
+            _G.h2:send("\4")
+        end)
+        vimcode.command("ReadState", function(_)
+            vimcode.message(_G.out2 .. "|" .. tostring(_G.exit2))
+        end)
+        "#
+        ),
+    );
+    exec(&mut e, "OpenBoth");
+    assert_eq!(e.terminal_panes.len(), 2, "setup: both panes must be open");
+    exec(&mut e, "Poke");
+
+    let reached = poll_until(&mut e, std::time::Duration::from_secs(10), |e| {
+        exec(e, "ReadState");
+        e.message.contains("hello_2180") && e.message.ends_with("|0")
+    });
+    assert!(
+        reached,
+        "h2 must keep delivering its own output/exit untouched by h1's \
+         close; last message: {:?}",
+        e.message
+    );
+    assert_eq!(
+        e.terminal_panes.len(),
+        1,
+        "h1 must end up closed and h2 must remain, with no panic in between"
+    );
+}
+
 /// Whether the process named `pid` is still alive, probed with `kill -0`
 /// through `/bin/sh` (same reasoning as this file's other spawn tests
 /// already depending on `/bin/sh` being present) rather than pulling in a
@@ -7007,6 +7259,8 @@ fn http_request_url_that_looks_like_a_curl_flag_is_never_parsed_as_one() {
     // being a single argv token (no shell is involved in `Command::arg`, so
     // an embedded space could never split into two argv entries anyway).
     let malicious_url = format!("-K{}", config_path.display());
+    // Spliced into the Lua source below as a long-bracket string: a Windows
+    // temp path's backslashes are invalid escapes in a quoted Lua string.
     let mut e = engine_with_plugin(
         "",
         "http_url_injection_1632",
@@ -7015,7 +7269,7 @@ fn http_request_url_that_looks_like_a_curl_flag_is_never_parsed_as_one() {
             _G.done = false
             vimcode.command("DoRequest", function(_)
                 vimcode.http.request({{
-                    method = "GET", url = "{malicious_url}", timeout_ms = 2000,
+                    method = "GET", url = [==[{malicious_url}]==], timeout_ms = 2000,
                 }}, function(resp)
                     _G.has_error = resp.error ~= nil and resp.error ~= ""
                     _G.done = true
@@ -9113,6 +9367,277 @@ fn fs_walk_cancel_stops_delivery_promptly_1806() {
         e.message, "0|false",
         "cancel() must stop delivery promptly: no on_batch call and no on_done call must ever \
          reach Lua after cancel(), got {:?}",
+        e.message
+    );
+}
+
+// ── vimcode.fs.write / vimcode.fs.read ──────────────────────────────────────
+//
+// Synchronous whole-file write/read: the only way a sandboxed extension can
+// produce or consume a file on disk, since there is no `io`/`os` in the mlua
+// sandbox. Error-return style (`(true)` / `(nil, err)`), never a thrown Lua
+// error, mirroring `vimcode.loop.spawn`'s exit reporting.
+
+/// Build an empty project dir for a `vimcode.fs.write`/`vimcode.fs.read` test
+/// to point `e.cwd` at. Unlike `engine_with_plugin_and_fs_project` (used by
+/// the `walk`/`grep` tests above), these tests write their own target files,
+/// so there is no fixture content to seed. Shares `plugin_fixture_dir`'s
+/// `vc_plugin_api_` prefix so `cleanup_stale_fixture_dirs` sweeps leftovers
+/// from past runs instead of letting them accumulate under `/tmp` forever.
+fn fs_write_project_dir(name: &str) -> std::path::PathBuf {
+    let project = plugin_fixture_dir(&format!("{name}_project"));
+    let _ = std::fs::remove_dir_all(&project);
+    std::fs::create_dir_all(&project).unwrap();
+    project
+}
+
+/// `vimcode.fs.write(path, content)` creates the file with exactly the given
+/// content and returns `true`; a second call with *different, shorter*
+/// content truncates and replaces rather than appending or leaving a stale
+/// tail. (A same-length-or-longer second payload would pass even if `write`
+/// opened the file without `truncate(true)`, since the old tail would just
+/// be overwritten in place — the second write here is deliberately shorter
+/// than the first so a missing truncate leaves a visible leftover byte.)
+#[test]
+fn fs_write_creates_then_truncates_on_second_call_2040() {
+    let project = fs_write_project_dir("fs_write_basic_2040");
+    let target = project.join("out.csv");
+
+    let mut e = engine_with_plugin(
+        "",
+        "fs_write_basic_2040",
+        r#"
+        vimcode.command("Write", function(path)
+            local ok, err = vimcode.fs.write(path, "a,b\n1,2\n")
+            vimcode.message(tostring(ok) .. "|" .. tostring(err))
+        end)
+        vimcode.command("WriteShort", function(path)
+            local ok, err = vimcode.fs.write(path, "x\n")
+            vimcode.message(tostring(ok) .. "|" .. tostring(err))
+        end)
+        "#,
+    );
+    e.cwd = project.clone();
+
+    exec(&mut e, &format!("Write {}", target.display()));
+    assert_eq!(
+        e.message, "true|nil",
+        "first write must report (true, nil), got {:?}",
+        e.message
+    );
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        "a,b\n1,2\n",
+        "the file must contain exactly the written content"
+    );
+
+    exec(&mut e, &format!("WriteShort {}", target.display()));
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        "x\n",
+        "a second, shorter write must leave exactly the new content with no stale tail \
+         from the first (truncated, not appended or overwritten-in-place)"
+    );
+}
+
+/// `vimcode.fs.write` to a path inside a nonexistent parent directory
+/// returns `(nil, <non-empty error>)` rather than throwing a Lua error the
+/// extension cannot catch.
+#[test]
+fn fs_write_to_unwritable_path_returns_nil_and_error_2040() {
+    let project = fs_write_project_dir("fs_write_bad_path_2040");
+    // Parent directory `missing/` is never created — `fs.write` must not
+    // create it, so the write fails.
+    let target = project.join("missing").join("out.csv");
+
+    let mut e = engine_with_plugin(
+        "",
+        "fs_write_bad_path_2040",
+        r#"
+        vimcode.command("Write", function(path)
+            local ok, err = vimcode.fs.write(path, "x")
+            vimcode.message(tostring(ok) .. "|" .. tostring(err ~= nil and #err > 0))
+        end)
+        "#,
+    );
+    e.cwd = project;
+
+    exec(&mut e, &format!("Write {}", target.display()));
+    assert_eq!(
+        e.message, "nil|true",
+        "a write under a missing parent directory must return (nil, <non-empty error>), \
+         got {:?}",
+        e.message
+    );
+    assert!(
+        !target.exists(),
+        "fs.write must not create the missing parent directory"
+    );
+}
+
+/// `vimcode.fs.write(path, content, { append = true })` appends to existing
+/// content instead of truncating it.
+#[test]
+fn fs_write_append_true_concatenates_instead_of_truncating_2040() {
+    let project = fs_write_project_dir("fs_write_append_2040");
+    let target = project.join("log.txt");
+
+    let mut e = engine_with_plugin(
+        "",
+        "fs_write_append_2040",
+        r#"
+        vimcode.command("Write", function(path)
+            local ok, err = vimcode.fs.write(path, "first\n")
+            vimcode.message(tostring(ok) .. "|" .. tostring(err))
+        end)
+        vimcode.command("Append", function(path)
+            local ok, err = vimcode.fs.write(path, "second\n", { append = true })
+            vimcode.message(tostring(ok) .. "|" .. tostring(err))
+        end)
+        "#,
+    );
+    e.cwd = project.clone();
+
+    exec(&mut e, &format!("Write {}", target.display()));
+    exec(&mut e, &format!("Append {}", target.display()));
+    assert_eq!(
+        e.message, "true|nil",
+        "append must report (true, nil), got {:?}",
+        e.message
+    );
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        "first\nsecond\n",
+        "append must concatenate onto the existing content rather than truncating it"
+    );
+}
+
+/// `vimcode.fs.read` round-trips what `vimcode.fs.write` wrote, and reading
+/// a nonexistent path returns `(nil, <non-empty error>)`.
+#[test]
+fn fs_read_round_trips_write_and_errors_on_missing_file_2040() {
+    let project = fs_write_project_dir("fs_read_roundtrip_2040");
+    let target = project.join("roundtrip.txt");
+
+    let mut e = engine_with_plugin(
+        "",
+        "fs_read_roundtrip_2040",
+        r#"
+        vimcode.command("Write", function(path)
+            vimcode.fs.write(path, "hello\nworld\n")
+        end)
+        vimcode.command("Read", function(path)
+            local text, err = vimcode.fs.read(path)
+            vimcode.message(tostring(text) .. "|" .. tostring(err))
+        end)
+        vimcode.command("ReadMissing", function(path)
+            local text, err = vimcode.fs.read(path)
+            vimcode.message(tostring(text) .. "|" .. tostring(err ~= nil and #err > 0))
+        end)
+        "#,
+    );
+    e.cwd = project.clone();
+
+    exec(&mut e, &format!("Write {}", target.display()));
+    exec(&mut e, &format!("Read {}", target.display()));
+    assert_eq!(
+        e.message, "hello\nworld\n|nil",
+        "fs.read must return exactly what fs.write wrote, with a nil error, got {:?}",
+        e.message
+    );
+
+    let missing = project.join("does-not-exist.txt");
+    exec(&mut e, &format!("ReadMissing {}", missing.display()));
+    assert_eq!(
+        e.message, "nil|true",
+        "reading a nonexistent file must return (nil, <non-empty error>), got {:?}",
+        e.message
+    );
+}
+
+// ── vimcode.ui.open_view(name, {location = "float"}) ───────────────────────
+
+/// `vimcode.ui.open_view(name, {location = "float", anchor = {...}})`
+/// opens a named floating overlay, and `vimcode.ui.close_view(name)`
+/// closes it and reports `true`; calling `close_view` again once nothing
+/// is open under that name reports `false`. Both booleans round-trip
+/// through `vimcode.message` since `Engine::plugin_views_float` itself
+/// is a crate-private field this integration test can't read directly —
+/// the same boundary `src/harness/plugin_view.rs`'s own float fixtures
+/// work around by reading painted output instead.
+#[test]
+fn plugin_open_view_float_opens_and_close_view_closes_it() {
+    let mut e = engine_with_plugin(
+        "",
+        "open_view_float",
+        r#"
+        vimcode.ui.register_view("floatview", {
+            render = function()
+                return { fields = { { type = "label", id = "hdr", label = "hi" } } }
+            end,
+        })
+        vimcode.command("OpenFloat", function()
+            vimcode.ui.open_view("floatview", {
+                location = "float",
+                anchor = { type = "cell", row = 0, col = 0 },
+            })
+        end)
+        vimcode.command("CloseFloat", function()
+            local closed = vimcode.ui.close_view("floatview")
+            vimcode.message("closed:" .. tostring(closed))
+        end)
+        "#,
+    );
+
+    exec(&mut e, "OpenFloat");
+    exec(&mut e, "CloseFloat");
+    assert_eq!(
+        e.message, "closed:true",
+        "close_view must report true for a view that open_view just opened \
+         as a float, got {:?}",
+        e.message
+    );
+
+    exec(&mut e, "CloseFloat");
+    assert_eq!(
+        e.message, "closed:false",
+        "a second close_view must report false once the float is already \
+         closed, got {:?}",
+        e.message
+    );
+}
+
+/// `vimcode.ui.open_view(name, {location = "float"})` with no `anchor`
+/// key is a Lua error rather than a silent no-op, matching every other
+/// `open_view` validation failure's "fail loudly at the Lua/Rust
+/// boundary" convention (`register_view`'s own doc names it).
+#[test]
+fn plugin_open_view_float_without_an_anchor_errors() {
+    let mut e = engine_with_plugin(
+        "",
+        "open_view_float_no_anchor",
+        r#"
+        vimcode.ui.register_view("floatview", {
+            render = function()
+                return { fields = { { type = "label", id = "hdr", label = "hi" } } }
+            end,
+        })
+        vimcode.command("OpenFloatNoAnchor", function()
+            local ok, err = pcall(vimcode.ui.open_view, "floatview", { location = "float" })
+            vimcode.message(tostring(ok) .. "|" .. tostring(err))
+        end)
+        "#,
+    );
+
+    exec(&mut e, "OpenFloatNoAnchor");
+    assert!(
+        e.message.starts_with("false|"),
+        "location = \"float\" with no anchor must error (pcall ok=false), got {:?}",
+        e.message
+    );
+    assert!(
+        e.message.contains("anchor"),
+        "the error must name the missing `anchor` key, got {:?}",
         e.message
     );
 }

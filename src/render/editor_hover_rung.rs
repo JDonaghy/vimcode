@@ -890,7 +890,7 @@ pub struct ScrollApplyContext {
 /// is a few dead arms, and the cost of *not* unioning it was a silently
 /// non-scrolling scrollbar.
 ///
-/// Some ids are handled entirely inside quadraui's `SidebarSystem`
+/// Some ids are handled entirely inside quadraui's `Sidebar`
 /// (`tui:search_results`, `debug_sidebar:*`); they return `true` so the caller
 /// still consumes the event rather than letting it fall through to the editor.
 pub fn apply_scroll_offset(
@@ -939,7 +939,7 @@ pub fn apply_scroll_offset(
             engine.settings_scroll_top = new_offset;
             true
         }
-        // Owned by quadraui's `SidebarSystem` — consume without applying.
+        // Owned by quadraui's `Sidebar` — consume without applying.
         "tui:search_results" => true,
         other if other.starts_with("debug_sidebar:") => true,
         // Editor window scrollbars. TUI encodes both axes as
@@ -1103,7 +1103,7 @@ pub struct BottomPanelMetrics {
 /// Resolved from geometry alone — no engine mutation — so a caller can look
 /// before it leaps (GTK's right-click path needs "is this the terminal?"
 /// without actually driving the terminal).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum BottomPanelRoute {
     /// The shared "TERMINAL / DEBUG CONSOLE" tab strip.
     TabBar,
@@ -1115,6 +1115,27 @@ pub enum BottomPanelRoute {
     /// A plain (unsplit) terminal pane press, already translated into
     /// pane-local cells.
     Pane { col: u16, row_offset: u16 },
+    /// A press over a `BottomPanelKind::Plugin` dock's `Form` body — a
+    /// `vimcode.ui.open_view(name, { location = "dock" })` view whose body is
+    /// the field-stack default (not one of the deferred `List`/`Tree`/`Table`
+    /// primitives, nor `TextView`, which has no click behaviour of its own
+    /// beyond the mouse-wheel scroll `Engine::handle_plugin_view_dock_scroll`
+    /// already wires). `position` is the absolute point the backend
+    /// hit-tested, forwarded verbatim into the `quadraui::UiEvent::MouseDown`
+    /// `apply_bottom_panel_route` builds for `handle_plugin_view_dock_ui_event`.
+    Plugin {
+        name: String,
+        position: quadraui::Point,
+    },
+    /// A press inside a `BottomPanelKind::Plugin` dock whose body has no
+    /// click behaviour of its own (`List`/`Tree`/`Table`, deferred for the
+    /// dock host, or `TextView`, whose only interaction is the mouse-wheel
+    /// scroll `Engine::handle_plugin_view_dock_scroll` already wires).
+    /// `apply_bottom_panel_route` consumes this as a no-op (beyond dropping
+    /// terminal focus) so the caller stops here instead of falling through
+    /// to the generic buffer-click path with coordinates that land outside
+    /// any editor window.
+    PluginInert,
 }
 
 /// Resolve a press at `(x, y)` against the bottom panel as last painted.
@@ -1136,6 +1157,44 @@ pub fn route_bottom_panel_click(
     }
     let zone = engine.resolve_bottom_panel_zone(y)?;
     let geom = (*engine.bottom_panel_geometry.borrow())?;
+
+    if let crate::core::engine::BottomPanelKind::Plugin(name) = &engine.bottom_panel_kind {
+        // `BottomPanelGeometry`'s `toolbar_y`/`content_y` split
+        // (`frame_editor_band.rs`'s `paint_bottom_panel_rung`) is the
+        // *terminal's* geometry: one toolbar row, then content two lines
+        // below the tab strip. A `Plugin` dock has no toolbar row of its
+        // own — `paint_bottom_panel_rung`'s `Plugin` arm starts the docked
+        // body one line below the tab strip, like `Problems`/`Output`/
+        // `DebugOutput` — so the dock's own first painted row falls in the
+        // `Toolbar` zone, not `Content`. Resolving `Plugin` ahead of the
+        // terminal-shaped zones (rather than only inside `Content`) keeps
+        // every row of the dock, including row 0, off the terminal
+        // Toolbar/Split/Pane fallbacks. `TabBar` is still shared with every
+        // other panel kind, so it keeps going to `BottomPanelRoute::TabBar`.
+        if matches!(zone, BottomPanelZone::TabBar) {
+            return Some(BottomPanelRoute::TabBar);
+        }
+        // Only a `Form`-bodied view has click behaviour here (`List`/
+        // `Tree`/`Table` are deferred for the dock host, and `TextView`'s
+        // only interaction is the mouse-wheel scroll already wired via
+        // `Engine::handle_plugin_view_dock_scroll`), so a `Form`-bodied view
+        // routes to its own arm and anything else routes to `PluginInert`
+        // instead of falling through to `Split`/`Pane`, which would
+        // misinterpret the click as a terminal-pane press.
+        let is_form = engine
+            .plugin_views
+            .get(name.as_str())
+            .is_some_and(|v| v.is_form());
+        return Some(if is_form {
+            BottomPanelRoute::Plugin {
+                name: name.clone(),
+                position: quadraui::Point::new(x as f32, y as f32),
+            }
+        } else {
+            BottomPanelRoute::PluginInert
+        });
+    }
+
     Some(match zone {
         BottomPanelZone::TabBar => BottomPanelRoute::TabBar,
         BottomPanelZone::Toolbar => BottomPanelRoute::Toolbar,
@@ -1244,6 +1303,28 @@ pub fn apply_bottom_panel_route(
                 quadraui::Modifiers::default(),
             );
         }
+        BottomPanelRoute::Plugin { name, position } => {
+            // The dock never holds keyboard focus (see `paint_bottom_panel_rung`'s
+            // `Plugin` arm), so a click into it must drop any terminal focus a
+            // prior click left set — otherwise keystrokes after this click
+            // would keep going to the terminal instead of the clicked field.
+            engine.terminal_has_focus = false;
+            let rect = engine.plugin_view_dock_form_rect.get();
+            let event = quadraui::UiEvent::MouseDown {
+                widget: None,
+                button: quadraui::MouseButton::Left,
+                position,
+                modifiers: quadraui::Modifiers::default(),
+            };
+            handle_plugin_view_dock_ui_event(engine, &name, &event, rect);
+        }
+        BottomPanelRoute::PluginInert => {
+            // Same focus bookkeeping as the `Plugin` arm above, but there is
+            // no view event to dispatch — the click still has to stop here
+            // rather than fall through to the caller's generic buffer-click
+            // path, which has no window registered at these coordinates.
+            engine.terminal_has_focus = false;
+        }
     }
     effect
 }
@@ -1347,7 +1428,7 @@ pub struct ActivityPanelSwitch {
 /// Activate the activity-bar item for `panel_id` — click-on-an-icon behaviour.
 ///
 /// `panel_id` is either a built-in `PANEL_*` id or an `ext:{name}` plugin panel.
-/// Plugin panels bypass `AppShell` entirely, creating asymmetry both backends had
+/// Plugin panels bypass `ShellView` entirely, creating asymmetry both backends had
 /// grown their own copy to handle. The two copies had drifted:
 ///
 ///   * **Focus clear was TUI-only.** A plugin panel taking over the sidebar must
@@ -1421,7 +1502,7 @@ impl SidebarBodyGeometry {
 /// is outside the painted body, on the chrome above it, or past the last
 /// row (`TreeViewHit::Empty`).
 ///
-/// Reads `Engine::ext_panel_tree_layout` — the `Backend::tree_layout` cached
+/// Reads `Engine::ext_panel_tree_layout` — the `DrawsPrimitives::layout_primitive` cached
 /// by whichever paint arm ran this frame — rather than re-deriving row
 /// geometry from a uniform `row_h`; see that field's own doc for why
 pub fn ext_panel_hit_flat_index(engine: &Engine, pos: quadraui::Point) -> Option<usize> {
@@ -1503,7 +1584,30 @@ pub fn board_status_bar(status: &str, theme: &Theme) -> quadraui::StatusBar {
     }
 }
 
+/// Resolve a right-click at `pos` to the flat row index it landed on, if
+/// any — mirroring [`board_right_click_card`]'s "paint caches, click reads"
+/// split for the ext-panel tree. A toolbar-row click (resolved the same way
+/// [`route_ext_panel_click`] gives the toolbar precedence) or a click past
+/// the end of the flat list isn't a context-menu trigger.
+pub fn ext_panel_right_click_index(engine: &Engine, pos: quadraui::Point) -> Option<usize> {
+    if ext_panel_toolbar_hit_at(engine, pos).is_some() {
+        return None;
+    }
+    let flat_idx = ext_panel_hit_flat_index(engine, pos)?;
+    if flat_idx >= engine.ext_panel_flat_len() {
+        return None;
+    }
+    Some(flat_idx)
+}
+
 pub fn route_ext_panel_click(engine: &mut Engine, pos: quadraui::Point, is_double_click: bool) {
+    // A registered `toolbar` (`vimcode.panel.register`'s `toolbar` option)
+    // paints its button row above the tree body; resolve against it first
+    // so a toolbar click can't fall through to tree-row selection.
+    if let Some(idx) = ext_panel_toolbar_hit_at(engine, pos) {
+        engine.handle_ext_panel_toolbar_click(idx);
+        return;
+    }
     let Some(flat_idx) = ext_panel_hit_flat_index(engine, pos) else {
         return;
     };
@@ -1600,7 +1704,7 @@ pub fn route_sidebar_hover(
         }
         SidebarOwner::ExtPanel(name) if inside => {
             let name = name.clone();
-            // Route through the same `Backend::tree_layout`-cached hit-test
+            // Route through the same `DrawsPrimitives::layout_primitive`-cached hit-test
             // `route_ext_panel_click` uses, not `SidebarBodyGeometry::
             // content_row`'s uniform-row-height formula: a real multi-section
             // panel pitches header rows and item rows differently on

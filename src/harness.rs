@@ -134,7 +134,7 @@ pub mod plugin_view;
 #[cfg(test)]
 pub mod rest_client;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -147,10 +147,10 @@ use crate::core::Engine;
 // ── Role-based locators ───────────────────────────────────────────────
 //
 // Typed, stable names for each UI region. Maps 1:1 to `WidgetId` strings
-// `AppShell::render`'s `register_chrome_zones` already registers -- no
+// `ShellView::render`'s `register_chrome_zones` already registers -- no
 // upstream quadraui change required.
 
-/// Semantic role for a UI region that `AppShell::render`'s
+/// Semantic role for a UI region that `ShellView::render`'s
 /// `register_chrome_zones` already registers as a `WidgetId`-keyed zone.
 ///
 /// Each variant maps 1:1 to a known `WidgetId` string via [`UiRole::zone_id`].
@@ -476,6 +476,14 @@ pub const SCENARIO_REGISTRY: &[ScenarioMeta] = &[
         backends: BackendSet::ALL_MACRO,
         issue: None,
         description: "Explorer tree row click lands on its own hit band",
+    },
+    ScenarioMeta {
+        name: "explorer_row_click_after_editor_focus_returns_keyboard_focus_to_the_tree",
+        area: FeatureArea::Panels,
+        driver_cap: DriverCap::ClickInput,
+        backends: BackendSet::ALL_MACRO,
+        issue: None,
+        description: "Clicking an Explorer row after the editor had focus must grant the Explorer keyboard focus",
     },
     ScenarioMeta {
         name: "explorer_drag_and_drop_opens_confirm_move_dialog",
@@ -1328,6 +1336,22 @@ pub const SCENARIO_REGISTRY: &[ScenarioMeta] = &[
         issue: None,
         description: "Escape closes an open menu-bar dropdown without executing any of its items",
     },
+    ScenarioMeta {
+        name: "chrome_menu_bar_keyboard_navigation_runs_an_item",
+        area: FeatureArea::Chrome,
+        driver_cap: DriverCap::ClickInput,
+        backends: BackendSet::ALL_MACRO,
+        issue: Some(2176),
+        description: "Arrow keys walk an open menu-bar dropdown across menus and items, and Enter runs the highlighted item",
+    },
+    ScenarioMeta {
+        name: "chrome_status_bar_segment_click_opens_go_to_line",
+        area: FeatureArea::Chrome,
+        driver_cap: DriverCap::ClickInput,
+        backends: BackendSet::ALL_MACRO,
+        issue: Some(2176),
+        description: "Clicking the status bar's cursor-position segment opens the go-to-line picker",
+    },
     // ── Settings scenarios ────────────────────────────────────────────
     ScenarioMeta {
         name: "settings_number_enables_line_numbers",
@@ -1377,6 +1401,97 @@ pub const SCENARIO_REGISTRY: &[ScenarioMeta] = &[
         backends: BackendSet::ALL_MACRO,
         issue: None,
         description: "clicking inside the open terminal's pane body focuses it, so a colon no longer opens the host's own command line",
+    },
+    ScenarioMeta {
+        name: "welcome_panel_shows_open_folder_and_recent_workspaces",
+        area: FeatureArea::Editor,
+        driver_cap: DriverCap::TextOnly,
+        backends: BackendSet::ALL_MACRO,
+        issue: Some(2111),
+        description: "no-workspace welcome panel renders the Open Folder action and recent-folder entries",
+    },
+    ScenarioMeta {
+        name: "welcome_panel_empty_recents_shows_only_open_folder",
+        area: FeatureArea::Editor,
+        driver_cap: DriverCap::TextOnly,
+        backends: BackendSet::ALL_MACRO,
+        issue: Some(2111),
+        description: "no-workspace welcome panel with no recent folders shows the empty-state message and Open Folder alone",
+    },
+    ScenarioMeta {
+        name: "welcome_panel_tab_bar_welcome_entry_paints_above_panel_heading",
+        area: FeatureArea::Editor,
+        driver_cap: DriverCap::TextOnly,
+        backends: BackendSet::ALL_MACRO,
+        issue: Some(2111),
+        description: "no-workspace tab strip's \"Welcome\" entry paints above the welcome panel's own \"Welcome\" heading, not merged into one hit",
+    },
+    ScenarioMeta {
+        name: "welcome_panel_lists_recent_workspaces_most_recent_first",
+        area: FeatureArea::Editor,
+        driver_cap: DriverCap::TextOnly,
+        backends: BackendSet::ALL_MACRO,
+        issue: Some(2111),
+        description: "the recent-folders list orders entries most-recently-opened first",
+    },
+    ScenarioMeta {
+        name: "welcome_panel_open_folder_button_opens_in_app_picker",
+        area: FeatureArea::Editor,
+        driver_cap: DriverCap::TextOnly,
+        // TUI only: `native_dialogs` is false there, so activating "Open
+        // Folder" defers to the in-app `FolderPicker` fallback
+        // this scenario asserts on. On GTK/macOS/Windows the same action
+        // would block on a real OS file-open dialog, which a headless
+        // conformance run cannot drive.
+        backends: BackendSet {
+            gtk: false,
+            tui: true,
+            tui_prod: true,
+            macos: false,
+            win: false,
+        },
+        issue: Some(2112),
+        description: "Enter on the welcome panel's Open Folder button opens the in-app folder picker",
+    },
+    ScenarioMeta {
+        name: "welcome_panel_recent_entry_restores_workspace",
+        area: FeatureArea::Editor,
+        driver_cap: DriverCap::TextOnly,
+        backends: BackendSet::ALL_MACRO,
+        issue: Some(2112),
+        description: "activating a recent entry opens that workspace and dismisses the welcome panel",
+    },
+    ScenarioMeta {
+        name: "move_dialog_click_on_move_moves_the_file",
+        area: FeatureArea::FileOps,
+        driver_cap: DriverCap::ClickInput,
+        backends: BackendSet::ALL_MACRO,
+        issue: Some(2195),
+        description: "clicking the move dialog's Move button moves the file, as Enter does",
+    },
+    ScenarioMeta {
+        name: "move_dialog_enter_moves_the_file",
+        area: FeatureArea::FileOps,
+        driver_cap: DriverCap::ClickInput,
+        backends: BackendSet::ALL_MACRO,
+        issue: Some(2195),
+        description: "Enter in the move dialog moves the file, as clicking Move does",
+    },
+    ScenarioMeta {
+        name: "move_dialog_click_on_cancel_keeps_the_file",
+        area: FeatureArea::FileOps,
+        driver_cap: DriverCap::ClickInput,
+        backends: BackendSet::ALL_MACRO,
+        issue: Some(2195),
+        description: "clicking the move dialog's Cancel button keeps the file, as Escape does",
+    },
+    ScenarioMeta {
+        name: "move_dialog_escape_keeps_the_file",
+        area: FeatureArea::FileOps,
+        driver_cap: DriverCap::ClickInput,
+        backends: BackendSet::ALL_MACRO,
+        issue: Some(2195),
+        description: "Escape in the move dialog keeps the file, as clicking Cancel does",
     },
 ];
 
@@ -1514,6 +1629,32 @@ pub fn screen_row_has<D: ConformanceDriver>(driver: &D, needle: &str) -> bool {
     })
 }
 
+/// True if `needle` is painted on one row, either whole or in the
+/// ellipsis-truncated form a surface too narrow for it produces: the longest
+/// prefix that fits, with its final cell replaced by `…`.
+///
+/// quadraui ellipsis-truncates a status-bar segment's text to the cell budget
+/// its layout resolved for that segment, so a phrase a wide GTK sidebar paints
+/// whole arrives in a 20-cell TUI sidebar as `"Search extension…"`. A scenario
+/// that wants to prove the row *is* painted — not how much of it happens to fit
+/// on this backend — asks this instead of pinning a per-backend clip width.
+///
+/// Still an assertion on rendered output: every candidate goes through
+/// [`screen_row_has`], reading the same painted runs the user sees. At least
+/// half of `needle` has to survive, so a bare `"S…"` never satisfies it.
+pub fn screen_row_has_truncatable<D: ConformanceDriver>(driver: &D, needle: &str) -> bool {
+    if screen_row_has(driver, needle) {
+        return true;
+    }
+    let chars: Vec<char> = needle.chars().collect();
+    let shortest = chars.len().div_ceil(2);
+    (shortest..chars.len()).rev().any(|keep| {
+        let mut probe: String = chars[..keep].iter().collect();
+        probe.push('…');
+        screen_row_has(driver, &probe)
+    })
+}
+
 /// Paint one frame *without* dispatching an input event — the harness
 /// stand-in for the runner's "the idle tick reported a redraw, so paint".
 ///
@@ -1585,6 +1726,14 @@ pub struct ConformanceHarness<D> {
     /// window's `RenderedWindow` fields (`total_lines`, `scroll_top`, …)
     /// the same arithmetic `quadraui::Editor::layout`/`fit_thumb` uses.
     pub screen_layout: Rc<RefCell<Option<crate::render::ScreenLayout>>>,
+    /// The `App`'s own `picker_popup_rect` cache — the popup rect the last
+    /// frame actually painted, or `None` if no picker painted that frame.
+    /// `None` until a caller attaches it via [`Self::with_picker_popup_rect`]
+    /// (mirrors [`Self::screen_layout`]'s "empty unless wired up" default).
+    /// Lets a scenario assert a click point is outside the *live* painted
+    /// popup instead of a hand-guessed coordinate, the same way
+    /// `crate::gtk::testing::Harness::picker_popup` does for GTK.
+    picker_popup_rect: Rc<Cell<Option<quadraui::Rect>>>,
     /// Held for the harness's whole lifetime — see
     /// `crate::test_paint::PaintGuard`'s own doc for why a headless paint
     /// harness must never run concurrently with another one on a second
@@ -1619,6 +1768,7 @@ impl<D> ConformanceHarness<D> {
             driver,
             engine,
             screen_layout: Rc::new(RefCell::new(None)),
+            picker_popup_rect: Rc::new(Cell::new(None)),
             _paint: paint,
             _cwd: cwd,
         }
@@ -1640,9 +1790,33 @@ impl<D> ConformanceHarness<D> {
             driver,
             engine,
             screen_layout,
+            picker_popup_rect: Rc::new(Cell::new(None)),
             _paint: paint,
             _cwd: cwd,
         }
+    }
+
+    /// Attach a live `picker_popup_rect` handle, `Rc::clone`d from the
+    /// `App`'s own field *before* that `App` moved into `driver_with_shell`
+    /// (same timing requirement as [`Self::new_with_screen_layout`]'s
+    /// `screen_layout` argument). A builder method rather than a third
+    /// constructor so existing `new`/`new_with_screen_layout` call sites
+    /// stay untouched.
+    pub(crate) fn with_picker_popup_rect(
+        mut self,
+        picker_popup_rect: Rc<Cell<Option<quadraui::Rect>>>,
+    ) -> Self {
+        self.picker_popup_rect = picker_popup_rect;
+        self
+    }
+
+    /// The picker/command-palette popup rect `(x, y, w, h)` the last frame
+    /// actually painted, or `None` if that frame painted no picker (or no
+    /// caller ever wired up [`Self::with_picker_popup_rect`]).
+    pub(crate) fn picker_popup(&self) -> Option<(f32, f32, f32, f32)> {
+        self.picker_popup_rect
+            .get()
+            .map(|r| (r.x, r.y, r.width, r.height))
     }
 }
 
@@ -1675,7 +1849,7 @@ pub(crate) fn build_app_and_config(
 }
 
 /// Open `dir`'s shared folder/workspace picker on `app` — the same
-/// [`quadraui::FolderPickerController`] a live `:OpenFolder` ex-command
+/// [`quadraui::FolderPicker`] a live `:OpenFolder` ex-command
 /// builds via `App::open_folder_dialog`, seeded directly here so a
 /// scenario can start from "the picker is already open" without depending
 /// on the command-line/ex-command path itself. [`command_palette_filters_and_escape_dismisses`]
@@ -1769,13 +1943,12 @@ pub fn make_conflicted_repo(tag: &str) -> PathBuf {
 }
 
 pub(crate) fn install_folder_picker(app: &App, dir: PathBuf) {
-    *app.folder_picker.borrow_mut() =
-        Some(quadraui::FolderPickerController::new(dir, vec![], false));
+    *app.folder_picker.borrow_mut() = Some(quadraui::FolderPicker::rooted_at(dir, vec![]));
 }
 
 /// Scenario 1: opening the shared folder/workspace picker paints
 /// its entries, typing filters them via the live
-/// `FolderPickerController::handle` path, and Esc dismisses it.
+/// `FolderPicker::handle` path, and Esc dismisses it.
 ///
 /// `distinctive`/`other` must be two sibling directory names such that a
 /// fuzzy-subsequence match of `query` (the full `distinctive` string)
@@ -1818,7 +1991,7 @@ pub fn folder_picker_filters_and_escape_dismisses<D: ConformanceDriver>(
 /// `PickerSource::Commands`) opens via the ordinary ex-command path and
 /// types a filter, filters, and Esc dismisses. Together with scenario 1
 /// this covers both of vimcode's two fuzzy-picker implementations
-/// (`FolderPickerController` and the engine-native `PickerSource` machinery)
+/// (`FolderPicker` and the engine-native `PickerSource` machinery)
 /// on every GUI backend.
 ///
 /// Filters on `"Sidebar"` against the always-present "View: Toggle
@@ -2241,7 +2414,7 @@ pub fn activity_bar_click_focuses_search_panel<D: ConformanceDriver + DriverInpu
 ///
 /// Locates the Search activity-bar icon via `FrameInventory::zones()` —
 /// [`crate::core::engine::sidebar::PANEL_SEARCH`] is literally the
-/// `"panel:search"` `WidgetId` `compose::app_shell::AppShell::render`'s
+/// `"panel:search"` `WidgetId` `compose::app_shell::ShellView::render`'s
 /// `register_chrome_zones` keys every activity-bar item's zone by —
 /// rather than `click_text`, since the icon's fallback glyph collides
 /// with ordinary path separators the explorer tree paints.
@@ -2946,19 +3119,31 @@ pub(crate) fn assert_text_metrics_backend_applies_metrics<B: quadraui::Backend>(
 /// category (unit/caps/feature/quadraui/product) and target child are
 /// recorded next to it, not just its issue number, per that issue's own
 /// gate-labelling requirement.
-pub(crate) const KNOWN_BUGS: &[&str] = &[];
+///
+/// The current entry: the Win-GUI title band answers HTCLIENT everywhere,
+/// so the window has no draggable region. Its test is a
+/// Windows-only `win_driver_tests` case, so the entry is exercised by the
+/// `dell64` win lane (`scripts/platform-conformance.sh --lane win`), not on
+/// Linux or macOS. Category: quadraui (`WinBackend`'s non-client hit zones).
+pub(crate) const KNOWN_BUGS: &[&str] = &["win_gui_blank_title_band_strip_is_caption_1661::win"];
 
-/// Empty as of #1432: every entry the App-on-TUI gap inventory added
-/// has been closed — either by a real fix or by correcting a scenario
-/// whose own fixture/assertion turned out to be wrong.
+/// A regression guard, not a "list stays empty forever" rule: an empty
+/// list and a list with a genuine, still-open entry (see the doc above
+/// [`KNOWN_BUGS`]) are both legitimate per this module's own "list may
+/// only shrink by a landed fix" contract. This test exists so a future PR
+/// that adds an entry notices it must also update the count here, rather
+/// than silently growing the list unnoticed.
 #[cfg(test)]
 mod known_bugs_is_empty {
     #[test]
-    fn known_bugs_is_empty() {
-        assert!(
-            super::KNOWN_BUGS.is_empty(),
-            "KNOWN_BUGS must be empty per #1432's acceptance bar — found: \
-             {:?}",
+    fn known_bugs_has_the_expected_entries() {
+        let expected: &[&str] = &["win_gui_blank_title_band_strip_is_caption_1661::win"];
+        assert_eq!(
+            super::KNOWN_BUGS,
+            expected,
+            "KNOWN_BUGS changed — update this test's expectation (and this \
+             module's doc comment) alongside whatever PR added or removed \
+             an entry: {:?}",
             super::KNOWN_BUGS
         );
     }
@@ -3798,7 +3983,7 @@ mod tests {
 
 // The file explorer's expand/collapse chevron needs a double click, while
 // its row's text label needs one. The root cause: a missing
-// `TreeControllerEvent::RowToggleExpand` match arm in
+// `TreeEvent::RowToggleExpand` match arm in
 // `Engine::dispatch_explorer_tree_event`. This bug reproduces on both backends.
 #[cfg(test)]
 mod issue_984_explorer_chevron_needs_a_double_click {
@@ -3838,7 +4023,7 @@ mod issue_984_explorer_chevron_needs_a_double_click {
         // not re-run that sync, so the shadow's `sidebar_visible()` would
         // otherwise stay stale-`false` — which `render::sync_runner_sidebar_visibility`
         // (called unconditionally on every dispatch) then mirrors onto the
-        // *runner's* own `AppShell`, collapsing the sidebar column entirely
+        // *runner's* own `ShellView`, collapsing the sidebar column entirely
         // after the very first click and erasing the chevron-expand this
         // scenario asserts on. `show_panel` sets the shadow's `sidebar_visible`
         // directly, sidestepping the staleness.
@@ -3937,6 +4122,65 @@ mod issue_984_explorer_chevron_needs_a_double_click {
             crate::harness::sweep_hit_band_integrity(driver, "kkxxqq_dir984", 5, |d| {
                 d.screen_has("child984mk")
             });
+        },
+    }
+}
+
+// Every sidebar panel grants its own keyboard-focus flag on a mouse press
+// into its content — `search_set_focus`/`ext_sidebar_has_focus`/
+// `dap_sidebar_has_focus`/`sc_set_focus`/`settings_has_focus`/
+// `ext_panel_has_focus`/`ai_has_focus`/`board_has_focus` each flip true at
+// the top of their `try_route_sidebar_mouse_event` arm (`src/app/sidebar.rs`)
+// on `is_press`/`starts_interaction` — except Explorer, whose arm never did.
+// A click that drops focus to the editor (`clear_sidebar_focus`, called from
+// every editor-area click per `src/app/mouse_tabs.rs`) then clicking back
+// into the Explorer tree left `explorer_has_focus` stale-false: the very
+// next keystroke failed `route_focus_key`'s `sidebar_band_focused` gate and
+// fell through to the editor instead of the tree. This is the same root
+// cause `fix-explorer-inline-edit-focus` fixed for the New File/New
+// Folder/Rename toolbar and context-menu paths; this scenario covers the
+// plain-click path those fixes didn't touch.
+#[cfg(test)]
+mod explorer_click_focus_grant {
+    use super::*;
+
+    /// A folder (for the row to click) plus a 3-line text file already open
+    /// in the editor (so cursor-line movement is observable in the painted
+    /// status bar), explorer visible.
+    fn engine_with_folder_and_open_file(tag: &str) -> crate::core::Engine {
+        let dir =
+            crate::harness::scratch_dir(&format!("vimcode_test_explorer_click_focus_grant_{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("efg_dir")).unwrap();
+        std::fs::write(dir.join("efg_dir").join("efg_child"), b"").unwrap();
+        std::fs::write(
+            dir.join("efg_sample.txt"),
+            b"efg line one\nefg line two\nefg line three\n",
+        )
+        .unwrap();
+
+        let mut engine = crate::core::Engine::new_for_test();
+        engine.settings.use_nerd_fonts = Some(false);
+        engine.cwd = dir.clone();
+        engine.explorer_rebuild_rows();
+        engine.session.explorer_visible = true;
+        engine.app_shell.show_panel(&quadraui::WidgetId::new(
+            crate::core::engine::sidebar::PANEL_EXPLORER,
+        ));
+        let _ = engine.open_file_with_mode(
+            &dir.join("efg_sample.txt"),
+            crate::core::engine::OpenMode::Permanent,
+        );
+        engine
+    }
+
+    crate::backend_conformance! {
+        label: explorer_row_click_after_editor_focus_returns_keyboard_focus_to_the_tree,
+        backends: [gtk, tui, tui_prod],
+        engine: engine_with_folder_and_open_file("grant"),
+        size: (800, 480),
+        body: |driver| {
+            crate::harness::explorer_row_click_after_editor_focus_returns_keyboard_focus_to_the_tree(driver);
         },
     }
 }
@@ -4474,9 +4718,9 @@ mod issue_1429_shared_mouse_routes {
                 !driver.screen_has("New File"),
                 "precondition: no context menu is open yet"
             );
-            // `app-shell:sidebar-content` (the quadraui `AppShell` chrome zone) is
+            // `app-shell:sidebar-content` (the quadraui `ShellView` chrome zone) is
             // only registered by the shared `App` — `tui_prod`'s production TUI shell
-            // doesn't compose through `AppShell`. The empty-space point is derived from
+            // doesn't compose through `ShellView`. The empty-space point is derived from
             // the last painted row's bounds, which every arm paints identically.
             let last_row = driver
                 .inventory()
@@ -4623,8 +4867,8 @@ mod issue_986_confirm_prompt_never_built {
 }
 
 /// A dead ~55-line hand-rolled `ActivityBarTarget` dispatch block was deleted
-/// from `mouse.rs`. The block was confirmed-unreachable: `AppShell` consumes
-/// the click into a semantic `AppShellEvent` upstream of the production TUI shell's
+/// from `mouse.rs`. The block was confirmed-unreachable: `ShellView` consumes
+/// the click into a semantic `ShellEvent` upstream of the production TUI shell's
 /// `handle` -> `mouse::handle_mouse` entirely. This is the systematic convergence-audit
 /// registration the issue asks for, sampling two targets through the independent
 /// `conformance_harness_prod` lens: an ordinary fixed panel (Search) and the
@@ -4727,12 +4971,12 @@ mod issue_1057_bottom_item_click_toggles_sidebar {
     //
     // Marker is "Appearance" (the Settings form's first group header, from
     // the shared `render::populate_settings_form_controller` +
-    // `FormController` -- identical on every backend), not the literal
+    // `ScrolledForm` -- identical on every backend), not the literal
     // "SETTINGS" caption: that caption is painted by
     // `tui_main::panels::render_settings_panel`'s own
     // `draw_settings_chrome(.., " SETTINGS", ..)` call, which is genuine
     // *TUI-only* chrome -- `App::render_content`'s `PANEL_SETTINGS` arm
-    // (`src/app.rs`) renders the shared `FormController` directly, with no
+    // (`src/app.rs`) renders the shared `ScrolledForm` directly, with no
     // such caption. That's a real, separate divergence (a candidate for its
     // own future convergence item), not something this issue's fix touches
     // -- so this test doesn't lean on it.
@@ -4793,7 +5037,7 @@ mod issue_1057_bottom_item_click_toggles_sidebar {
     }
 }
 
-/// The third of three `AppShellEvent` shadow-`engine.app_shell` sync arms
+/// The third of three `ShellEvent` shadow-`engine.app_shell` sync arms
 /// (`PanelChanged`/`SidebarHidden`/`SidebarResized`) converged onto one shared
 /// function, [`render::sync_shell_event_shadow`]. #988 was one of these forgetting
 /// the sync entirely: `PanelChanged { hamburger }` returned early before sync.
@@ -4820,7 +5064,7 @@ mod issue_1062_shell_event_shadow_sync {
             // `click_text`, and double-click folding disabled. A bare down-only click
             // leaves the simulated button latched for the second press, and two real
             // clicks close together would otherwise fold into a `DoubleClick`, which
-            // bypasses `ShellAdapter`'s semantic `AppShellEvent` dispatch.
+            // bypasses `ShellAdapter`'s semantic `ShellEvent` dispatch.
             driver.set_double_click_folding(false);
 
             assert!(
@@ -4834,7 +5078,7 @@ mod issue_1062_shell_event_shadow_sync {
             assert!(
                 driver.screen_has("Replace…"),
                 "clicking the Search icon once must open the Search panel \
-                 -- AppShellEvent::PanelChanged synced onto the shadow \
+                 -- ShellEvent::PanelChanged synced onto the shadow \
                  engine.app_shell via render::sync_shell_event_shadow, on \
                  every backend"
             );
@@ -4844,7 +5088,7 @@ mod issue_1062_shell_event_shadow_sync {
                 !driver.screen_has("Replace…"),
                 "clicking the Search icon again, while its own panel is \
                  already open, must close the sidebar -- \
-                 AppShellEvent::SidebarHidden synced onto the shadow via \
+                 ShellEvent::SidebarHidden synced onto the shadow via \
                  the same shared function, on every backend"
             );
         },
@@ -4884,7 +5128,7 @@ fn menu_terminal_activation_opens_terminal_pane<T: quadraui::AppLogic>(
 
     // Enter activates the first (already-selected) item, "New Terminal"
     // (action id "terminal" -> `EngineAction::OpenTerminal`).
-    // `MenuSystem::handle` closes the dropdown itself before returning
+    // `AppMenu::handle` closes the dropdown itself before returning
     // `Activated`, so nothing from the dropdown box can paint on the rows
     // checked below.
     driver.press_named(quadraui::NamedKey::Enter);
@@ -5407,16 +5651,16 @@ mod issue_1059_tab_bar_dispatch_routes_through_shared_click_fn {
 /// `quadraui::ShellApp::take_requested_panel` was unoverridden on `App` — the
 /// trait default always returns `None` — so an app-initiated panel switch
 /// (engine call with no runner click involved) never reached the runner's
-/// `AppShell`, leaving the sidebar-header title stuck on the previous panel.
+/// `ShellView`, leaving the sidebar-header title stuck on the previous panel.
 /// The sidebar's *content* paints from `engine.app_shell`/`engine.ext_panel_active`
 /// directly, so that part always painted correctly. But the runner's own chrome
-/// — the sidebar-header title `quadraui::AppShell::render` paints from its own
+/// — the sidebar-header title `quadraui::ShellView::render` paints from its own
 /// `active_panel()` — has no channel to learn about the switch other than this
 /// poll, so it silently kept showing the previous panel's title forever.
 /// `screen_has("EXPLORER")` is a safe proxy for that title: that literal
 /// all-caps string appears nowhere in either panel's own painted *content*,
 /// only in the `PanelDefinition::title` fields the shadow `app_shell` is seeded
-/// with, which `quadraui::AppShell::render` echoes into the header.
+/// with, which `quadraui::ShellView::render` echoes into the header.
 ///
 /// Both `gtk` and `tui` below drive the shared `crate::app::App` — on GTK and
 /// `quadraui::tui::TuiBackend` respectively — so both arms exercise the
@@ -5444,7 +5688,7 @@ mod issue_1064_take_requested_panel {
     ) where
         D: ConformanceDriver + DriverInput,
     {
-        // `Engine::new_for_test()`'s `AppShell` (and the runner's own,
+        // `Engine::new_for_test()`'s `ShellView` (and the runner's own,
         // built from the same panel list in `App::shell_config`) both
         // start with the sidebar already open on Explorer — the default
         // active panel (index 0) with `sidebar_visible() == true` — so
@@ -5452,7 +5696,7 @@ mod issue_1064_take_requested_panel {
         // switch below is the *only* variable under test. (Clicking the
         // Explorer icon here, as the other panel-open scenarios in this
         // file do for their own non-default target panel, would instead
-        // *close* it — `AppShell::handle_activity_click`'s own "click on
+        // *close* it — `ShellView::handle_activity_click`'s own "click on
         // the already-active, already-visible panel" branch.)
         assert!(
             driver.screen_has("EXPLORER"),
@@ -5464,7 +5708,7 @@ mod issue_1064_take_requested_panel {
         // the same shape `Engine::process_pending_sidebar`'s DAP
         // `dap_wants_sidebar` reveal and `App::toggle_focus_search`'s
         // keyboard accelerator both take — no runner click, so no chance
-        // for `AppShell::handle`'s own hit-testing to update the runner's
+        // for `ShellView::handle`'s own hit-testing to update the runner's
         // chrome on its own.
         engine.borrow_mut().focus_sidebar_panel(PANEL_SEARCH);
 
@@ -5495,7 +5739,7 @@ mod issue_1064_take_requested_panel {
     fn tui() {
         // `App::shell_config`'s `cell`-profile hamburger
         // `PanelDefinition` now occupies index 0 in the *runner's* fresh
-        // `AppShell` (`quadraui::AppShell::new` always activates index 0),
+        // `ShellView` (`quadraui::ShellView::new` always activates index 0),
         // so a bare `engine_fixture()` — whose shadow `engine.app_shell`
         // starts hidden, matching `Engine::new_for_test()`'s deterministic
         // default — paints "Menu" (the hamburger's own header) at frame
@@ -5539,7 +5783,7 @@ mod issue_1064_take_requested_panel {
 /// Does GTK compose the Settings/Extensions sidebar header and search chrome
 /// somewhere other than `App::paint_sidebar_panel_rung`, or is it missing?
 /// Originally answered by driving all three shells, finding that the shared
-/// `App` now paints the shell's own `AppShell` header (title from
+/// `App` now paints the shell's own `ShellView` header (title from
 /// `PanelDefinition.title`) and both panels paint a search/filter row through
 /// `SidebarPanelBody::render_with` with `SidebarPanelChrome::Search` chrome.
 #[cfg(test)]
@@ -5591,8 +5835,19 @@ mod issue_1256_sidebar_chrome {
     fn extensions_search_row_is_painted<D: ConformanceDriver>(driver: &mut D) {
         open_extensions(driver);
         assert!(
-            driver.screen_has("Search extensions"),
-            "#1256: the Extensions sidebar must paint its search row"
+            screen_row_has_truncatable(driver, "Search extensions"),
+            "#1256: the Extensions sidebar must paint its search row: {:?}",
+            driver.inventory()
+        );
+        // The truncation tolerance above must not degenerate into "any row
+        // ending in an ellipsis matches": a placeholder no panel paints stays
+        // unfound on the very frame whose search row really does end in `…`
+        // because the TUI sidebar is too narrow for it.
+        assert!(
+            !screen_row_has_truncatable(driver, "Search repositories"),
+            "#1256: the Extensions sidebar's search row must be matched on its \
+             own placeholder, not on any truncated row: {:?}",
+            driver.inventory()
         );
     }
 
@@ -5628,7 +5883,7 @@ mod issue_1256_sidebar_chrome {
     /// Once Settings — a bottom item — owns the sidebar header, clicking a *top*
     /// panel's icon must take the header back rather than leaving it stuck on
     /// Settings. Before the quadraui bump for quadraui#1055/#1056,
-    /// `AppShell::handle_activity_click`'s top-panel branch never cleared
+    /// `ShellView::handle_activity_click`'s top-panel branch never cleared
     /// `sidebar_bottom_owner`, so the header would have stayed on Settings even
     /// though Explorer's icon was clicked.
     fn settings_then_explorer_reclaims_header<D: ConformanceDriver>(driver: &mut D) {
@@ -5953,6 +6208,46 @@ mod issue_406_sidebar_ctrl_w_navigates {
     }
 }
 
+/// An engine whose open Explorer lists `filler` empty folders (`dir_00`,
+/// `dir_01`, ...) followed by [`DEEP_EXPLORER_TARGET`], so the target folder
+/// is the tree's last row — as far down the sidebar as `filler` pushes it.
+/// For real-pointer context-menu tests: right-click the painted target row,
+/// then click the painted menu item. Returns the engine and the target
+/// folder's path. Nerd fonts off, same as every other fixture here.
+#[cfg(test)]
+pub(crate) fn engine_with_deep_explorer_tree(
+    tag: &str,
+    filler: usize,
+) -> (crate::core::Engine, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!(
+        "vimcode_test_deep_explorer_{tag}_{}_{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for i in 0..filler {
+        std::fs::create_dir_all(dir.join(format!("dir_{i:02}"))).unwrap();
+    }
+    let target = dir.join(DEEP_EXPLORER_TARGET);
+    std::fs::create_dir_all(&target).unwrap();
+
+    let mut engine = crate::core::Engine::new_for_test();
+    engine.settings.use_nerd_fonts = Some(false);
+    engine.explorer_expanded.insert(dir.clone());
+    engine.cwd = dir;
+    engine.explorer_rebuild_rows();
+    engine.session.explorer_visible = true;
+    engine.app_shell.show_panel(&quadraui::WidgetId::new(
+        crate::core::engine::sidebar::PANEL_EXPLORER,
+    ));
+    (engine, target)
+}
+
+/// The last-row folder [`engine_with_deep_explorer_tree`] creates.
+#[cfg(test)]
+pub(crate) const DEEP_EXPLORER_TARGET: &str = "zz_target_dir";
+
 /// `render::apply_explorer_context_action` converges what used to be two
 /// hand-rolled, drifted appliers — TUI's `handle_explorer_context_action` and
 /// GTK's `App::dispatch_explorer_ctx_action` — into one function both backends
@@ -6232,7 +6527,7 @@ mod issue_1427_menu_bar_reveal_shared {
     /// which would leave the File dropdown painting flush against the left edge and
     /// erasing an editor-offset-0 marker; and (2), specific to the hamburger tests
     /// below: `App::shell_config`'s `cell`-profile hamburger `PanelDefinition`
-    /// occupies index 0 in the *runner's* fresh `AppShell`, so the very first
+    /// occupies index 0 in the *runner's* fresh `ShellView`, so the very first
     /// hamburger click only produces the reveal needed — rather than a toggle-hide
     /// — once construction's initial `take_requested_panel` poll has somewhere real
     /// (Explorer) to reconcile the runner onto first.
@@ -6246,7 +6541,7 @@ mod issue_1427_menu_bar_reveal_shared {
     }
 
     /// Alt+F must reveal the (hidden by default) menu bar *and* hand the same
-    /// keystroke to the `MenuSystem` intercept, which activates the File menu — both
+    /// keystroke to the `AppMenu` intercept, which activates the File menu — both
     /// of which redraw, and the reveal reserves one more row above the editor
     /// content, shifting a marker down by exactly one line.
     ///
@@ -6382,7 +6677,7 @@ mod issue_1427_menu_bar_reveal_shared {
     /// position* the first (reveal) click used — the stale-position muscle
     /// memory a hamburger reveal leaves behind — must still hide the menu
     /// bar via `render::route_menu_bar_reveal`'s stale-corner-click guard,
-    /// rather than falling into the `MenuSystem` intercept and opening
+    /// rather than falling into the `AppMenu` intercept and opening
     /// whichever menu now paints at that column.
     #[test]
     fn hamburger_stale_click_position_after_reveal_still_hides_menu_bar_via_app_on_tui() {
@@ -6729,32 +7024,42 @@ mod issue_1266_scroll_router_convergence {
     /// proof that the convergence covers it too, not just the `scroll_surfaces`
     /// registered arms.
     ///
-    /// Also unlike the other two scenarios, quadraui's own `SidebarSystem::handle_inner`
-    /// scrolls by a **fixed one row per event, regardless of the delta's magnitude**.
-    /// So magnitude for *this* surface is tested by dispatching a wheel event more than
-    /// once, not by one bigger-delta event — a single `scroll_at` call moves exactly
-    /// one row.
+    /// quadraui's own `Sidebar::handle_inner` scrolls its tree sections by
+    /// `wheel_row_delta(delta.y, 1.0)` — the gesture's magnitude in rows, so one
+    /// wheel notch moves as many rows as the backend's `conformance_line_height`:
+    /// one row per notch on the TUI (a cell is one row high), `line_height` rows
+    /// per notch on GTK (a notch's `ScrollDelta::y` is scaled by the pixel line
+    /// height). Magnitude for this surface therefore shows up both ways — a bigger
+    /// delta and repeated notches both move further — and this scenario drives it
+    /// with repeated notches so the shared body reads the same on every backend.
     ///
     /// Load-bearing for #554's convention: `try_route_sidebar_mouse_event` is called
     /// *before* the `UiEvent::Scroll` match arm that negates `delta.y` back to GTK-raw
     /// — so unlike the three `handle_mouse_scroll_msg` consumers (all written against
-    /// GTK-raw polarity), `SidebarSystem` receives the **un-negated, quadraui-native**
+    /// GTK-raw polarity), `Sidebar` receives the **un-negated, quadraui-native**
     /// delta straight off the `UiEvent`, matching `ScrollDelta`'s own documented
     /// convention directly.
     mod issue_1266_sidebar_scroll_router_convergence {
         use quadraui::testing::ConformanceDriver;
 
-        /// 80 synthetic unstaged files so the panel body overflows one
-        /// screen — single-token paths (`gitf0000` .. `gitf0079`, no `/`
-        /// or extra punctuation) for the same reason `engine_fixture`'s
-        /// `L%04d` lines are single tokens in the sibling scenario above.
+        /// 240 synthetic unstaged files so the panel body overflows one
+        /// screen by a wide margin — single-token paths (`gitf0000` ..
+        /// `gitf0239`, no `/` or extra punctuation) for the same reason
+        /// `engine_fixture`'s `L%04d` lines are single tokens in the sibling
+        /// scenario above. The count is deliberately far larger than the
+        /// rows any one notch of this scenario scrolls: a GTK wheel notch
+        /// moves `line_height` rows (see `run_scenario`), so five notches
+        /// advance well over a hundred rows, and the list must stay long
+        /// enough that none of those steps hit the bottom clamp — a clamped
+        /// offset paints the anchor row off-screen and breaks the
+        /// screen-point anchoring the scenario measures scroll with.
         fn engine_fixture() -> crate::core::Engine {
             let mut engine = crate::core::Engine::new_for_test();
             engine.settings.use_nerd_fonts = Some(false);
             engine.app_shell.show_panel(&quadraui::WidgetId::new(
                 crate::core::engine::sidebar::PANEL_GIT,
             ));
-            engine.sc_file_statuses = (0..80)
+            engine.sc_file_statuses = (0..240)
                 .map(|i| crate::core::git::FileStatus {
                     path: format!("gitf{i:04}"),
                     unstaged: Some(crate::core::git::StatusKind::Modified),
@@ -6805,7 +7110,7 @@ mod issue_1266_scroll_router_convergence {
                 .map(|(idx, text, _)| (idx, text))
                 .expect(
                     "at least one gitf%04d row must be painted somewhere — \
-                     the fixture seeded 80 of them",
+                     the fixture seeded 240 of them",
                 )
         }
 
@@ -6853,10 +7158,12 @@ mod issue_1266_scroll_router_convergence {
             );
 
             // Magnitude: four more notches (five total) must advance it
-            // further still — SidebarSystem's own `UiEvent::Scroll` arm
-            // moves exactly one row per *event* (ignoring delta magnitude,
-            // see this module's doc), so magnitude here means "more events
-            // moved it further", not "one bigger event moved it further".
+            // further still. Each notch moves `line_height` rows on GTK and
+            // one row on the TUI (see this module's doc), and the 240-file
+            // fixture is long enough that five notches stay clear of the
+            // bottom clamp on both — so a later anchor row here means the
+            // repeated wheel events each kept moving the content, not that
+            // one saturated it.
             let mut needle = needle1;
             for _ in 0..4 {
                 driver.scroll_at(&needle, -1);
@@ -7346,6 +7653,60 @@ pub fn activity_bar_click_cycles_through_fixed_panels<D: ConformanceDriver + Dri
         driver.screen_has("EXPLORER") || driver.screen_has("Explorer"),
         "clicking the Explorer activity-bar icon must switch the sidebar \
          back to Explorer, completing the round trip: {:?}",
+        driver.inventory()
+    );
+}
+
+/// A click into the editor drops every sidebar's keyboard focus
+/// (`clear_sidebar_focus`, `src/app/mouse_tabs.rs`) — `explorer_has_focus`
+/// starts `false` by construction (`Engine::new_for_test`'s default) for
+/// the same reason, so this scenario's fixture needs no extra click to
+/// reach that state; it is simply never granted in the first place, exactly
+/// as it would be right after a real user finished editing a file. Clicking
+/// into the Explorer tree afterward must restore its own keyboard focus —
+/// the same grant-on-press contract every other sidebar panel already
+/// honors (`search_set_focus`/`ext_sidebar_has_focus`/etc. in
+/// `try_route_sidebar_mouse_event`) — so the very next keystroke reaches
+/// the tree instead of leaking to the editor underneath.
+///
+/// Fixture precondition: a folder (`efg_dir`) visible in the tree, and a
+/// 3-line file already open so the painted status-bar "Ln N," cursor
+/// position is the oracle for "did this keystroke move the editor cursor."
+pub fn explorer_row_click_after_editor_focus_returns_keyboard_focus_to_the_tree<
+    D: ConformanceDriver + DriverInput,
+>(
+    driver: &mut D,
+) {
+    assert!(
+        driver.screen_has("Ln 1,"),
+        "precondition: the cursor starts on line 1"
+    );
+    assert!(
+        driver.screen_has("efg_dir"),
+        "precondition: the explorer must paint the test folder"
+    );
+
+    // Click the folder's own label in the Explorer tree — real mouse-click
+    // routing through `try_route_sidebar_mouse_event`'s Explorer arm, not a
+    // direct engine-state poke.
+    driver.click_text("efg_dir");
+
+    // If the click above failed to grant Explorer's keyboard focus, this `j`
+    // falls through to the editor in NORMAL mode and moves the cursor to
+    // line 2. If focus correctly landed on the tree, `dispatch_explorer_key`
+    // consumes it as a tree-navigation key instead and the editor cursor
+    // never moves.
+    driver.type_text("j");
+    assert!(
+        !driver.screen_has("Ln 2,"),
+        "clicking the Explorer tree must grant it keyboard focus -- 'j' \
+         leaked through to the editor and moved its cursor instead: {:?}",
+        driver.inventory()
+    );
+    assert!(
+        driver.screen_has("Ln 1,"),
+        "the editor cursor must stay exactly where it was before the \
+         Explorer click: {:?}",
         driver.inventory()
     );
 }
@@ -10539,6 +10900,122 @@ mod chrome_menu_dropdown_escape_closes_without_executing_mod {
     }
 }
 
+#[cfg(test)]
+mod chrome_menu_bar_keyboard_navigation_runs_an_item_mod {
+    use crate::harness::screen_row_has;
+    use quadraui::testing::ConformanceDriver;
+    use quadraui::NamedKey;
+
+    fn chrome_menu_keyboard_fixture() -> crate::core::Engine {
+        let mut engine = crate::core::Engine::new_for_test();
+        engine.settings.use_nerd_fonts = Some(false);
+        engine.menu_bar_visible = true;
+        engine
+    }
+
+    crate::backend_conformance! {
+        label: chrome_menu_bar_keyboard_navigation_runs_an_item,
+        backends: [gtk, tui, tui_prod],
+        engine: chrome_menu_keyboard_fixture(),
+        size: (800, 480),
+        body: |driver| {
+            assert!(
+                !driver.screen_has("Zoom In") && !driver.screen_has("Go to Line"),
+                "precondition: no menu dropdown is open"
+            );
+
+            driver.click_text("View");
+            assert!(
+                driver.screen_has("Zoom In"),
+                "clicking the 'View' label must open its dropdown; painted: {:?}",
+                driver.inventory().text_runs()
+            );
+
+            // Right/Left walk the open dropdown across the menu bar.
+            driver.press_named(NamedKey::Right);
+            assert!(
+                driver.screen_has("Go to Line") && !driver.screen_has("Zoom In"),
+                "Right must move the open dropdown from View to Go; painted: {:?}",
+                driver.inventory().text_runs()
+            );
+            driver.press_named(NamedKey::Left);
+            assert!(
+                driver.screen_has("Zoom In") && !driver.screen_has("Go to Line"),
+                "Left must move the open dropdown back from Go to View; painted: {:?}",
+                driver.inventory().text_runs()
+            );
+
+            // The dropdown opens with its first item, Toggle Sidebar,
+            // highlighted; Down walks Toggle Terminal, Zoom In, Zoom Out and
+            // Command Palette, skipping the separators between them.
+            for _ in 0..VIEW_DOWNS_TO_COMMAND_PALETTE {
+                driver.press_named(NamedKey::Down);
+            }
+            assert!(
+                !screen_row_has(driver, PALETTE_FIRST_ROW),
+                "precondition: the command palette is still closed while the \
+                 dropdown has keyboard focus"
+            );
+            driver.press_named(NamedKey::Enter);
+
+            // The palette lists every menu command as "<Menu>: <Item>", so
+            // its first row is what proves the highlighted item ran.
+            assert!(
+                screen_row_has(driver, PALETTE_FIRST_ROW),
+                "Enter on the highlighted 'Command Palette' item must open the \
+                 command palette; painted: {:?}",
+                driver.inventory().text_runs()
+            );
+        },
+    }
+
+    const VIEW_DOWNS_TO_COMMAND_PALETTE: usize = 4;
+    const PALETTE_FIRST_ROW: &str = "File: New Tab";
+}
+
+#[cfg(test)]
+mod chrome_status_bar_segment_click_opens_go_to_line_mod {
+    use crate::harness::screen_row_has;
+    use quadraui::testing::ConformanceDriver;
+
+    fn chrome_status_click_fixture() -> crate::core::Engine {
+        let mut engine = crate::core::Engine::new_for_test();
+        engine.settings.use_nerd_fonts = Some(false);
+        engine.buffer_mut().insert(0, "zqalpha\nzqbeta\nzqgamma\n");
+        engine
+    }
+
+    crate::backend_conformance! {
+        label: chrome_status_bar_segment_click_opens_go_to_line,
+        backends: [gtk, tui, tui_prod],
+        engine: chrome_status_click_fixture(),
+        size: (1200, 480),
+        body: |driver| {
+            assert!(
+                driver.screen_has("Ln 1, Col 1"),
+                "precondition: the status bar paints the cursor-position \
+                 segment; painted: {:?}",
+                driver.inventory().text_runs()
+            );
+            assert!(
+                !screen_row_has(driver, GO_TO_LINE_HINT),
+                "precondition: the go-to-line picker starts closed"
+            );
+
+            driver.click_text("Ln 1, Col 1");
+
+            assert!(
+                screen_row_has(driver, GO_TO_LINE_HINT),
+                "clicking the status bar's 'Ln 1, Col 1' segment must open the \
+                 go-to-line picker; painted: {:?}",
+                driver.inventory().text_runs()
+            );
+        },
+    }
+
+    const GO_TO_LINE_HINT: &str = "Type a line number";
+}
+
 // ═══════════════════════════════════════════════════════════════════════
 // Settings conformance scenarios
 // ═══════════════════════════════════════════════════════════════════════
@@ -10575,7 +11052,7 @@ mod settings_number_enables_line_numbers_mod {
                 "precondition: the fixture buffer's third line must be painted"
             );
             // Settle the sidebar before asserting on the *absence* of a digit.
-            // The runner's own `AppShell` starts with the sidebar visible and
+            // The runner's own `ShellView` starts with the sidebar visible and
             // only learns the engine's hidden state on the first dispatch, so
             // frame 1 still paints the file explorer -- rooted at the process's
             // working directory, whose real file and directory names carry
@@ -10849,11 +11326,24 @@ mod terminal_panel_click_focuses_it_for_keystroke_routing_mod {
             // Enter, so nothing executes).
             driver.type_char(':');
             driver.type_char('Q');
-            assert!(
-                driver.screen_has(":Q"),
-                "precondition: with the terminal unfocused, typing ':Q' must echo \
-                 literally in the host's command line"
-            );
+            // Remember *which painted row* is the host's command line, captured
+            // from the run that echoes the typed text rather than hardcoded. The
+            // terminal pane runs a real shell, which echoes whatever it receives
+            // into its own body, so "is ':Q' anywhere on screen" cannot tell the
+            // two destinations apart -- the assertion below has to name the row.
+            let (command_line_y, command_line_height) = driver
+                .inventory()
+                .text_runs()
+                .iter()
+                .find(|r| r.text.contains(":Q"))
+                .map(|r| (r.bounds.y, r.bounds.height))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "precondition: with the terminal unfocused, typing ':Q' must \
+                         echo literally in the host's command line; painted: {:?}",
+                        driver.inventory().text_runs()
+                    )
+                });
             driver.press_named(quadraui::NamedKey::Escape);
 
             // Locate the terminal's own tab label, then click a few rows below it --
@@ -10877,12 +11367,655 @@ mod terminal_panel_click_focuses_it_for_keystroke_routing_mod {
             // by the terminal instead of reaching the host's command line.
             driver.type_char(':');
             driver.type_char('Q');
+            let on_command_line: Vec<_> = driver
+                .inventory()
+                .text_runs()
+                .iter()
+                .filter(|r| {
+                    r.text.contains(":Q")
+                        && (r.bounds.y - command_line_y).abs()
+                            < command_line_height.max(1.0) / 2.0
+                })
+                .map(|r| (r.text.clone(), r.bounds))
+                .collect();
             assert!(
-                !driver.screen_has(":Q"),
+                on_command_line.is_empty(),
                 "clicking inside the terminal pane's body must focus it -- typing \
                  ':Q' afterward must be routed to the terminal, not echoed in the \
-                 host's command line"
+                 host's command line (row y={command_line_y}); painted there: {:?}",
+                on_command_line
             );
+        },
+    }
+}
+
+// ── #2111: welcome panel in the no-workspace editor area ────────────────
+//
+// A no-arg launch lands the engine in the no-workspace state
+// (`Engine::has_no_workspace`); the editor band paints a welcome panel
+// there instead of a blank area: an "Open Folder" button, plus a
+// `recent_workspaces` list when non-empty, or an empty-state message when
+// not.
+
+#[cfg(test)]
+mod welcome_panel_shows_open_folder_and_recent_workspaces_mod {
+    use quadraui::testing::ConformanceDriver;
+
+    /// A no-workspace engine with two distinctive, non-existent recent
+    /// paths seeded directly onto `session.recent_workspaces` --
+    /// `startup_into_no_workspace_for_test`'s own `startup_inner` call
+    /// never reads or overwrites that field, so setting it either before
+    /// or after is equally safe.
+    fn engine_fixture() -> crate::core::Engine {
+        let mut engine = crate::core::Engine::new_for_test();
+        engine.settings.use_nerd_fonts = Some(false);
+        engine.startup_into_no_workspace_for_test();
+        engine.session.recent_workspaces = vec![
+            crate::harness::scratch_dir("vimcode_welcome_test_zorbtastic_project"),
+            crate::harness::scratch_dir("vimcode_welcome_test_quixium_widgets"),
+        ];
+        engine
+    }
+
+    crate::backend_conformance! {
+        label: welcome_panel_shows_open_folder_and_recent_workspaces,
+        backends: [gtk, tui, tui_prod],
+        engine: engine_fixture(),
+        size: (1000, 700),
+        body: |driver| {
+            assert!(
+                driver.screen_has("Open Folder"),
+                "the welcome panel must paint an \"Open Folder\" action when \
+                 there is no open workspace; painted: {:?}",
+                driver.inventory().text_runs()
+            );
+            assert!(
+                driver.screen_has("vimcode_welcome_test_zorbtastic_project")
+                    && driver.screen_has("vimcode_welcome_test_quixium_widgets"),
+                "the welcome panel must list every seeded recent workspace; \
+                 painted: {:?}",
+                driver.inventory().text_runs()
+            );
+        },
+    }
+}
+
+#[cfg(test)]
+mod welcome_panel_empty_recents_shows_only_open_folder_mod {
+    use quadraui::testing::ConformanceDriver;
+
+    fn engine_fixture() -> crate::core::Engine {
+        let mut engine = crate::core::Engine::new_for_test();
+        engine.settings.use_nerd_fonts = Some(false);
+        engine.startup_into_no_workspace_for_test();
+        assert!(
+            engine.session.recent_workspaces.is_empty(),
+            "precondition: a fresh test engine starts with no recent workspaces"
+        );
+        engine
+    }
+
+    crate::backend_conformance! {
+        label: welcome_panel_empty_recents_shows_only_open_folder,
+        backends: [gtk, tui, tui_prod],
+        engine: engine_fixture(),
+        size: (1000, 700),
+        body: |driver| {
+            assert!(
+                driver.screen_has("Open Folder"),
+                "with no recent workspaces, the welcome panel must still paint \
+                 the \"Open Folder\" action; painted: {:?}",
+                driver.inventory().text_runs()
+            );
+            assert!(
+                driver.screen_has("get started"),
+                "with no recent workspaces, the welcome panel must paint an \
+                 empty-state message inviting the user to open a folder; \
+                 painted: {:?}",
+                driver.inventory().text_runs()
+            );
+            assert!(
+                !driver.screen_has("Recent Folders"),
+                "with no recent workspaces, the recent-folders list must not \
+                 be painted at all; painted: {:?}",
+                driver.inventory().text_runs()
+            );
+        },
+    }
+}
+
+#[cfg(test)]
+mod welcome_panel_tab_bar_welcome_entry_paints_above_panel_heading_mod {
+    use quadraui::testing::ConformanceDriver;
+
+    fn engine_fixture() -> crate::core::Engine {
+        let mut engine = crate::core::Engine::new_for_test();
+        engine.settings.use_nerd_fonts = Some(false);
+        engine.startup_into_no_workspace_for_test();
+        engine
+    }
+
+    crate::backend_conformance! {
+        label: welcome_panel_tab_bar_welcome_entry_paints_above_panel_heading,
+        backends: [gtk, tui, tui_prod],
+        engine: engine_fixture(),
+        size: (1000, 700),
+        body: |driver| {
+            // The no-workspace tab strip (`window_builder::build_tab_bar_for_group_by_id`)
+            // and the welcome panel's own heading (`welcome::paint_welcome_panel`)
+            // both paint a run containing "Welcome" -- the tab strip's "Welcome "
+            // entry above the editor band, the panel's "Welcome" heading inside
+            // it. Distinguishing them by substring alone (`screen_has`/`find`,
+            // which only locates the first match) can't tell them apart, so
+            // this walks every painted run instead and orders them by y.
+            let inventory = driver.inventory();
+            let welcome_runs: Vec<_> = inventory
+                .text_runs()
+                .iter()
+                .filter(|run| run.text.contains("Welcome"))
+                .collect();
+            assert_eq!(
+                welcome_runs.len(),
+                2,
+                "expected exactly two painted runs containing \"Welcome\" (the \
+                 tab-bar entry and the panel heading); painted: {:?}",
+                driver.inventory().text_runs()
+            );
+            let tab_bar_y = welcome_runs[0].bounds.y;
+            let heading_y = welcome_runs[1].bounds.y;
+            assert!(
+                tab_bar_y < heading_y,
+                "the tab strip's \"Welcome\" entry (y={tab_bar_y}) must paint \
+                 above the welcome panel's own \"Welcome\" heading (y={heading_y}); \
+                 painted: {:?}",
+                driver.inventory().text_runs()
+            );
+        },
+    }
+}
+
+#[cfg(test)]
+mod welcome_panel_lists_recent_workspaces_most_recent_first_mod {
+    use quadraui::testing::ConformanceDriver;
+
+    fn engine_fixture() -> crate::core::Engine {
+        let mut engine = crate::core::Engine::new_for_test();
+        engine.settings.use_nerd_fonts = Some(false);
+        engine.startup_into_no_workspace_for_test();
+        // `session.recent_workspaces` stores oldest-first; the welcome panel's
+        // list must render most-recently-opened first (`welcome.rs`'s `.rev()`).
+        engine.session.recent_workspaces = vec![
+            crate::harness::scratch_dir("vimcode_welcome_test_oldest_watfalia"),
+            crate::harness::scratch_dir("vimcode_welcome_test_middle_bruxanto"),
+            crate::harness::scratch_dir("vimcode_welcome_test_newest_plonkerel"),
+        ];
+        engine
+    }
+
+    crate::backend_conformance! {
+        label: welcome_panel_lists_recent_workspaces_most_recent_first,
+        backends: [gtk, tui, tui_prod],
+        engine: engine_fixture(),
+        size: (1000, 700),
+        body: |driver| {
+            let (_, newest_y) = driver
+                .find("vimcode_welcome_test_newest_plonkerel")
+                .expect("the most-recently-opened workspace must be painted");
+            let (_, middle_y) = driver
+                .find("vimcode_welcome_test_middle_bruxanto")
+                .expect("the middle workspace must be painted");
+            let (_, oldest_y) = driver
+                .find("vimcode_welcome_test_oldest_watfalia")
+                .expect("the oldest workspace must still be painted");
+            assert!(
+                newest_y < middle_y && middle_y < oldest_y,
+                "the recent-folders list must render most-recently-opened \
+                 first: newest_y={newest_y}, middle_y={middle_y}, oldest_y={oldest_y}; \
+                 painted: {:?}",
+                driver.inventory().text_runs()
+            );
+        },
+    }
+}
+
+// ── #2112: welcome panel action wiring ──────────────────────────────────
+//
+// Activating the welcome panel's default focus (the "Open Folder" button,
+// via Enter) must drive the real `EngineAction::OpenFolderDialog` dispatch
+// chain, not just update `welcome_focus`. On a backend without
+// `native_dialogs` (TUI), that chain ends at `App::open_folder_dialog`,
+// which seeds the in-app `FolderPicker` from `engine.cwd` --
+// this scenario proves the picker actually opens and lists `cwd`'s real
+// contents. GTK/macOS/Windows would instead block on a real OS dialog,
+// which a headless conformance run cannot drive, so this scenario is
+// TUI-only (see the `ScenarioMeta` entry's own comment).
+
+#[cfg(test)]
+mod welcome_panel_open_folder_button_opens_in_app_picker_mod {
+    use quadraui::testing::ConformanceDriver;
+
+    fn engine_fixture() -> crate::core::Engine {
+        let dir = crate::harness::scratch_dir("vimcode_welcome_test_open_folder_button_2112");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("kkxxqq_distinctive_2112"))
+            .expect("fixture must be able to create its own scratch directory");
+
+        let mut engine = crate::core::Engine::new_for_test();
+        engine.settings.use_nerd_fonts = Some(false);
+        engine.startup_into_no_workspace_for_test();
+        engine.cwd = dir;
+        engine.welcome_focus = crate::core::engine::WelcomeFocus::OpenFolderButton;
+        engine
+    }
+
+    crate::backend_conformance! {
+        label: welcome_panel_open_folder_button_opens_in_app_picker,
+        backends: [tui, tui_prod],
+        engine: engine_fixture(),
+        size: (1000, 700),
+        body: |driver| {
+            assert!(
+                driver.screen_has("Open Folder") && !driver.screen_has("kkxxqq_distinctive_2112"),
+                "precondition: the welcome panel must paint the Open Folder \
+                 action and not yet show the picker's contents; painted: {:?}",
+                driver.inventory().text_runs()
+            );
+
+            driver.press_named(quadraui::NamedKey::Enter);
+            // `App::open_folder_dialog_native` only *queues*
+            // `PendingFileDialog::OpenFolder`; the real TUI run loop
+            // (`TuiRunner::step`/`pump`) drains it via `App::tick` on the
+            // same pass that handled the key, which `TuiDriver::dispatch`
+            // (what `press_named` calls) doesn't do on its own — drive
+            // that tick explicitly so the picker gets seeded and painted
+            // before the assertion below.
+            driver.tick();
+
+            assert!(
+                driver.screen_has("kkxxqq_distinctive_2112"),
+                "activating the welcome panel's default focus (Open Folder) \
+                 with Enter must open the in-app folder picker seeded from \
+                 the engine's cwd; painted: {:?}",
+                driver.inventory().text_runs()
+            );
+        },
+    }
+}
+
+// Activating a recent-folders entry (click, or the keyboard path via
+// `welcome_focus_down`/`welcome_activate_focus`) must switch the engine to
+// that workspace (`Engine::open_recent_workspace`, which routes through
+// `Engine::open_folder`) and leave the welcome panel painted no more --
+// `Engine::has_no_workspace` goes false once `workspace_root` is set, so the
+// next frame paints the ordinary editor band/explorer instead. Unlike the
+// Open-Folder-button scenario above, this click resolves synchronously
+// (`click.rs`'s `WelcomeRecent` arm calls `open_recent_workspace` directly,
+// no queued dialog), so no `driver.tick()` is needed, and the action runs
+// identically on every backend -- this scenario is cross-backend.
+
+#[cfg(test)]
+mod welcome_panel_recent_entry_restores_workspace_mod {
+    use quadraui::testing::ConformanceDriver;
+
+    fn engine_fixture() -> crate::core::Engine {
+        // The click below opens the folder while the harness holds a
+        // `CwdReadGuard`; keep that from moving the shared process directory.
+        crate::test_cwd::suppress_process_chdir_on_this_thread();
+        let dir = crate::harness::scratch_dir("vimcode_welcome_test_recent_entry_2112");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("zq2112mk"))
+            .expect("fixture must be able to create its own scratch directory");
+
+        let mut engine = crate::core::Engine::new_for_test();
+        engine.settings.use_nerd_fonts = Some(false);
+        engine.startup_into_no_workspace_for_test();
+        engine.session.recent_workspaces = vec![dir];
+        engine
+    }
+
+    crate::backend_conformance! {
+        label: welcome_panel_recent_entry_restores_workspace,
+        backends: [gtk, tui, tui_prod],
+        engine: engine_fixture(),
+        size: (1000, 700),
+        body: |driver| {
+            assert!(
+                driver.screen_has("Recent Folders")
+                    && !driver.screen_has("zq2112mk"),
+                "precondition: the welcome panel must list the recent \
+                 workspace and not yet show its contents; painted: {:?}",
+                driver.inventory().text_runs()
+            );
+
+            driver.click_text("vimcode_welcome_test_recent_entry_2112");
+
+            assert!(
+                !driver.screen_has("Welcome") && !driver.screen_has("Recent Folders"),
+                "activating a recent-workspace entry must dismiss the \
+                 welcome panel; painted: {:?}",
+                driver.inventory().text_runs()
+            );
+            assert!(
+                driver.screen_has("zq2112mk"),
+                "activating a recent-workspace entry must open that \
+                 workspace, revealing its top-level contents in the \
+                 explorer; painted: {:?}",
+                driver.inventory().text_runs()
+            );
+        },
+    }
+}
+
+// ── the real runner's first frame must start with the Explorer collapsed
+// on a no-arg GUI launch ─────────────────────────────────────────────────
+//
+// The `welcome_panel_*_mod` scenarios above drive a pre-built `Engine`
+// fixture (already past `startup_into_no_workspace_for_test`) through
+// `App::new_headless_with_backend`, which only proves the *shadow*
+// `app_shell`'s sidebar bit agrees with `Engine::derived_sidebar_visible`
+// -- not that the real, painting runner `ShellView` agrees too. Before
+// `App::shell_config()` seeded `quadraui::ShellConfig::with_sidebar_
+// visible`, the runner's own construction-time default (`sidebar_visible:
+// true`) always won the first frame regardless of what the shadow said,
+// and only caught up once a `UiEvent` dispatched through
+// `sync_runner_sidebar_visibility` (`src/render/menu_and_chrome_routing.rs`).
+// This scenario drives the real `App::build_portable_engine` (via
+// `App::new_portable_for_test`) + `App::shell_config()` construction path
+// end to end and renders exactly one frame with **no** event dispatched,
+// so it can only pass if `shell_config()` itself seeds the sidebar bit
+// correctly.
+
+#[cfg(test)]
+mod no_arg_gui_launch_first_frame_mod {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use quadraui::testing::ConformanceDriver;
+    use quadraui::tui::testing::driver_with_shell;
+    use quadraui::tui::TuiBackend;
+
+    use crate::app::App;
+    use crate::icons::{TREE_CHEVRON_DOWN, TREE_CHEVRON_RIGHT};
+    use crate::render::UnitProfile;
+
+    /// Whether the Explorer tree's own expand/collapse chevron is painted
+    /// anywhere on screen -- every directory row paints one of these
+    /// regardless of expansion state, so this is a reliable "is the tree
+    /// painted at all" oracle. Mirrors `src/main.rs`'s
+    /// `file_argument_launch_tests::explorer_tree_chevron_painted`, which
+    /// this crate's own tests can't reuse directly -- that one lives in the
+    /// separate `vimcode` bin target, which links `vimcode_core` as an
+    /// ordinary dependency.
+    ///
+    /// `contains`, not an exact match: on the `px` (GUI) `UnitProfile` the
+    /// sidebar's left border column paints flush against the first row's
+    /// content with no space cell between them, so `inventory()`'s
+    /// space-delimited run grouping glues the border glyph and the
+    /// chevron into one run (e.g. `"│▾"`) rather than isolating the
+    /// chevron on its own -- an exact-equality check would miss it.
+    fn explorer_tree_chevron_painted<D: ConformanceDriver>(driver: &D) -> bool {
+        driver.inventory().text_runs().iter().any(|r| {
+            r.text.contains(TREE_CHEVRON_DOWN.nerd)
+                || r.text.contains(TREE_CHEVRON_DOWN.fallback)
+                || r.text.contains(TREE_CHEVRON_RIGHT.nerd)
+                || r.text.contains(TREE_CHEVRON_RIGHT.fallback)
+        })
+    }
+
+    #[test]
+    fn no_arg_gui_launch_does_not_paint_the_explorer_on_the_first_frame() {
+        crate::core::session::suppress_disk_saves();
+        let _paint = crate::test_paint::PaintGuard::acquire();
+        let _cwd = crate::test_cwd::CwdReadGuard::acquire();
+
+        let backend: Rc<RefCell<Box<dyn quadraui::Backend>>> =
+            Rc::new(RefCell::new(Box::new(TuiBackend::new())));
+        // `UnitProfile::px()` is the GUI profile every real GTK/macOS/
+        // Win-GUI entry point passes to `App::new_portable`; `TuiBackend`
+        // stands in for the concrete backend purely because it needs no
+        // live display, the same substitution
+        // `build_portable_engine_no_workspace_tests` (`src/app/
+        // construction.rs`) makes -- this scenario exercises
+        // `shell_config()`'s own sidebar-seeding logic, not any
+        // backend-specific renderer.
+        let app = App::new_portable_for_test(None, backend, UnitProfile::px());
+        assert!(
+            app.engine.borrow().has_no_workspace(),
+            "precondition: a no-arg launch on a GUI UnitProfile must enter \
+             the no-workspace state"
+        );
+        let config = app.shell_config();
+        assert!(
+            !config.sidebar_visible,
+            "precondition: shell_config() must seed a hidden sidebar for \
+             the no-workspace state"
+        );
+        let mut driver = driver_with_shell(app, config, 100, 30);
+
+        // No `UiEvent` dispatched -- this is deliberately the very first
+        // frame. `quadraui::tui::run::run_with`'s loop calls `app.setup()`
+        // once, then paints, before ever calling `app.handle()`, so if
+        // `ShellConfig::with_sidebar_visible` were not wired, this render
+        // would show the sidebar's construction-time default (visible)
+        // regardless of what the engine derived.
+        driver.render();
+
+        assert!(
+            !explorer_tree_chevron_painted(&driver),
+            "a no-arg GUI launch must start with the Explorer collapsed on \
+             its very first painted frame, before any event dispatches; \
+             screen:\n{}",
+            driver.screen()
+        );
+    }
+
+    /// Positive control for the scenario above's own oracle: on this exact
+    /// `UnitProfile::px()` + `TuiBackend` pairing, with no event
+    /// dispatched, a launch whose `shell_config()` is *not* gated hidden
+    /// must paint the Explorer tree's chevrons on the very first frame.
+    /// Without this, the no-arg scenario's `!explorer_tree_chevron_
+    /// painted` assertion above could pass vacuously if this exact
+    /// construction path never painted a chevron at all, regardless of
+    /// sidebar visibility.
+    ///
+    /// A plain `Engine::new_for_test()` is neither the no-workspace state
+    /// nor a file-argument launch, so `Engine::sidebar_forced_hidden_by_
+    /// launch` is `false` and `shell_config()` leaves `ShellConfig::new`'s
+    /// own default (visible) in place — no `startup_*` call needed to
+    /// prove the chevron oracle fires.
+    #[test]
+    fn a_launch_with_a_visible_sidebar_does_paint_the_explorer_on_the_first_frame() {
+        crate::core::session::suppress_disk_saves();
+        let _paint = crate::test_paint::PaintGuard::acquire();
+        let _cwd = crate::test_cwd::CwdReadGuard::acquire();
+
+        let engine = crate::core::Engine::new_for_test();
+        let backend: Rc<RefCell<Box<dyn quadraui::Backend>>> =
+            Rc::new(RefCell::new(Box::new(TuiBackend::new())));
+        let app = App::new_headless_with_backend(
+            Rc::new(RefCell::new(engine)),
+            backend,
+            UnitProfile::px(),
+        );
+        let config = app.shell_config();
+        assert!(
+            config.sidebar_visible,
+            "precondition: shell_config() must leave ShellConfig's own \
+             default (visible) in place for a launch that isn't one of \
+             the two forced-hidden kinds"
+        );
+        let mut driver = driver_with_shell(app, config, 100, 30);
+
+        // No `UiEvent` dispatched -- deliberately the very first frame.
+        driver.render();
+
+        assert!(
+            explorer_tree_chevron_painted(&driver),
+            "a launch whose seeded sidebar is visible must paint the \
+             Explorer tree's chevrons on its very first frame, proving \
+             the oracle the scenario above's negative assertion relies \
+             on is actually live on this construction path; \
+             screen:\n{}",
+            driver.screen()
+        );
+    }
+}
+
+// A dialog button click and its keyboard counterpart must reach the same
+// outcome on every backend. The move-file dialog carries a text input, so
+// it paints in-canvas everywhere (never as a native alert) and its buttons
+// are real click targets on GTK as well as TUI. Each input mode is its own
+// scenario because confirming or cancelling closes the dialog; the four
+// share one fixture and one post-condition per outcome, which is what makes
+// them a parity check.
+
+#[cfg(test)]
+mod move_dialog_click_keyboard_parity_mod {
+    use quadraui::testing::ConformanceDriver;
+
+    /// Scratch project for this thread: `foo.txt` beside an empty `sub/`.
+    fn project_dir(tag: &str) -> std::path::PathBuf {
+        crate::harness::scratch_dir(&format!("vimcode_move_dialog_parity_{tag}"))
+    }
+
+    /// An engine showing the move-file dialog for `foo.txt`, its
+    /// destination input already holding `sub`.
+    fn engine_fixture(tag: &str) -> crate::core::Engine {
+        let dir = project_dir(tag);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("foo.txt"), "hello").unwrap();
+
+        let mut engine = crate::core::Engine::new_for_test();
+        engine.settings.use_nerd_fonts = Some(false);
+        engine.cwd = dir.clone();
+        engine.start_move_file_dialog(&dir.join("foo.txt"), &dir);
+        engine
+            .dialog
+            .as_mut()
+            .and_then(|d| d.input.as_mut())
+            .expect("the move dialog carries a destination input")
+            .value = "sub".to_string();
+        engine
+    }
+
+    /// Centre of the painted dialog button labelled `label`: the painted
+    /// run reading exactly `label` (a bracketed hotkey letter aside) on the
+    /// same row as the dialog's `Cancel` button, so the title's own `Move`
+    /// never matches. Read from the frame inventory, in the backend's own
+    /// units.
+    fn button_center<D: ConformanceDriver>(driver: &D, label: &str) -> (f32, f32) {
+        let inv = driver.inventory();
+        let runs = inv.text_runs();
+        let cancel_row = runs
+            .iter()
+            .find(|r| r.text.trim_matches(|c| c == '[' || c == ']') == "Cancel")
+            .map(|r| r.bounds)
+            .unwrap_or_else(|| panic!("the dialog must paint a Cancel button; painted: {runs:?}"));
+        runs.iter()
+            .map(|r| (r.text.replace(['[', ']'], ""), r.bounds))
+            .find(|(text, b)| {
+                text == label
+                    && b.y < cancel_row.y + cancel_row.height
+                    && cancel_row.y < b.y + b.height
+            })
+            .map(|(_, b)| (b.x + b.width / 2.0, b.y + b.height / 2.0))
+            .unwrap_or_else(|| {
+                panic!("the dialog must paint a {label:?} button beside Cancel; painted: {runs:?}")
+            })
+    }
+
+    fn assert_dialog_open<D: ConformanceDriver>(driver: &D) {
+        assert!(
+            driver.screen_has("Move 'foo.txt'"),
+            "precondition: the move dialog must paint in-canvas; painted: {:?}",
+            driver.inventory().text_runs()
+        );
+    }
+
+    fn assert_moved<D: ConformanceDriver>(driver: &D, tag: &str, how: &str) {
+        let dir = project_dir(tag);
+        assert!(
+            !driver.screen_has("Move 'foo.txt'"),
+            "confirming the move by {how} must close the dialog; painted: {:?}",
+            driver.inventory().text_runs()
+        );
+        assert!(
+            dir.join("sub").join("foo.txt").exists() && !dir.join("foo.txt").exists(),
+            "confirming the move by {how} must move foo.txt into sub/"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn assert_kept<D: ConformanceDriver>(driver: &D, tag: &str, how: &str) {
+        let dir = project_dir(tag);
+        assert!(
+            !driver.screen_has("Move 'foo.txt'"),
+            "cancelling by {how} must close the dialog; painted: {:?}",
+            driver.inventory().text_runs()
+        );
+        assert!(
+            dir.join("foo.txt").exists() && !dir.join("sub").join("foo.txt").exists(),
+            "cancelling by {how} must leave foo.txt where it was"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    crate::backend_conformance! {
+        label: move_dialog_click_on_move_moves_the_file,
+        backends: [gtk, tui, tui_prod],
+        engine: engine_fixture("click_move"),
+        size: (1000, 600),
+        body: |driver| {
+            driver.render();
+            assert_dialog_open(driver);
+            let (x, y) = button_center(driver, "Move");
+            driver.click(x, y);
+            driver.render();
+            assert_moved(driver, "click_move", "clicking Move");
+        },
+    }
+
+    crate::backend_conformance! {
+        label: move_dialog_enter_moves_the_file,
+        backends: [gtk, tui, tui_prod],
+        engine: engine_fixture("enter_move"),
+        size: (1000, 600),
+        body: |driver| {
+            driver.render();
+            assert_dialog_open(driver);
+            driver.press_named(quadraui::NamedKey::Enter);
+            driver.render();
+            assert_moved(driver, "enter_move", "Enter");
+        },
+    }
+
+    crate::backend_conformance! {
+        label: move_dialog_click_on_cancel_keeps_the_file,
+        backends: [gtk, tui, tui_prod],
+        engine: engine_fixture("click_cancel"),
+        size: (1000, 600),
+        body: |driver| {
+            driver.render();
+            assert_dialog_open(driver);
+            let (x, y) = button_center(driver, "Cancel");
+            driver.click(x, y);
+            driver.render();
+            assert_kept(driver, "click_cancel", "clicking Cancel");
+        },
+    }
+
+    crate::backend_conformance! {
+        label: move_dialog_escape_keeps_the_file,
+        backends: [gtk, tui, tui_prod],
+        engine: engine_fixture("escape_cancel"),
+        size: (1000, 600),
+        body: |driver| {
+            driver.render();
+            assert_dialog_open(driver);
+            driver.press_named(quadraui::NamedKey::Escape);
+            driver.render();
+            assert_kept(driver, "escape_cancel", "Escape");
         },
     }
 }

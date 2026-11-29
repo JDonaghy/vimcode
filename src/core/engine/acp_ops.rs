@@ -1073,7 +1073,7 @@ impl Engine {
         self.acp_mut().thought_expanded.clear();
         self.acp_mut().transcript_turn_kinds.get_mut().clear();
         self.change_review = None;
-        self.ai_chat.borrow_mut().set_transcript_scroll_top(0);
+        self.ai_chat.borrow_mut().transcript_scroll_top = 0;
     }
 
     /// Send `session/new` for the live `acp_client` — the second half of
@@ -3473,10 +3473,10 @@ mod tests {
         // in any buffer.
         std::fs::write(workspace.join("open_buf_extra.rs"), "").expect("write extra file");
 
-        engine
-            .ai_chat
-            .borrow_mut()
-            .input_insert_str("look at @open_buf");
+        crate::core::engine::ai_chat_insert_str(
+            &mut engine.ai_chat.borrow_mut(),
+            "look at @open_buf",
+        );
         let menu = engine
             .ai_mention_completions()
             .expect("typing @ with a matching prefix should show mention completions");
@@ -3884,7 +3884,7 @@ mod tests {
         engine.ai_attach_range(0, 1, "");
         assert!(engine.acp_pending_attachment.is_some());
 
-        let kept_focus = engine.dispatch_ai_chat_event(quadraui::ChatControllerEvent::KeyPressed {
+        let kept_focus = engine.dispatch_ai_chat_event(quadraui::ChatEvent::KeyPressed {
             key: "Char('r')".to_string(),
             modifiers: quadraui::Modifiers {
                 ctrl: true,
@@ -3937,7 +3937,7 @@ mod tests {
         );
         assert!(engine.acp_pending_attachment.is_none());
 
-        let kept_focus = engine.dispatch_ai_chat_event(quadraui::ChatControllerEvent::KeyPressed {
+        let kept_focus = engine.dispatch_ai_chat_event(quadraui::ChatEvent::KeyPressed {
             key: "Char('r')".to_string(),
             modifiers: quadraui::Modifiers {
                 ctrl: true,
@@ -4133,7 +4133,7 @@ mod tests {
         assert!(engine.acp_pending_attachment.is_none());
         assert!(engine.acp_manual_attachments.is_empty());
 
-        let kept_focus = engine.dispatch_ai_chat_event(quadraui::ChatControllerEvent::KeyPressed {
+        let kept_focus = engine.dispatch_ai_chat_event(quadraui::ChatEvent::KeyPressed {
             key: "Char('r')".to_string(),
             modifiers: quadraui::Modifiers {
                 ctrl: true,
@@ -4201,7 +4201,7 @@ mod tests {
         engine.ai_send_message("second".to_string());
         assert!(engine.acp_mut().queued_prompt.is_some());
 
-        let kept_focus = engine.dispatch_ai_chat_event(quadraui::ChatControllerEvent::KeyPressed {
+        let kept_focus = engine.dispatch_ai_chat_event(quadraui::ChatEvent::KeyPressed {
             key: "Char('g')".to_string(),
             modifiers: quadraui::Modifiers {
                 ctrl: true,
@@ -5170,7 +5170,7 @@ mod tests {
     /// (`src/core/engine/ext_panel.rs`) must actually route through
     /// `acp_cancel_turn` while a live ACP turn is streaming, not just exist
     /// as an unreferenced method. This exercises it exactly the way the AI panel
-    /// does: a `ChatControllerEvent::KeyPressed` for Ctrl+C dispatched while
+    /// does: a `ChatEvent::KeyPressed` for Ctrl+C dispatched while
     /// `acp_client.is_some() && ai_streaming` — with a permission dialog
     /// parked mid-turn, so this also covers "session cancelled while a
     /// prompt is open -> close the dialog, reply cancelled".
@@ -5187,7 +5187,7 @@ mod tests {
             "sanity: the turn must still be streaming/parked before Ctrl+C"
         );
 
-        engine.dispatch_ai_chat_event(quadraui::ChatControllerEvent::KeyPressed {
+        engine.dispatch_ai_chat_event(quadraui::ChatEvent::KeyPressed {
             key: "Char('c')".to_string(),
             modifiers: quadraui::Modifiers {
                 ctrl: true,
@@ -5435,6 +5435,8 @@ mod tests {
             "/tests/fixtures/fake_acp_agent.sh"
         );
         let mut engine = Engine::new_for_test();
+        engine.cwd = std::env::temp_dir();
+        engine.workspace_root = Some(std::env::temp_dir());
         engine.settings.acp_agents = vec![crate::core::acp::AcpAgentProfile {
             name: "claude".to_string(),
             command: format!("sh \"{fixture}\""),
@@ -6850,6 +6852,8 @@ mod tests {
             "/tests/fixtures/fake_acp_agent.sh"
         );
         let mut engine = Engine::new_for_test();
+        engine.cwd = std::env::temp_dir();
+        engine.workspace_root = Some(std::env::temp_dir());
         engine.settings.acp_agents = vec![crate::core::acp::AcpAgentProfile {
             name: "claude".to_string(),
             command: format!("sh \"{fixture}\""),
@@ -6978,6 +6982,13 @@ mod tests {
     /// and cannot be used for a scenario that needs to spawn twice (once
     /// for the original session, once more for the resumed one, since
     /// `:AiClear` kills the first subprocess).
+    ///
+    /// The profile's `cwd` is empty, so the agent spawns in
+    /// `acp_workspace_cwd()` — `workspace_root`, else `cwd`, both of which
+    /// `Engine::new_for_test` seeds from the process working directory. A
+    /// concurrent CWD-writer test can leave that pointing at a temp dir it
+    /// later deletes, making the spawn fail with ENOENT, so both are pinned
+    /// to `temp_dir()` here.
     #[cfg(unix)]
     fn engine_with_registered_fixture_agent(extra_env: &[(&str, &str)]) -> Engine {
         let fixture = concat!(
@@ -6985,6 +6996,8 @@ mod tests {
             "/tests/fixtures/fake_acp_agent.sh"
         );
         let mut engine = Engine::new_for_test();
+        engine.cwd = std::env::temp_dir();
+        engine.workspace_root = Some(std::env::temp_dir());
         engine.settings.acp_agents = vec![crate::core::acp::AcpAgentProfile {
             name: "claude".to_string(),
             command: format!("sh \"{fixture}\""),

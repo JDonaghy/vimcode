@@ -2077,7 +2077,7 @@ quadraui, not in this repo.
 
 ---
 
-## `Editor`/`EditorPaintOptions` has no way to reserve trailing content width independently of where the v/h scrollbar anchors — the minimap strip can overlap unwrapped buffer text (blocks vimcode#1696, half 1)
+## `Editor`/`EditorPaintOptions` has no way to reserve trailing content width independently of where the v/h scrollbar anchors — the minimap strip can overlap unwrapped buffer text (blocks vimcode#1696, half 1; also blocks vimcode#2015, the TUI twin)
 
 **Title:** `Editor::layout_with_options`'s `text_w`/`visible_cols` and its
 `v_scrollbar_bounds`/`h_scrollbar_bounds` are both derived from the one
@@ -2217,6 +2217,105 @@ vimcode-side test that cannot itself observe the eventual fix).
 the neighbouring entry below for the tab-bar-toolbar half). Leave that
 issue open behind both entries per `GOALS.md`'s milestone-discipline rule
 — there is no per-backend vimcode-side fix available for either half.
+
+Also blocks `JDonaghy/vimcode#2015`, reported independently against the
+TUI backend ("minimap paints over the buffer text instead of a reserved
+gutter") — same root cause, same shared `to_q_editor`/`Editor::layout`
+call path (TUI and Win-GUI both reach it via the one `crate::app::App`
+paint rung), so the same `reserved_trailing_width` capability resolves
+both reports in one vimcode-side change once it lands. Do not file a
+second quadraui issue for #2015 — point it at this same entry.
+
+---
+
+## `quadraui::tui::editor::draw_editor` never calls `Editor::layout` for its own scrollbar math, so narrowing its `area` to fix vimcode#2025's text/minimap overlap also drags the *painted* scrollbar off the position vimcode's click/drag geometry still targets (TUI-only rasteriser twin of the entry above)
+
+**Title:** `pub fn draw_editor(buf, area, editor, theme)` in `quadraui::tui::
+editor` recomputes `has_scrollbar`/the scrollbar track bounds directly
+from its own `area: Rect` parameter (`area.x + area.width - 1`, confirmed
+at the pinned 0.5.1 rev) — it never calls `Editor::layout`/
+`layout_with_options`, so the `reserved_trailing_width` ask in the
+neighbouring entry (which targets exactly that generic layout function)
+does not, by itself, cover this TUI-specific rasteriser.
+
+**Body:**
+
+vimcode#2025 ("TUI minimap paints over buffer text instead of a reserved
+gutter") is vimcode#1696's TUI report. The in-repo fix narrows the `rect`
+vimcode hands to `Surface::Editor` by `rw.minimap_reserved_w` before TUI
+paints it (`render::tui_editor_paint_rect`, called only from
+`App::paint_editor_windows_rung`) — safe for GTK/Win-GUI because both
+ignore that `rect` argument and paint against `editor.rect` instead, so
+only TUI's rasteriser sees the narrower value.
+
+That rasteriser, though, is `quadraui::tui::editor::draw_editor` — and
+unlike the generic `primitives::editor::Editor::layout_with_options` the
+neighbouring entry is about, it does not call `Editor::layout` at all for
+its own paint math. It takes the `area: Rect` argument verbatim and
+independently derives everything from it, scrollbar included:
+
+```rust
+// quadraui-0.5.1/src/tui/editor.rs, draw_editor (abbreviated)
+let has_scrollbar = editor.total_lines > viewport_lines && area.width > gutter_w + 1;
+let viewport_cols = (area.width as usize)
+    .saturating_sub(gutter_w as usize + if has_scrollbar { 1 } else { 0 });
+...
+// vertical scrollbar track, later in the same function:
+(area.x + area.width - 1) as f32,
+```
+
+So narrowing `area` by `minimap_reserved_w` to stop text from reaching the
+strip's columns *also* pulls this scrollbar one column left — flush
+against the (now-narrower) text, immediately before the strip, instead of
+at the pane's true right edge.
+
+vimcode's own click/drag geometry does not move with it: both
+`app_support::editor_scrollbar_layout` (reached from every backend's
+mouse-press resolver, `app::mouse_tabs::editor_scrollbar_press`) and
+`render::hit_test_geometry::window_zone_hit_test` derive the scrollbar's
+hit region from the window's **un-narrowed** `rect` — the same
+`Editor::layout_with_options_and_v_scrollbar_w`-backed math the
+neighbouring entry documents as reaching past the strip by design. On TUI
+with the minimap on, that leaves a one-column gap between where the
+scrollbar is actually painted and where a click is resolved as hitting
+it: clicking the glyph starts a text selection (resolves to the editor's
+text zone instead); the blank column at the true edge, one column
+further right, does nothing.
+
+**Why the neighbouring entry's `reserved_trailing_width` ask doesn't
+cover this too:** that capability targets `Editor::layout_with_options`,
+which vimcode's `to_q_editor` + GTK/Win-GUI click resolution already
+calls — fixing it resolves vimcode#1696/#2015's *layout*-driven half.
+`quadraui::tui::editor::draw_editor` is a separate, TUI-only rasteriser
+that never reaches that function; it needs its own, parallel paint-side
+parameter.
+
+**Ask:** give `draw_editor` a way to reserve trailing columns for content
+(the minimap strip) without moving where it anchors the scrollbar — e.g.
+a `right_reserve_w: u16` parameter (default `0`) that narrows
+`viewport_cols`/the text-paint width exactly as today's narrowed `area`
+already does, while computing the scrollbar track bounds from
+`area.x + area.width - 1 - right_reserve_w`'s *complement* (i.e. the
+scrollbar keeps anchoring at `area`'s original right edge, only the text
+budget shrinks) — the paint-side analog of the generic
+`reserved_trailing_width` ask above, scoped to this one rasteriser.
+
+**Why not fixed in vimcode instead:** the only vimcode-side lever
+available is the `area`/`rect` already handed to `draw_editor`; narrowing
+it is what causes the scrollbar to move in the first place, and there is
+no way to narrow it for text while leaving it un-narrowed for the
+scrollbar from vimcode's side of the call — that decoupling has to live
+inside `draw_editor` itself, which is quadraui code.
+
+**Test:** `minimap_does_not_overlap_buffer_text`
+(`src/tui_main/app_on_tui_tests.rs`) — overflows the fixture buffer
+vertically so the pane grows a real vertical scrollbar, then pins the
+scrollbar's current paint column (one column left of the minimap strip,
+immediately against the text) as today's intended *paint* behaviour. It
+does not and cannot assert anything about click/drag resolution landing
+on that same column — that divergence is this entry, not a test gap.
+
+**Blocks:** `JDonaghy/vimcode#2025`.
 
 ---
 
@@ -2651,6 +2750,37 @@ Whether the bug is actually *reached* in any given run turns out to be a race, n
 **#1775 update (2026-10-05):** vimcode#1775 bumped the pin past quadraui#1301 (`4fda8f7`, `a536053`, landed at quadraui `a536053`), which is exactly Ask item 2 above: `TuiBackend::wait_events`/`poll_events` no longer delegate a blocking wait straight into crossterm's broken `UnixInternalEventSource::try_read` at all. They now call quadraui's own `poll(2)`-based `wait_for_stdin_ready` first, blocking *there* for the caller's real timeout, and only ever hand crossterm a guaranteed non-blocking `Duration::ZERO` call once readiness with no hangup bit is already confirmed. Because `poll(2)` reports `POLLHUP` the instant a hangup happens — including mid-wait, not just at the start of a slice — the hangup itself is now the wakeup, not something a periodic re-check has to race a call that (per this entry's own root-cause analysis) never returns once entered. `tests/pty_dead_master_exit.rs::vcd_should_exit_promptly_once_its_pty_master_closes` is un-`#[ignore]`d as of #1775 and passes against this pin (confirmed on Linux; RED-verified against the prior `84256731` pin per that file's own history). macOS is unverified for this bump specifically — no macOS host was available in this dispatch — but the fix is structurally platform-wide: `wait_for_stdin_ready` is `#[cfg(unix)]` in quadraui, not Linux-only, so macOS takes the identical `poll(2)` path (verified by reading `quadraui/src/tui/backend.rs` at `a536053`); macOS `POLLHUP`-on-a-pty-slave specifically has not been re-measured against this pin the way it was against the prior one (see this test file's own module doc). This closes Ask items 2/3 above for the non-ctty trigger shape. Ask item 1 (an upstream `crossterm` fix) remains open and unaffected — `tests/crossterm_dead_pty_busy_loop.rs` still drives raw `crossterm::event::poll` directly, bypassing quadraui's `TuiBackend` entirely, so it still cannot observe this fix and stays `#[ignore]`d.
 
 **Note on the two `#[ignore]`d vimcode tests this entry now covers:** `tests/crossterm_dead_pty_busy_loop.rs` un-ignores only once Ask item 1 (a real `crossterm` fix) lands and vimcode's pin picks it up — it bypasses any quadraui-level guard by construction, so no quadraui-side fix (quadraui#1295, #1301, or any future workaround) can turn it green. `tests/pty_dead_master_exit.rs` un-ignored as of #1775 (quadraui#1301) — it drove a real `vcd` through quadraui's own `TuiBackend`, so it was able to observe the quadraui-side fix once one actually closed the race rather than narrowing it. Do not assume `crossterm_dead_pty_busy_loop.rs` is also ready; it is not, and has a different, upstream-only un-ignore condition.
+
+**#2005 update:** vimcode#2005 bumped the pin past `0.2.2` to the published `0.4.0`
+release. No change to this entry's status: `Cargo.lock` still resolves `crossterm
+0.29.0` transitively (`0.4.0`'s own changes — `Backend::draw_date_picker`,
+`SelectionMode::Multi`, chrome-glyph override hooks — don't touch `TuiBackend`'s
+event-wait path), and `tests/crossterm_dead_pty_busy_loop.rs` re-confirmed RED
+against this pin (re-run with `--ignored`, ~100%+ of one core over the sample
+window). `tests/pty_dead_master_exit.rs` re-confirmed passing against this pin.
+Ask item 1 (an upstream `crossterm` fix) remains the only thing that changes
+either test's status.
+
+**macOS measurement:** `tests/pty_dead_master_exit.rs::vcd_should_exit_promptly_once_its_pty_master_closes`
+is RED on macOS (Apple Silicon) against the current pin, measured on real
+hardware: ~3 failures in 17 standalone runs and 2/2 under machine load, with
+the busy-spin signature this entry describes (`stime`-dominated CPU, e.g.
+`utime 0:00.18, stime 0:00.59, 58.2% CPU`; `peak_cpu_during_wait` of 1.33s and
+2.44s against the test's 1.0s bar). So quadraui#1301's `wait_for_stdin_ready`
+`poll(2)` guard closes the race on Linux but only narrows it on Darwin:
+`poll(2)` there does not surface `POLLHUP` on a pty slave whose master side
+closed, so the `Duration::ZERO` call the guard then hands `crossterm` can
+still be the one that enters the `Ok(0)` spin. The scenario is therefore
+`#[cfg_attr(target_os = "macos", ignore = …)]` — reproduced, not fixed — and
+the Linux lane keeps running it unconditionally. Gating it costs no CI
+coverage: `ci.yml`'s `test-macos` job runs `cargo test --lib
+--no-default-features --features macos` and never builds `tests/`. Per the
+Platform-Neutrality Rule there is no vimcode-side fix to make; what is needed
+is hangup detection in quadraui's own TUI backend that holds on Darwin (a
+`kqueue` `EVFILT_READ`/`EV_EOF` wakeup, or a dedicated reader thread), not a
+vimcode workaround. Re-check with `cargo test --test pty_dead_master_exit --
+--ignored` on a macOS host after any quadraui pin bump; drop the gate when it
+passes.
 
 **Blocks:** `JDonaghy/vimcode#1735` — **closed by #1775's pin bump** (quadraui#1301 fixes the reported symptom: an orphaned `vcd` busy-spinning on a dead pty, via `TuiBackend::wait_events`, the path every real vcd session goes through). This entry itself stays open: the upstream `crossterm` 0.29.0 defect this entry root-causes is still unpatched, and `tests/crossterm_dead_pty_busy_loop.rs` (which drives raw `crossterm::event::poll`, bypassing `TuiBackend` by construction) still reproduces it and stays `#[ignore]`d — there is no per-backend vimcode-side fix available for that half, and per this repo's Platform-Neutrality Rule a vimcode-side workaround (e.g. vimcode polling its own fds independently of quadraui's event loop) is exactly the kind of per-backend code that rule exists to prevent. Ask item 1 (an upstream `crossterm` fix) remains the thing this entry is actually waiting on now.
 

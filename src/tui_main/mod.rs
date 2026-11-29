@@ -13,6 +13,8 @@ use std::sync::Mutex;
 #[cfg(test)]
 mod app_on_tui_tests;
 mod backend;
+#[cfg(test)]
+mod list_and_tab_bar_widget_tests;
 
 // `quadraui::Backend::set_current_line_height`/`set_current_char_width`
 // default to a no-op, which is what the local `impl crate::app::TextMetricsBackend`
@@ -73,7 +75,9 @@ pub fn run(file_path: Option<PathBuf>, debug_log_path: Option<String>) {
     let config = app.shell_config();
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        quadraui::tui::shell_runner::run_with_shell(app, config);
+        crate::app_support::exit_on_run_error(quadraui::tui::shell_runner::run_with_shell(
+            app, config,
+        ));
     }));
 
     if let Err(e) = result {
@@ -136,8 +140,10 @@ pub mod testing {
             crate::render::UnitProfile::cell(),
         );
         let screen_layout = Rc::clone(&app.cached_screen_layout);
+        let picker_popup_rect = Rc::clone(&app.picker_popup_rect);
         let driver = driver_with_shell(app, config, width, height);
         ConformanceHarness::new_with_screen_layout(driver, engine, screen_layout, paint, cwd)
+            .with_picker_popup_rect(picker_popup_rect)
     }
 
     #[cfg(test)]
@@ -160,9 +166,11 @@ pub mod testing {
             backend,
             crate::render::UnitProfile::cell(),
         );
+        let picker_popup_rect = Rc::clone(&app.picker_popup_rect);
         crate::harness::install_folder_picker(&app, dir);
         let driver = driver_with_shell(app, config, width, height);
         ConformanceHarness::new(driver, engine, paint, cwd)
+            .with_picker_popup_rect(picker_popup_rect)
     }
 
     /// Alias of [`conformance_harness`] — both build the identical `App`.

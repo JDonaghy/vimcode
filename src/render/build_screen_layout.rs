@@ -111,7 +111,7 @@ pub fn build_screen_layout_with_breadcrumb_row(
     // `draw_editor` always reserves one inline column at `area.right - 1`
     // when the window overflows; a future GTK native scrollbar would do the
     // same at its own widget's right edge, per the doc comment on the
-    // `Surface::Editor` push in `app.rs`). The only way to make that edge
+    // editor paint in `app/paint.rs`). The only way to make that edge
     // land past the strip rather than immediately before it is for the rect
     // this module hands to the paint path (`RenderedWindow.rect`, below) to
     // reach the pane's *true* right edge — not a copy narrowed by the
@@ -357,7 +357,7 @@ pub fn build_screen_layout_with_breadcrumb_row(
     // Build the debug sidebar data (always present). The item lists
     // themselves (variables/watch/frames/breakpoints) are painted by
     // `populate_dap_sidebar_system`'s `build_dap_*_rows` helpers directly
-    // into `engine.dap_sidebar_system`, not through this struct —
+    // into `engine.dap_sidebar`, not through this struct —
     // only the chrome fields and the Debug Output tab's lines live here.
     let debug_sidebar = {
         // Output lines for the Debug Output tab (up to 200, oldest-first).
@@ -489,8 +489,7 @@ pub fn build_screen_layout_with_breadcrumb_row(
             let is_active = gid == engine.active_group;
             let has_split = is_active || engine.is_in_diff_view();
             // Built once and reused for measurement *and* paint — the
-            // sidecar the backend hands to `tab_bar_layout_icons` is the same
-            // one it hands to `draw_tab_bar_icons`.
+            // sidecar measured here is the one the widget paints with.
             let tab_icons = build_tab_bar_icons(&tabs);
             let hit_regions = compute_tab_bar_layout(
                 &tabs,
@@ -506,13 +505,14 @@ pub fn build_screen_layout_with_breadcrumb_row(
             } else {
                 None
             };
-            let bar = build_tab_bar_primitive(
+            let mut bar = build_tab_bar_primitive(
                 &tabs,
                 has_split,
                 diff_toolbar.as_ref(),
                 tab_scroll_offset,
                 accent,
             );
+            bar.icons = tab_icons;
             GroupTabBar {
                 group_id: gid,
                 tabs,
@@ -521,7 +521,6 @@ pub fn build_screen_layout_with_breadcrumb_row(
                 tab_scroll_offset,
                 hit_regions,
                 bar,
-                icons: tab_icons,
             }
         })
         .collect();
@@ -653,6 +652,7 @@ pub fn build_screen_layout_with_breadcrumb_row(
             PickerPanel {
                 title: engine.picker_title.clone(),
                 query: engine.picker_query.clone(),
+                query_cursor: engine.picker_query_cursor,
                 items: engine
                     .picker_items
                     .iter()
@@ -832,6 +832,8 @@ pub fn build_screen_layout_with_breadcrumb_row(
                 replace_one_glyph: crate::icons::FIND_REPLACE.s().to_string(),
                 replace_all_glyph: crate::icons::FIND_REPLACE_ALL.s().to_string(),
                 hit_regions,
+                id: quadraui::WidgetId::new("find_replace"),
+                hidden_toggles: Vec::new(),
             })
         } else {
             None

@@ -123,7 +123,7 @@ pub(crate) fn build_source_control_data(engine: &Engine) -> Option<SourceControl
 /// the commit message is empty; Push/Pull/Sync are icon-only. Button ids
 /// come from [`crate::core::engine::SC_BUTTON_IDS`] so click dispatch can
 /// map the hit-test result back to a button index. Both backends call this
-/// and hand the result to `Backend::draw_toolbar`.
+/// and hand the result to `render::draw_toolbar`.
 pub fn sc_button_toolbar(sc: &SourceControlData) -> quadraui::Toolbar {
     use crate::core::engine::SC_BUTTON_IDS;
     use crate::icons;
@@ -138,6 +138,7 @@ pub fn sc_button_toolbar(sc: &SourceControlData) -> quadraui::Toolbar {
             enabled,
             is_active: false,
             tooltip: String::new(),
+            spec: None,
         }
     };
 
@@ -184,7 +185,7 @@ pub fn draw_sc_sidebar_panel(
     let hovered = sc.button_hovered.and_then(Engine::sc_button_id);
     let pressed = sc.button_focused.and_then(Engine::sc_button_id);
     let interaction = quadraui::InteractionState::from_parts(hovered, pressed);
-    let layout = b.draw_sidebar_panel_interactive(rect, &panel, &interaction);
+    let layout = crate::render::draw_sidebar_panel(b, rect, &panel, &interaction);
     engine.sc_panel_layout.replace(Some(layout));
 }
 
@@ -345,7 +346,7 @@ pub fn sc_sidebar_bands(
 /// A full click-driven sweep across a *painted row* (the more traditional
 /// black-box proof, `crate::harness::sweep_hit_band_integrity`) was tried
 /// here first and dropped: it lands on a pre-existing, focus-independent
-/// GTK hit-band inaccuracy in `quadraui::SidebarSystem`'s own section
+/// GTK hit-band inaccuracy in `quadraui::Sidebar`'s own section
 /// header (reproduced identically with `has_focus: false`, i.e. with no
 /// hint row reserved at all, so it predates and is unrelated to this
 /// fix) — a separate, out-of-scope defect for whoever picks it up next,
@@ -507,6 +508,7 @@ pub fn sc_branch_picker_to_palette(bp: &BranchPickerData) -> quadraui::Palette {
             create_label: None,
             preview: None,
             mode: PaletteMode::Input,
+            show_mode_badge: true,
         };
     }
 
@@ -542,6 +544,7 @@ pub fn sc_branch_picker_to_palette(bp: &BranchPickerData) -> quadraui::Palette {
         create_label: None,
         preview: None,
         mode: PaletteMode::List,
+        show_mode_badge: true,
     }
 }
 
@@ -578,6 +581,7 @@ pub fn sc_help_dialog() -> quadraui::Dialog {
             is_default: true,
             is_cancel: true,
             tint: None,
+            spec: None,
         }],
         severity: None,
         vertical_buttons: false,
@@ -593,49 +597,6 @@ pub fn sc_help_dialog() -> quadraui::Dialog {
     }
 }
 
-/// Compute the `DialogLayout` for [`sc_help_dialog`] from generic
-/// char-cell/pixel metrics (TUI: `1.0, 1.0`; GTK: real `char_width`/
-/// `line_height`). Mirrors `dialog_generic_layout`'s char-cell approximation
-/// formula, but sized from the table's own `tui_total_width`/`tui_total_height`
-/// helpers since this dialog has no body text driving its width.
-pub fn sc_help_dialog_layout(
-    viewport: quadraui::Rect,
-    char_width: f32,
-    line_height: f32,
-) -> (quadraui::Dialog, quadraui::DialogLayout) {
-    let dialog = sc_help_dialog();
-    let table = dialog
-        .table
-        .as_ref()
-        .expect("sc_help_dialog always sets `table`");
-
-    let table_h = table.tui_total_height() as f32 * line_height;
-    let table_w = table.tui_total_width() as f32 * char_width + char_width * 2.0;
-
-    let min_w = char_width * 30.0;
-    let max_w = char_width * 60.0;
-    let default_w = (viewport.width * 0.5).clamp(min_w, max_w);
-    let width = default_w
-        .max(table_w)
-        .min(viewport.width - char_width * 4.0);
-
-    let measure = quadraui::DialogMeasure {
-        width,
-        title_height: line_height,
-        body_height: 0.0,
-        table_height: table_h,
-        input_height: 0.0,
-        button_row_height: line_height,
-        button_width: char_width * 8.0,
-        button_gap: char_width * 2.0,
-        padding: line_height,
-    };
-    let layout = dialog.layout(viewport, measure, |_| {
-        quadraui::ToolbarItemMeasure::new(0.0)
-    });
-    (dialog, layout)
-}
-
 /// Build the `(Tooltip, TooltipLayout, TooltipChrome)` for a plugin
 /// ext-panel's own `?`-triggered keybindings help popup with a full border
 /// and embedded title.
@@ -643,8 +604,8 @@ pub fn sc_help_dialog_layout(
 /// `panel_name` namespaces the tooltip's `WidgetId` so two different
 /// plugin panels' help popups don't collide; `bindings` is the plugin-registered
 /// `(key, description)` list (`Engine::ext_panel_help_bindings`).
-/// `char_width`/`line_height` follow the same generic char-cell/pixel
-/// convention [`sc_help_dialog_layout`] uses (TUI: `1.0, 1.0`; GTK: real metrics).
+/// `char_width`/`line_height` follow the generic char-cell/pixel
+/// convention (TUI: `1.0, 1.0`; GTK: real metrics).
 pub fn ext_panel_help_tooltip_layout(
     panel_name: &str,
     bindings: &[(String, String)],
@@ -700,7 +661,7 @@ pub fn ext_panel_help_tooltip_layout(
     (tooltip, layout, chrome)
 }
 
-/// Populate the `SidebarSystem` on `engine.dap_sidebar_system` with
+/// Populate the `Sidebar` on `engine.dap_sidebar` with
 /// current row data for all 4 debug sidebar sections. Call once per
 /// frame before `sidebar_system.render()` or `.handle()`.
 pub fn populate_dap_sidebar_system(engine: &Engine) {
@@ -715,10 +676,11 @@ pub fn populate_dap_sidebar_system(engine: &Engine) {
     // ── Breakpoints section ──
     let bp_rows = build_dap_bp_rows(engine, session_active);
 
-    let mut sidebar = engine.dap_sidebar_system.borrow_mut();
-    sidebar.set_has_focus(engine.dap_sidebar_has_focus);
-    if engine.dap_sidebar_has_focus && sidebar.active_section().is_none() {
-        sidebar.set_active_section(Some(0));
+    let mut host = engine.dap_sidebar.borrow_mut();
+    let sidebar = &mut host.sidebar;
+    sidebar.has_focus = engine.dap_sidebar_has_focus;
+    if engine.dap_sidebar_has_focus && sidebar.active_section.is_none() {
+        sidebar.active_section = Some(0);
     }
     sidebar.set_rows(0, var_rows);
     sidebar.set_rows(1, watch_rows);
@@ -728,32 +690,6 @@ pub fn populate_dap_sidebar_system(engine: &Engine) {
 
 pub fn populate_ext_sidebar_system(engine: &Engine) {
     engine.populate_ext_sidebar_system();
-}
-
-/// `MsvLayoutMetrics` for a pixel-unit GUI backend's `SidebarSystem`
-/// instances (Source Control, plugin ext panels).
-///
-/// Called fresh every frame from each GTK/macOS `paint_sidebar_panel_rung`
-/// call site, not once at startup — a pixel backend's `line_height` can change
-/// (zoom, font settings) where TUI's cell grid cannot, so metrics must be
-/// recomputed each frame rather than trusted from a stale snapshot.
-pub fn gui_sidebar_system_metrics(line_height: f32) -> quadraui::MsvLayoutMetrics {
-    quadraui::MsvLayoutMetrics {
-        // Matches `SidebarSystem::compute_tree_layout`'s own row-height
-        // formula (`(lh * 1.4).round()`) — headers paint at the same
-        // height as a content row, and the two must agree since
-        // `compute_layout`'s header band and `compute_tree_layout`'s row
-        // pitch are what stack to build the panel's total content height,
-        // both starting from the same `rect`.
-        header_size: (line_height * 1.4).round(),
-        divider_size: 0.0,
-        // Matches the picker's own GTK/macOS scrollbar gutter width
-        // (`gtk_picker_rows`'s `scrollbar_w`).
-        scrollbar_size: 6.0,
-        // Sub-pixel layout — quadraui's own doc on this field: "GTK leaves
-        // it 0.0" (`MsvLayoutMetrics::cell_quantum`).
-        cell_quantum: 0.0,
-    }
 }
 
 /// A plain leaf `TreeRow`: no icon, no badge, not expandable, no inline
@@ -785,14 +721,12 @@ mod tests {
 
     #[test]
     fn test_sc_sidebar_panel_toolbar_slot_reserved_at_top() {
-        use quadraui::{primitives::toolbar::ToolbarItemMeasure, SidebarPanelMeasure};
-
         let sc = empty_sc_data();
         let panel = sc_sidebar_panel(&sc);
         // TUI default: toolbar_height = 1 cell, item_width = 8 cells.
         let area = quadraui::Rect::new(0.0, 5.0, 60.0, 20.0);
-        let measure = SidebarPanelMeasure::new(1.0, 8.0);
-        let layout = panel.layout(area, measure, |_| ToolbarItemMeasure::new(8.0));
+        let layout =
+            quadraui::Primitive::layout(&panel, &quadraui::LayoutCtx::new(1.0, 1.0, false), area);
 
         // Toolbar slot is reserved at the top.
         let tb = layout.toolbar_bounds.expect("toolbar slot reserved");
@@ -812,16 +746,14 @@ mod tests {
     #[test]
     fn test_sc_sidebar_panel_hit_test_resolves_toolbar_button_and_content() {
         use crate::core::engine::Engine;
-        use quadraui::{
-            primitives::toolbar::ToolbarItemMeasure, SidebarPanelHit, SidebarPanelMeasure,
-        };
+        use quadraui::SidebarPanelHit;
 
         let mut sc = empty_sc_data();
         sc.commit_message = "feat: fix".into(); // non-empty → Commit enabled
         let panel = sc_sidebar_panel(&sc);
         let area = quadraui::Rect::new(0.0, 0.0, 60.0, 10.0);
-        let measure = SidebarPanelMeasure::new(1.0, 8.0);
-        let layout = panel.layout(area, measure, |_| ToolbarItemMeasure::new(8.0));
+        let layout =
+            quadraui::Primitive::layout(&panel, &quadraui::LayoutCtx::new(1.0, 1.0, false), area);
 
         // A hit in the toolbar slot (y=0, which is the toolbar row) on a button.
         let hit = layout.hit_test(0.5, 0.0);
@@ -849,14 +781,12 @@ mod tests {
 
     #[test]
     fn test_sc_sidebar_panel_content_bounds_height() {
-        use quadraui::{primitives::toolbar::ToolbarItemMeasure, SidebarPanelMeasure};
-
         let sc = empty_sc_data();
         let panel = sc_sidebar_panel(&sc);
         // Simulate a 15-row panel starting at y=3 (e.g. after 3 header/commit rows).
         let area = quadraui::Rect::new(0.0, 3.0, 40.0, 15.0);
-        let measure = SidebarPanelMeasure::new(1.0, 8.0);
-        let layout = panel.layout(area, measure, |_| ToolbarItemMeasure::new(8.0));
+        let layout =
+            quadraui::Primitive::layout(&panel, &quadraui::LayoutCtx::new(1.0, 1.0, false), area);
 
         assert_eq!(
             layout.content_bounds.height, 14.0,

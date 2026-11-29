@@ -1,4 +1,5 @@
 use super::*;
+use crate::core::engine::PluginViewHost;
 
 // ─── Frame composition: the editor band ────────────────
 //
@@ -26,20 +27,19 @@ use super::*;
 //
 // **Why here and not in quadraui** (`CLAUDE.md`'s "check quadraui first"):
 // the same verdict applies to this band as to slices 1 and 2. quadraui's
-// `compose::app_shell::AppShell` hands both backends the *shell's* zones and
+// `compose::app_shell::ShellView` hands both backends the *shell's* zones and
 // stops at `main_content_bounds`; what vimcode stacks inside that rect —
 // which of N editor groups gets a tab bar, where the breadcrumb row sits
 // relative to it, whether a group boundary gets a line — is vimcode's own
 // app-level composition. quadraui states no order for any of it, so the
 // ordering is vimcode's to state and `render.rs` is where vimcode states
 // cross-backend contracts. The *rasterisers* underneath every rung are
-// already quadraui's (`draw_editor`, `draw_minimap`, `draw_tab_bar_icons`,
-// `draw_status_bar`, `draw_split`, `draw_drop_overlay`) — there is no
-// per-backend painting left to lift, only per-backend *sequencing*, which is
-// what this slice deletes.
+// already quadraui's (the editor, minimap, tab bar, status bar, split and
+// drop-overlay painters) — there is no per-backend painting left to lift,
+// only per-backend *sequencing*, which is what this slice deletes.
 
 /// One rung of the shared **editor band** — the surfaces vimcode stacks
-/// inside `AppShellLayout::main_content_bounds`.
+/// inside `ShellLayout::main_content_bounds`.
 ///
 /// Deliberately unit-agnostic, exactly like [`FrameOp`]:
 /// the rung says *what* is painted and *in what order*, never where or how
@@ -85,6 +85,19 @@ pub enum EditorOp {
     /// The tab-hover tooltip naming the buffer under the pointer
     /// (`ScreenLayout::tab_tooltip`).
     TabTooltip,
+    /// The welcome panel (`Engine::has_no_workspace`): heading, "Open Folder"
+    /// action and the recent-folders list, filling the single scratch window
+    /// `Engine::new_from_state` still seeds even with no workspace open.
+    ///
+    /// Last in [`EDITOR_Z_ORDER`], so it paints *over* that scratch window's
+    /// (empty) [`Self::Windows`] rung rather than suppressing it: the
+    /// per-window status line painted by `Windows` — the default
+    /// configuration's only status bar, since `laststatus=2` leaves
+    /// `ScreenLayout::global_status_bar` `None` — must stay visible under the
+    /// panel, exactly as VS Code's own welcome tab keeps its status bar. The
+    /// paint site (`paint_editor_band_rungs`) insets the panel's rect by one
+    /// line so it never paints over that bottom row.
+    Welcome,
 }
 
 /// The canonical editor-band order, **lowest z first** (index 0 is composed
@@ -104,7 +117,7 @@ pub enum EditorOp {
 /// the *cursor*, not to the editor column's own structure, and both backends
 /// already paint them from one shared set of adapters. They stay where they
 /// are, immediately after the band.
-pub const EDITOR_Z_ORDER: [EditorOp; 7] = [
+pub const EDITOR_Z_ORDER: [EditorOp; 8] = [
     EditorOp::Windows,
     EditorOp::Minimap,
     EditorOp::TabBars,
@@ -112,6 +125,7 @@ pub const EDITOR_Z_ORDER: [EditorOp; 7] = [
     EditorOp::GroupDividers,
     EditorOp::TabDragOverlay,
     EditorOp::TabTooltip,
+    EditorOp::Welcome,
 ];
 
 /// Is this group's tab bar painted this frame?
@@ -150,18 +164,30 @@ pub fn compose_editor_band(
         .iter()
         .copied()
         .filter(|op| match op {
+            // Stays live in the no-workspace state too: the scratch window
+            // `Engine::new_from_state` seeds there has no buffer content
+            // worth drawing, but it is still the carrier for the per-window
+            // status line (see `EditorOp::Welcome`'s doc for why that row
+            // must survive this state).
             EditorOp::Windows => !screen.windows.is_empty(),
             // Empty whenever `minimap_reserved_width` reserved nothing —
             // which is how `:set nominimap` reaches the paint path — so no
             // separate `settings.minimap` test here (that would be a second
             // copy of the gate, free to drift from the reservation).
-            EditorOp::Minimap => !screen.minimap.is_empty(),
+            EditorOp::Minimap => !engine.has_no_workspace() && !screen.minimap.is_empty(),
+            // Unlike the other four gated on `has_no_workspace` below,
+            // left ungated here: `window_builder`'s no-workspace special
+            // case still produces a single "Welcome" tab, which is how this
+            // state gets the tab-bar entry the welcome panel's doc
+            // (`EditorOp::Welcome`) promises.
             EditorOp::TabBars => screen
                 .group_tab_bars
                 .iter()
                 .any(|gtb| tab_bar_is_drawn(engine, gtb)),
             EditorOp::Breadcrumbs => {
-                !terminal_maximized && screen.breadcrumbs.iter().any(breadcrumb_is_drawn)
+                !engine.has_no_workspace()
+                    && !terminal_maximized
+                    && screen.breadcrumbs.iter().any(breadcrumb_is_drawn)
             }
             // Naturally empty with a single group — `GroupLayout::Leaf
             // ::dividers()` returns `vec![]` — so this needs no
@@ -172,9 +198,13 @@ pub fn compose_editor_band(
             // [`paint_editor_band_rungs`]'s body from being able to disagree about
             // what "live" means for this op, the same invariant [`tab_bar_is_drawn`]
             // states for `TabBars`.
-            EditorOp::GroupDividers => !painted_group_dividers(&screen.group_dividers).is_empty(),
-            EditorOp::TabDragOverlay => drag_active,
-            EditorOp::TabTooltip => screen.tab_tooltip.is_some(),
+            EditorOp::GroupDividers => {
+                !engine.has_no_workspace()
+                    && !painted_group_dividers(&screen.group_dividers).is_empty()
+            }
+            EditorOp::TabDragOverlay => !engine.has_no_workspace() && drag_active,
+            EditorOp::TabTooltip => !engine.has_no_workspace() && screen.tab_tooltip.is_some(),
+            EditorOp::Welcome => engine.has_no_workspace(),
         })
         .collect()
 }
@@ -222,7 +252,12 @@ pub(crate) fn editor_band_fixture(drag: bool) -> Vec<EditorOp> {
     EDITOR_Z_ORDER
         .iter()
         .copied()
-        .filter(|op| drag || !matches!(op, EditorOp::TabDragOverlay))
+        // `Welcome` is excluded unconditionally: every fixture this feeds
+        // builds a workspace-backed `Engine`, so `compose_editor_band` never
+        // composes that rung for it regardless of `drag`.
+        .filter(|op| {
+            !matches!(op, EditorOp::Welcome) && (drag || !matches!(op, EditorOp::TabDragOverlay))
+        })
         .collect()
 }
 
@@ -271,7 +306,7 @@ impl EditorBandUnits {
 // [`EditorOp::Windows`] (every editor window's text, gutter, per-window
 // status line and the `:split`/`:vsplit` divider lines within each group)
 // accumulates each window's owned `quadraui::Editor` into `window_editors` so
-// `App`'s own `FrameHitMap` hit-tests the exact objects just painted.
+// `App`'s click surfaces hit-test the exact objects just painted.
 // [`EditorOp::TabBars`] (one tab bar per editor group) similarly recovers
 // the rasteriser's exact *pixel* hit geometry into `hit_bars`.
 // [`EditorOp::GroupDividers`] (the between-*group* `Ctrl+W v`/`Ctrl+W s`
@@ -290,7 +325,7 @@ impl EditorBandUnits {
 /// of `units` — only the `TabBars`/`TabDragOverlay` rungs need it) is the
 /// tab strip's own painted row height. `window_editors`/`hit_bars` accumulate
 /// across the `Windows`/`TabBars` calls — the caller destructures them back
-/// out once this returns, to build its `FrameHitMap`. Returns the rungs
+/// out once this returns, to record its click surfaces. Returns the rungs
 /// actually composed, in order, for the caller to validate with
 /// [`check_editor_band_order`].
 #[allow(clippy::too_many_arguments)]
@@ -310,6 +345,31 @@ pub(crate) fn paint_editor_band_rungs<'screen>(
     let mut composed = Vec::new();
     for op in compose_editor_band(engine, screen, drag_active, engine.terminal_maximized) {
         match op {
+            // `band`'s own height isn't trustworthy (see this fn's doc), so
+            // this reads the single scratch window's rect instead — the one
+            // real rect the no-workspace state still lays out — falling back
+            // to `band` only if that window is somehow absent.
+            //
+            // Composed last (see `EDITOR_Z_ORDER`), so this paints on top of
+            // the `Windows` rung's already-painted scratch window — including
+            // its per-window status line at the bottom row. Insetting the
+            // height by one line here, when that status line exists, keeps
+            // the panel's own content from painting over it.
+            EditorOp::Welcome => {
+                let first_window = screen.windows.first();
+                let rect: quadraui::Rect = first_window.map(|w| w.rect.into()).unwrap_or(band);
+                let rect = if first_window.is_some_and(|w| w.status_line.is_some()) {
+                    quadraui::Rect::new(
+                        rect.x,
+                        rect.y,
+                        rect.width,
+                        (rect.height - units.metrics.line_height).max(0.0),
+                    )
+                } else {
+                    rect
+                };
+                paint_welcome_panel(engine, theme, rect, backend);
+            }
             EditorOp::Windows => app.paint_editor_windows_rung(
                 backend,
                 screen,
@@ -423,7 +483,7 @@ pub(crate) fn paint_editor_band_rungs<'screen>(
 // vimcode, not a missing quadraui capability.
 
 /// One rung of the shared **bottom band** — the stack of chrome vimcode carves
-/// out of the bottom of `AppShellLayout::main_content_bounds`.
+/// out of the bottom of `ShellLayout::main_content_bounds`.
 ///
 /// Deliberately unit-agnostic, exactly like [`FrameOp`] and
 /// [`EditorOp`]: the rung says *what* is painted and *in what order*, never
@@ -599,7 +659,7 @@ pub fn quickfix_scroll_top(qf: &QuickfixPanel, visible_rows: usize) -> usize {
 
 /// The [`BottomOp::Quickfix`] rung's whole body on both backends.
 ///
-/// One `quickfix_to_list_view` adapter call and one `Backend::draw_list`.
+/// One `quickfix_to_list_view` adapter call and one `ListView` widget paint.
 pub fn paint_quickfix_rung(
     b: &mut dyn quadraui::Backend,
     qf: &QuickfixPanel,
@@ -611,7 +671,7 @@ pub fn paint_quickfix_rung(
     }
     let mut list = quickfix_to_list_view(qf);
     list.scroll_offset = scroll_top;
-    b.draw_list(rect, &list);
+    let _ = crate::render::draw_widget_plain(b, rect, &list);
 }
 
 /// The [`BottomOp::SeparatedStatus`] rung's whole body on both backends.
@@ -625,8 +685,8 @@ pub fn paint_separated_status_rung(
     rect: quadraui::Rect,
 ) -> quadraui::StatusBarLayout {
     let bar = window_status_line_to_status_bar(status, quadraui::WidgetId::new("status:separated"));
-    let _ = b.draw_status_bar_interactive(rect, &bar, &quadraui::InteractionState::new());
-    b.status_bar_layout(rect, &bar)
+    let _ = crate::render::draw_status_bar(b, rect, &bar, &quadraui::InteractionState::new());
+    crate::render::status_bar_layout(b, rect, &bar)
 }
 
 /// Paint a plain, content-free fill behind the "real" status bar at
@@ -635,7 +695,7 @@ pub fn paint_separated_status_rung(
 /// `App::compose_bottom_band_rungs`'s `SeparatedStatus` arm.
 ///
 /// Deliberately a *separate* paint rather than widening the real bar's own
-/// rect: AppShell's activity-bar/sidebar click hit-test runs before
+/// rect: ShellView's activity-bar/sidebar click hit-test runs before
 /// `App::handle` ever sees the event, so widening the real bar would move its
 /// segments' hit zones into screen positions a click can never actually reach.
 /// This backdrop carries no segments of its own, just the real bar's own fill
@@ -663,7 +723,7 @@ pub fn paint_status_backdrop(
         }],
         right_segments: Vec::new(),
     };
-    let _ = b.draw_status_bar_interactive(rect, &backdrop, &quadraui::InteractionState::new());
+    let _ = crate::render::draw_status_bar(b, rect, &backdrop, &quadraui::InteractionState::new());
 }
 
 /// The unit system `render_content` composes [`paint_bottom_panel_rung`] in,
@@ -733,7 +793,8 @@ pub fn paint_bottom_panel_rung(
         engine.terminal_open,
         !screen.bottom_tabs.output_lines.is_empty(),
     );
-    let layout = b.draw_tab_bar_layout(
+    let layout = crate::render::paint_tab_bar(
+        b,
         quadraui::Rect::new(rect.x, rect.y, rect.width, lh),
         &tab_bar,
         None,
@@ -756,7 +817,8 @@ pub fn paint_bottom_panel_rung(
             let toolbar_rect = quadraui::Rect::new(rect.x, rect.y + lh, rect.width, lh);
             let toolbar_hits = match build_terminal_toolbar(term, theme) {
                 TerminalToolbar::FindBar(bar) => {
-                    let _ = b.draw_status_bar_interactive(
+                    let _ = crate::render::draw_status_bar(
+                        b,
                         toolbar_rect,
                         &bar,
                         &quadraui::InteractionState::new(),
@@ -774,7 +836,7 @@ pub fn paint_bottom_panel_rung(
                 }
                 TerminalToolbar::TabStrip(bar) => {
                     crate::core::engine::TerminalToolbarHits::TabStrip {
-                        layout: b.draw_tab_bar_layout(toolbar_rect, &bar, None),
+                        layout: crate::render::paint_tab_bar(b, toolbar_rect, &bar, None),
                         origin_x: toolbar_rect.x as f64,
                     }
                 }
@@ -803,7 +865,8 @@ pub fn paint_bottom_panel_rung(
                 for i in 0..visible_rows {
                     let row =
                         quadraui::Rect::new(rect.x, content_y + i as f32 * lh, rect.width, lh);
-                    let _ = b.draw_status_bar_interactive(
+                    let _ = crate::render::draw_status_bar(
+                        b,
                         row,
                         &bg_bar,
                         &quadraui::InteractionState::new(),
@@ -824,20 +887,19 @@ pub fn paint_bottom_panel_rung(
                 // Both backends now support painting a split divider.
                 let left = td.left.as_ref().unwrap();
                 let right = td.right.as_ref().unwrap();
-                b.draw_terminal(split.left, left);
-                b.draw_terminal(split.right, right);
+                let _ = crate::render::draw_widget_plain(b, split.left, left);
+                let _ = crate::render::draw_widget_plain(b, split.right, right);
                 // Width stays a literal `1.0` in *both* unit systems, as both
                 // call sites had it: one hairline pixel on GTK, one cell on
                 // TUI. Scaling it by `cw` would fatten GTK's divider to a full
                 // character width.
-                b.draw_terminal_divider(quadraui::Rect::new(
-                    split.divider_x,
-                    content_y,
-                    1.0,
-                    content_h,
-                ));
+                let _ = crate::render::draw_widget_plain(
+                    b,
+                    quadraui::Rect::new(split.divider_x, content_y, 1.0, content_h),
+                    &quadraui::TerminalDivider::new(quadraui::WidgetId::new("terminal_divider")),
+                );
             } else if let Some(ref single) = td.single {
-                b.draw_terminal(body, single);
+                let _ = crate::render::draw_widget_plain(b, body, single);
             }
 
             let scrollbar = units.terminal_scrollbar.and_then(|gutter| {
@@ -897,7 +959,7 @@ pub fn paint_bottom_panel_rung(
             let body =
                 quadraui::Rect::new(rect.x, rect.y + lh, rect.width, (rect.height - lh).max(0.0));
             let td = bottom_panel_placeholder_to_text_display(widget_id, message);
-            b.draw_text_display(body, &td);
+            let _ = crate::render::draw_widget_plain(b, body, &td);
         }
         BottomPanelKind::DebugOutput => {
             if content_h <= 0.0 {
@@ -917,8 +979,7 @@ pub fn paint_bottom_panel_rung(
                 engine.debug_output_scroll,
                 engine.debug_output_auto_scroll,
             );
-            let layout = b.text_display_layout(body, &td);
-            b.draw_text_display(body, &td);
+            let layout = crate::render::draw_widget_plain(b, body, &td).layout;
             let scrollbar =
                 layout
                     .scrollbar_bounds
@@ -950,6 +1011,85 @@ pub fn paint_bottom_panel_rung(
                     bounds: body,
                     scrollbar,
                 });
+        }
+        BottomPanelKind::Plugin(ref name) => {
+            if content_h <= 0.0 {
+                return;
+            }
+            // A `vimcode.ui.open_view(name, { location = "dock" })` result:
+            // same one-line-below-the-tab-strip body as `Problems`/`Output`/
+            // `DebugOutput` (no toolbar row of its own). The dock never
+            // holds keyboard focus, so `has_focus` is always `false`; body
+            // kinds dispatch the same way `App::paint_editor_windows_rung`
+            // dispatches a tab-hosted view, with `PluginViewHost::Dock` in
+            // place of `PluginViewHost::Tab`. Only `text_view` and the `Form`
+            // default are implemented for the dock host today: List/Tree/
+            // Table-kind bodies paint nothing here rather than falling into
+            // the `Form` default (which would render the view's likely-empty
+            // field list instead). `paint_plugin_view_list`/
+            // `paint_plugin_view_table` are not called for the dock host —
+            // both functions paint their widget before reaching their own
+            // `PluginViewHost::Dock => return false` cache-selection arm, so
+            // calling them here would paint content with no corresponding
+            // cached hit-test layout, leaving a click over it to fall through
+            // to the terminal pane underneath.
+            let body =
+                quadraui::Rect::new(rect.x, rect.y + lh, rect.width, (rect.height - lh).max(0.0));
+            engine.plugin_view_dock_form_rect.set(body);
+            // `PluginView::is_form()` is the one predicate this match and
+            // `render::route_bottom_panel_click`'s click router both key off,
+            // so a future fifth `ViewBody` variant can't make painting and
+            // click-routing silently disagree about which views are
+            // `Form`-shaped. An unrecognized single-widget kind paints
+            // nothing rather than falling into the `Form` default, which
+            // would otherwise render the view's likely-empty field list.
+            let view = engine.plugin_views.get(name.as_str());
+            match view.and_then(|v| v.body.as_ref()) {
+                None => {
+                    if populate_plugin_view_dock_form_controller(engine, name, false) {
+                        engine
+                            .plugin_view_dock_form_controller
+                            .borrow_mut()
+                            .paint(b, body);
+                        paint_plugin_view_combo_box_dropdown(
+                            engine,
+                            name.as_str(),
+                            &engine.plugin_view_dock_form_controller.borrow(),
+                            body,
+                            b,
+                        );
+                    }
+                }
+                Some(view_body) => match view_body.kind_name() {
+                    // List-kind bodies have no dock-hosted layout cache yet
+                    // (`plugin_view_body.rs`'s `paint_plugin_view_list`'s
+                    // `Dock => return false` arm) — see the comment above.
+                    "list" => {}
+                    // Tree-kind bodies have no dock-hosted `TreeView`
+                    // (deferred, like List/Table above).
+                    "tree" => {}
+                    // Table-kind bodies have no dock-hosted layout cache yet
+                    // (`plugin_view_body.rs`'s `paint_plugin_view_table`'s
+                    // `Dock => return false` arm) — see the comment above.
+                    "table" => {}
+                    // Chart-kind bodies have no dock-hosted layout cache yet
+                    // (`plugin_view_body.rs`'s `paint_plugin_view_chart`'s
+                    // `Dock => return false` arm) — see the comment above.
+                    "chart" => {}
+                    "text_view" => {
+                        paint_plugin_view_text(engine, name, PluginViewHost::Dock, false, body, b);
+                        engine
+                            .scroll_surfaces
+                            .borrow_mut()
+                            .push(quadraui::ScrollSurface {
+                                id: quadraui::WidgetId::new("plugin_dock"),
+                                bounds: body,
+                                scrollbar: None,
+                            });
+                    }
+                    _ => {}
+                },
+            }
         }
     }
 }
@@ -990,12 +1130,7 @@ pub fn paint_tab_bars<'a>(
         .into_iter()
         .map(|target| {
             let hover = hovered_close.and_then(|(gid, i)| (gid == target.group_id).then_some(i));
-            // `draw_tab_bar_icons_layout` with an empty sidecar is
-            // byte-identical to `draw_tab_bar_layout` (quadraui's
-            // `draw_tab_bar_layout` literally forwards to it with `&[]`), so
-            // the Nerd-Fonts-off path keeps today's geometry exactly.
-            let layout =
-                backend.draw_tab_bar_icons_layout(target.rect, target.bar, target.icons, hover);
+            let layout = crate::render::paint_tab_bar(backend, target.rect, target.bar, hover);
             PaintedTabBar {
                 group_id: target.group_id,
                 rect: target.rect,
@@ -1018,8 +1153,12 @@ pub fn paint_breadcrumb_bars(
     terminal_maximized: bool,
 ) {
     for t in breadcrumb_draw_targets(screen, terminal_maximized) {
-        let layout =
-            backend.draw_status_bar_interactive(t.rect, t.bar, &quadraui::InteractionState::new());
+        let layout = crate::render::draw_status_bar(
+            backend,
+            t.rect,
+            t.bar,
+            &quadraui::InteractionState::new(),
+        );
         *t.draw_layout.borrow_mut() = Some(layout);
     }
 }
@@ -1041,7 +1180,7 @@ pub fn draw_dividers_as_splits<D: DividerGeometry>(
 ) {
     for div in dividers {
         let (split, rect) = divider_to_split(div, id_for(div));
-        backend.draw_split(rect, &split);
+        quadraui::DrawsPrimitives::draw_primitive(backend, rect, &split);
     }
 }
 
@@ -1091,7 +1230,12 @@ pub fn paint_tab_drop_overlay(
     ghost_offset: f32,
 ) -> Option<quadraui::DropOverlay> {
     let overlay = tab_drop_overlay(ctx, cursor.0, cursor.1, bar_thickness, ghost_offset)?;
-    backend.draw_drop_overlay(&overlay);
+    let bounds = overlay.bounds();
+    let _ = crate::render::draw_widget_plain(backend, bounds, &overlay);
+    backend.register_zone(
+        quadraui::WidgetId::new(quadraui::DROP_OVERLAY_ZONE_ID),
+        bounds,
+    );
     Some(overlay)
 }
 
@@ -1124,6 +1268,7 @@ pub(crate) mod tests {
                 FrameOp::ContextMenu,
                 FrameOp::ChangeReview,
                 FrameOp::SettingsModal,
+                FrameOp::PluginViewModal,
                 FrameOp::Dialog,
                 FrameOp::ToastStack,
             ],
@@ -1169,7 +1314,7 @@ pub(crate) mod tests {
         );
         assert!(
             pos(FrameOp::CommandCenter) > pos(FrameOp::MenuDropdown),
-            "`MenuSystem::render` repaints `draw_menu_bar` across the whole \
+            "`AppMenu::render` repaints the menu bar across the whole \
              band, erasing a command centre drawn first (#676 on GTK, #712 on \
              TUI)"
         );
@@ -1208,7 +1353,7 @@ pub(crate) mod tests {
         // rung missing from the router falls through to the editor beneath it.
         for op in FRAME_Z_ORDER.into_iter().filter(|op| op.is_overlay()) {
             let arbitrated = MOUSE_ARBITRATION_ORDER.contains(&op);
-            // `MenuDropdown` / `CommandCenter`: routed through `MenuSystem::handle`
+            // `MenuDropdown` / `CommandCenter`: routed through `AppMenu::handle`
             // before this router runs. `FolderPicker` / `ChangeReview`: routed
             // directly at their own call sites instead.
             let routed_elsewhere = matches!(
@@ -1218,6 +1363,7 @@ pub(crate) mod tests {
                     | FrameOp::FolderPicker
                     | FrameOp::ChangeReview
                     | FrameOp::SettingsModal
+                    | FrameOp::PluginViewModal
             );
             assert_eq!(
                 arbitrated, !routed_elsewhere,
@@ -1228,7 +1374,7 @@ pub(crate) mod tests {
         }
 
         // Chrome rungs are never arbitrated here: they route through
-        // `route_chrome_click` / `MenuSystem::handle`, not the modal ladder.
+        // `route_chrome_click` / `AppMenu::handle`, not the modal ladder.
         for op in FRAME_Z_ORDER.into_iter().filter(|op| !op.is_overlay()) {
             assert!(
                 !MOUSE_ARBITRATION_ORDER.contains(&op),
@@ -1279,6 +1425,7 @@ pub(crate) mod tests {
             context_menu: true,
             change_review: true,
             settings_modal: true,
+            plugin_view_modal: true,
             dialog: true,
             toast_stack: true,
         };
@@ -1343,10 +1490,10 @@ pub(crate) mod tests {
         )
     }
 
-    /// An `AppShellLayout` with every optional band absent — the shape a shell
+    /// An `ShellLayout` with every optional band absent — the shape a shell
     /// that reserved nothing hands back.
-    fn bare_shell_layout() -> quadraui::AppShellLayout {
-        quadraui::AppShellLayout {
+    fn bare_shell_layout() -> quadraui::ShellLayout {
+        quadraui::ShellLayout {
             window_bounds: quadraui::Rect::new(0.0, 0.0, 1400.0, 900.0),
             title_bar_bounds: None,
             activity_bar_bounds: quadraui::Rect::default(),
@@ -1364,7 +1511,7 @@ pub(crate) mod tests {
     /// degenerate shapes the driver-level tests cannot construct.
     #[test]
     fn compose_frame_gates_degenerate_bands_in_the_callers_units() {
-        let compose = |screen: &ScreenLayout, layout: &quadraui::AppShellLayout, m| {
+        let compose = |screen: &ScreenLayout, layout: &quadraui::ShellLayout, m| {
             compose_frame(&FramePresence::from_screen(screen, layout, m))
         };
         let mut screen = bare_screen_layout();
@@ -1624,8 +1771,9 @@ pub(crate) mod tests {
         // click inside each button's bounds maps back to its index.
         let sc = empty_sc_data();
         let bar = sc_button_toolbar(&sc);
-        let area = ratatui::layout::Rect::new(0, 5, 60, 1);
-        let layout = quadraui::tui::tui_toolbar_layout(&bar, area);
+        let area = quadraui::Rect::new(0.0, 5.0, 60.0, 1.0);
+        let cells = quadraui::LayoutCtx::new(1.0, 1.0, false);
+        let layout = quadraui::Primitive::layout(&bar, &cells, area).layout;
 
         // Push is button index 1 and is enabled (icon-only).
         let push = &layout.visible_items[1];
@@ -1643,8 +1791,9 @@ pub(crate) mod tests {
         // Empty message → Commit disabled → its slot hit-tests as Empty.
         let sc = empty_sc_data();
         let bar = sc_button_toolbar(&sc);
-        let area = ratatui::layout::Rect::new(0, 0, 60, 1);
-        let layout = quadraui::tui::tui_toolbar_layout(&bar, area);
+        let area = quadraui::Rect::new(0.0, 0.0, 60.0, 1.0);
+        let cells = quadraui::LayoutCtx::new(1.0, 1.0, false);
+        let layout = quadraui::Primitive::layout(&bar, &cells, area).layout;
         let commit = &layout.visible_items[0];
         assert!(!commit.clickable, "disabled Commit must not be clickable");
         assert_eq!(
