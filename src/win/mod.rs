@@ -918,23 +918,70 @@ mod win_driver_tests {
     // ── #1657: smoke-spec coordinate staleness, Win-GUI mirror ──────────
     //
     // This is the Win-GUI mirror of the GTK test. The two findings this can
-    // check — the File menu item's real left edge, and the Command Center
-    // search box coverage — are both reached through `WinDriver::find_bounds`.
-    // Only type-checked on this Linux worktree (`#[cfg_attr(target_os =
-    // "windows", test)]`) — see the module-top doc for why it cannot yet be
-    // *executed* on this host.
+    // check are the File menu item's real left edge and the Command Center
+    // search box coverage.
+    //
+    // Finding 1 goes through `MenuBarLayout::hit_test`, the call a real
+    // menu-row click is routed through, exactly as the GTK mirror does. The
+    // File label's painted ink is only a proxy for the hit region, and a
+    // fragile one: its left edge is `app-icon slot + item padding`, both
+    // derived from the UI font's metrics, so comparing `file.x` against
+    // `24 + file.width` leaves a margin of a pixel or two that DirectWrite's
+    // real metrics do not clear. The hit region clears x=24 by the whole
+    // app-icon slot.
     #[cfg_attr(target_os = "windows", test)]
     fn win_gui_smoke_spec_title_band_coordinates_are_stale_1657() {
-        let h = conformance_harness(plain_engine(), 1024, 768);
+        let (mut h, menu_row_rect) =
+            conformance_harness_with_menu_row_rect(plain_engine(), 1024, 768);
+        h.driver.render();
 
-        let file = h
-            .driver
-            .find_bounds("File")
-            .expect("the File menu label must paint");
+        let menu_row = menu_row_rect.get();
         assert!(
-            file.x > 24.0 + file.width,
-            "the smoke-spec's stale x=24 assumption must land in blank \
-             padding left of the real File label (got {file:?})"
+            menu_row.width > 0.0 && menu_row.height > 0.0,
+            "the menu row band must have painted a non-degenerate rect"
+        );
+        // Win-GUI's `titlebar_control_inset()` is the trait default (zero),
+        // so menu items start right after the app-icon slot.
+        let (_app_icon, items_rect) = crate::render::split_menu_row_for_app_icon(menu_row, 0.0);
+        let menu_bar = h.engine.borrow().app_menu.borrow().build_menu_bar();
+        let file_idx = menu_bar
+            .items
+            .iter()
+            .position(|i| i.label.replace('&', "") == "File")
+            .expect("the menu bar must carry a File item");
+        let mb_layout = {
+            use quadraui::DrawsPrimitives as _;
+            h.driver
+                .backend()
+                .layout_primitive(items_rect, &menu_bar)
+                .layout
+        };
+        let file = mb_layout
+            .visible_items
+            .iter()
+            .find(|vi| vi.item_idx == file_idx)
+            .expect("the File menu item must be visible in the laid-out bar")
+            .bounds;
+        let band_y = menu_row.y + menu_row.height / 2.0;
+        // Positive control, so a failure below means "x=24 is stale" and
+        // never "this hit-test resolves to nothing".
+        assert_eq!(
+            mb_layout.hit_test(file.x + file.width / 2.0, band_y),
+            quadraui::MenuBarHit::Item(file_idx),
+            "the File item's own centre must hit-test to File"
+        );
+        assert_ne!(
+            mb_layout.hit_test(24.0, band_y),
+            quadraui::MenuBarHit::Item(file_idx),
+            "the smoke-spec's stale x=24 assumption must NOT hit-test to the \
+             File menu item (which spans {}..{})",
+            file.x,
+            file.x + file.width
+        );
+        assert!(
+            24.0 < file.x,
+            "x=24 must fall left of the real File item's leading edge \
+             (got {file:?})"
         );
 
         let cc = h
@@ -1390,7 +1437,7 @@ mod win_driver_tests {
         h.driver.render();
 
         assert!(
-            !h.driver.screen_contains("Go to File"),
+            !h.driver.screen_contains("Find Files"),
             "precondition: the fuzzy-finder picker starts closed; painted \
              texts were {:?}",
             h.driver.painted_texts()
@@ -1408,7 +1455,7 @@ mod win_driver_tests {
              render::ACC_FUZZY_FINDER and open the Files picker"
         );
         assert!(
-            h.driver.screen_contains("Go to File"),
+            h.driver.screen_contains("Find Files"),
             "the fuzzy-finder picker must actually paint, not just set \
              engine state; painted texts were {:?}",
             h.driver.painted_texts()
@@ -1433,6 +1480,12 @@ mod win_driver_tests {
     fn activity_bar_paints_active_accent_strip_on_the_open_panel_1689() {
         let mut engine = plain_engine();
         engine.settings.colorscheme = "vscode-dark".to_string();
+        // `explorer_visible_on_startup` defaults to false, so a fresh engine
+        // starts with the sidebar hidden. Open it through the real
+        // `Engine::toggle_sidebar`, as the macOS mirror does.
+        if !engine.app_shell.sidebar_visible() {
+            engine.toggle_sidebar();
+        }
         let (mut h, menu_row_rect) = conformance_harness_with_menu_row_rect(engine, 1400, 900);
         h.driver.render();
 

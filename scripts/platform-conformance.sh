@@ -394,12 +394,17 @@ probe_lane() {
 #   through WSLENV with `/p` path translation, and removes exactly that
 #   directory afterwards;
 # * makes Git for Windows reachable: the git / project-search /
-#   source-control tests shell out to `git`, a Windows process cannot run
-#   the WSL side's /usr/bin/git, and a non-interactive ssh session's PATH
-#   usually carries no Windows directories at all;
-# * sets cargo's runner for the target to `env` unless one is configured.
-#   cargo-xwin defaults it to `wine`; under WSL interop the .exe runs
-#   natively.
+#   source-control tests shell out to `git`, and a Windows process cannot
+#   run the WSL side's /usr/bin/git. A Windows process launched from a
+#   non-interactive ssh session gets the Windows default PATH, not a
+#   translation of the WSL one, so appending to the WSL PATH is not enough:
+#   cargo's runner for the target is a generated script that rebuilds PATH
+#   as <Windows PATH>:<Git for Windows>:<WSL PATH> and exports it through
+#   WSLENV `PATH/l` just for the test binary. Windows directories go first
+#   so a Windows-side lookup never wanders into the `\\wsl.localhost\...`
+#   translations of the Linux entries before the real ones.
+#   That runner also replaces cargo-xwin's default runner (`wine`); under
+#   WSL interop the .exe runs natively.
 with_windows_test_env() {
     local win_temp profile rc cmd_exe
     cmd_exe="$(command -v cmd.exe 2>/dev/null || echo /mnt/c/Windows/System32/cmd.exe)"
@@ -412,30 +417,50 @@ with_windows_test_env() {
     profile="$(mktemp -d "$win_temp/vimcode-platconf.XXXXXX")" || return 1
     mkdir -p "$profile/Roaming" "$profile/Local" "$profile/Temp"
 
-    if ! command -v git.exe >/dev/null 2>&1; then
-        local git_dir
-        for git_dir in "/mnt/c/Program Files/Git/cmd" "/mnt/c/Program Files (x86)/Git/cmd"; do
-            if [ -x "$git_dir/git.exe" ]; then
-                PATH="$PATH:$git_dir"
-                break
-            fi
-        done
-    fi
-    if ! command -v git.exe >/dev/null 2>&1; then
+    # The Windows-side PATH, in WSL form, entry by entry.
+    local win_path wsl_form="" entry
+    win_path="$(cd /mnt/c && "$cmd_exe" /c 'echo %PATH%' 2>/dev/null </dev/null | tr -d '\r')"
+    local IFS=';'
+    for entry in $win_path; do
+        [ -n "$entry" ] || continue
+        entry="$(wslpath -u "$entry" 2>/dev/null)" || continue
+        wsl_form="${wsl_form:+$wsl_form:}$entry"
+    done
+    unset IFS
+
+    local git_dir="" candidate
+    for candidate in "/mnt/c/Program Files/Git/cmd" "/mnt/c/Program Files (x86)/Git/cmd"; do
+        if [ -x "$candidate/git.exe" ]; then
+            git_dir="$candidate"
+            break
+        fi
+    done
+    if [ -z "$git_dir" ]; then
         echo "platform-conformance: WARNING: Git for Windows not found; the" \
              "git-backed tests will fail with 'program not found'" >&2
     fi
 
+    local runner="$profile/runner.sh"
+    {
+        echo '#!/usr/bin/env bash'
+        printf 'export PATH=%q\n' "${wsl_form}${git_dir:+:$git_dir}:$PATH"
+        echo 'export WSLENV="${WSLENV:+$WSLENV:}PATH/l"'
+        echo 'exec "$@"'
+    } >"$runner"
+    chmod +x "$runner"
+
     (
-        export PATH
         export APPDATA="$profile/Roaming" LOCALAPPDATA="$profile/Local" \
                USERPROFILE="$profile" TEMP="$profile/Temp" TMP="$profile/Temp"
         export WSLENV="${WSLENV:+$WSLENV:}APPDATA/p:LOCALAPPDATA/p:USERPROFILE/p:TEMP/p:TMP/p"
-        export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER="${CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER:-env}"
+        export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER="$runner"
         "$@"
     )
     rc=$?
-    rm -rf -- "$profile"
+    # A child a test left running (with its cwd inside $profile) keeps
+    # Windows from deleting that directory; say so rather than fail.
+    rm -rf -- "$profile" 2>/dev/null \
+        || echo "platform-conformance: could not fully remove $profile (a test's child process still holds part of it)" >&2
     return "$rc"
 }
 
@@ -467,7 +492,7 @@ command_for() {
         tui) printf '%s' "cargo test --no-default-features" ;;
         gtk) printf '%s' "cargo test" ;;
         macos) printf '%s' "cargo test --lib --no-default-features --features macos" ;;
-        win) printf '%s' "with_windows_test_env env RUSTFLAGS=\"-C target-feature=+crt-static\" cargo xwin test --target x86_64-pc-windows-msvc --no-default-features --features win" ;;
+        win) printf '%s' "with_windows_test_env env RUSTFLAGS=\"-C target-feature=+crt-static\" cargo xwin test --no-fail-fast --target x86_64-pc-windows-msvc --no-default-features --features win" ;;
     esac
 }
 
