@@ -3,7 +3,8 @@
 //! `include!`d by **two** places, deliberately:
 //!
 //! * `build.rs`, which prints whatever this returns as
-//!   `cargo:rustc-link-arg-bin=vimcode=…` lines, and
+//!   `cargo:rustc-link-arg=…` lines (every linked executable: the `vimcode`
+//!   bin and the unit/integration test binaries), and
 //! * `tests/windows_manifest.rs`, which asserts the gate's whole matrix on any
 //!   host — no Windows toolchain, no cross-linker, no CI runner required.
 //!

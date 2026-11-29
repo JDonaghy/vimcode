@@ -24,8 +24,8 @@ fn main() {
     embed_windows_comctl_v6_manifest();
 }
 
-/// Embed a Common-Controls v6 side-by-side manifest dependency in the
-/// binary's linker output.
+/// Embed a Common-Controls v6 side-by-side manifest dependency in every
+/// executable this package links (the `vimcode` bin and the test binaries).
 ///
 /// # Why this is needed
 ///
@@ -65,8 +65,13 @@ fn embed_windows_comctl_v6_manifest() {
     let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     let win_feature = std::env::var_os("CARGO_FEATURE_WIN").is_some();
 
+    // `rustc-link-arg` (not `-bin=vimcode`): every executable this package
+    // links with the `win` feature imports `TaskDialogIndirect` through the
+    // lib, so each needs the manifest -- the `vimcode` bin, but also the lib
+    // unit-test harness and every `tests/*.rs` integration binary, which
+    // otherwise die before `main` under `cargo xwin test`.
     for arg in windows_manifest::comctl_v6_link_args(&target_os, &target_env, win_feature) {
-        println!("cargo:rustc-link-arg-bin=vimcode={arg}");
+        println!("cargo:rustc-link-arg={arg}");
     }
 }
 

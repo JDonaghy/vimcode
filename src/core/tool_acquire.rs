@@ -2150,25 +2150,20 @@ cafebabe00000000000000000000000000000000000000000000000000000000  terraform-ls_0
             package: "python-lsp-server".to_string(),
             ..Default::default()
         };
-        let steps = package_manager_argv(
-            AcquireKind::Pip,
-            &cfg,
-            Path::new("/tools/pylsp/latest"),
-            Platform::Linux,
-        )
-        .unwrap();
+        // The expected pip path is built with the host's `Path::join`, the
+        // same way the code under test builds it: on a Windows host the
+        // simulated-Linux layout still joins with `\`.
+        let dir = Path::new("/tools/pylsp/latest");
+        let steps = package_manager_argv(AcquireKind::Pip, &cfg, dir, Platform::Linux).unwrap();
         assert_eq!(steps.len(), 2);
         assert_eq!(
             steps[0].argv,
             vec!["python3", "-m", "venv", "/tools/pylsp/latest"]
         );
+        let pip = dir.join("bin").join("pip").to_string_lossy().to_string();
         assert_eq!(
             steps[1].argv,
-            vec![
-                "/tools/pylsp/latest/bin/pip",
-                "install",
-                "python-lsp-server"
-            ]
+            vec![pip.as_str(), "install", "python-lsp-server"]
         );
     }
 
@@ -2201,21 +2196,20 @@ cafebabe00000000000000000000000000000000000000000000000000000000  terraform-ls_0
             package: "golang.org/x/tools/gopls".to_string(),
             ..Default::default()
         };
-        let steps = package_manager_argv(
-            AcquireKind::Go,
-            &cfg,
-            Path::new("/tools/gopls/latest"),
-            Platform::Linux,
-        )
-        .unwrap();
+        let dir = Path::new("/tools/gopls/latest");
+        let steps = package_manager_argv(AcquireKind::Go, &cfg, dir, Platform::Linux).unwrap();
         assert_eq!(steps.len(), 1);
         assert_eq!(
             steps[0].argv,
             vec!["go", "install", "golang.org/x/tools/gopls@latest"]
         );
+        // Host `Path::join`, as in the pip test above.
         assert_eq!(
             steps[0].env,
-            vec![("GOBIN".to_string(), "/tools/gopls/latest/bin".to_string())]
+            vec![(
+                "GOBIN".to_string(),
+                dir.join("bin").to_string_lossy().to_string()
+            )]
         );
     }
 

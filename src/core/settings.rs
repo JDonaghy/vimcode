@@ -5626,9 +5626,13 @@ mod tests {
         // itself; that alias was dropped in favor of the real-Vim meaning —
         // `:set nf=...` must go to `nrformats`, not toggle `nerdfonts`.
         let mut s = Settings::default();
+        let nerd_fonts_before = s.use_nerd_fonts();
         s.parse_set_option("nf=alpha").unwrap();
         assert_eq!(s.nrformats, vec!["alpha".to_string()]);
-        assert!(s.use_nerd_fonts()); // untouched
+        // Untouched: still unset, still resolving to the backend/OS default
+        // (which is `false` for the TUI on Windows).
+        assert!(s.use_nerd_fonts.is_none());
+        assert_eq!(s.use_nerd_fonts(), nerd_fonts_before);
     }
 
     #[test]
@@ -6288,14 +6292,19 @@ mod tests {
     // thread-local, so each test saves and restores the ambient value.
 
     #[test]
-    fn use_nerd_fonts_unset_is_true_on_gui_backend() {
+    fn use_nerd_fonts_unset_on_gui_backend_is_true_except_on_windows() {
         let prev = crate::icons::is_gui_backend();
         crate::icons::set_gui_backend(true);
         let s = Settings::default();
         assert!(s.use_nerd_fonts.is_none(), "must start unset");
-        assert!(
+        // GTK/macOS bundle and register the icon font, so they default on.
+        // Win-GUI deliberately keeps the conservative `false` until its
+        // DirectWrite path is confirmed to resolve the bundled font
+        // (`default_use_nerd_fonts`'s doc comment; vimcode#178, #161).
+        assert_eq!(
             s.use_nerd_fonts(),
-            "GUI bundles the icon font, so an unset setting must resolve true on every OS"
+            !cfg!(target_os = "windows"),
+            "an unset setting resolves true on GTK/macOS and false on Win-GUI"
         );
         crate::icons::set_gui_backend(prev);
     }

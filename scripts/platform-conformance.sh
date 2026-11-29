@@ -88,6 +88,7 @@
 #   macos  `uname` = Darwin                   cargo test --lib --no-default-features --features macos
 #   win    cargo-xwin on PATH                 cargo xwin test --target x86_64-pc-windows-msvc \
 #          + WSL interop (full tier)            --no-default-features --features win
+#                                               (inside `with_windows_test_env`, below)
 #          cargo-xwin on PATH, no interop     cargo xwin build --target x86_64-pc-windows-msvc \
 #          (check-only tier)                    --no-default-features --features win
 #
@@ -375,6 +376,69 @@ probe_lane() {
     esac
 }
 
+# --- win full tier: the Windows-side environment ------------------------
+
+# The win full tier's test binaries are Windows processes launched through
+# WSL interop, so the WSL side's environment reaches them only through
+# WSLENV, and the throwaway `HOME` the gate runs under (RELEASING.md 1.0)
+# isolates nothing: vimcode resolves its config from %APPDATA%, its state
+# from %LOCALAPPDATA% and the home dir from %USERPROFILE%. Without this
+# wrapper every Windows test reads -- and some write -- the real Windows
+# user's `%APPDATA%\vimcode`.
+#
+#   with_windows_test_env <command...>
+#
+# * points APPDATA / LOCALAPPDATA / USERPROFILE / TEMP / TMP at a fresh
+#   directory under the Windows user's own temp dir (a Windows-native path,
+#   so the test binaries are not doing their file I/O over 9P), exported
+#   through WSLENV with `/p` path translation, and removes exactly that
+#   directory afterwards;
+# * makes Git for Windows reachable: the git / project-search /
+#   source-control tests shell out to `git`, a Windows process cannot run
+#   the WSL side's /usr/bin/git, and a non-interactive ssh session's PATH
+#   usually carries no Windows directories at all;
+# * sets cargo's runner for the target to `env` unless one is configured.
+#   cargo-xwin defaults it to `wine`; under WSL interop the .exe runs
+#   natively.
+with_windows_test_env() {
+    local win_temp profile rc cmd_exe
+    cmd_exe="$(command -v cmd.exe 2>/dev/null || echo /mnt/c/Windows/System32/cmd.exe)"
+    win_temp="$(cd /mnt/c && "$cmd_exe" /c 'echo %TEMP%' 2>/dev/null </dev/null | tr -d '\r')"
+    if [ -z "$win_temp" ] || ! win_temp="$(wslpath -u "$win_temp" 2>/dev/null)" \
+        || [ ! -d "$win_temp" ]; then
+        echo "platform-conformance: cannot resolve the Windows %TEMP% through WSL interop" >&2
+        return 1
+    fi
+    profile="$(mktemp -d "$win_temp/vimcode-platconf.XXXXXX")" || return 1
+    mkdir -p "$profile/Roaming" "$profile/Local" "$profile/Temp"
+
+    if ! command -v git.exe >/dev/null 2>&1; then
+        local git_dir
+        for git_dir in "/mnt/c/Program Files/Git/cmd" "/mnt/c/Program Files (x86)/Git/cmd"; do
+            if [ -x "$git_dir/git.exe" ]; then
+                PATH="$PATH:$git_dir"
+                break
+            fi
+        done
+    fi
+    if ! command -v git.exe >/dev/null 2>&1; then
+        echo "platform-conformance: WARNING: Git for Windows not found; the" \
+             "git-backed tests will fail with 'program not found'" >&2
+    fi
+
+    (
+        export PATH
+        export APPDATA="$profile/Roaming" LOCALAPPDATA="$profile/Local" \
+               USERPROFILE="$profile" TEMP="$profile/Temp" TMP="$profile/Temp"
+        export WSLENV="${WSLENV:+$WSLENV:}APPDATA/p:LOCALAPPDATA/p:USERPROFILE/p:TEMP/p:TMP/p"
+        export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER="${CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER:-env}"
+        "$@"
+    )
+    rc=$?
+    rm -rf -- "$profile"
+    return "$rc"
+}
+
 # --- commands ------------------------------------------------------------
 
 command_for() {
@@ -403,7 +467,7 @@ command_for() {
         tui) printf '%s' "cargo test --no-default-features" ;;
         gtk) printf '%s' "cargo test" ;;
         macos) printf '%s' "cargo test --lib --no-default-features --features macos" ;;
-        win) printf '%s' "RUSTFLAGS=\"-C target-feature=+crt-static\" cargo xwin test --target x86_64-pc-windows-msvc --no-default-features --features win" ;;
+        win) printf '%s' "with_windows_test_env env RUSTFLAGS=\"-C target-feature=+crt-static\" cargo xwin test --target x86_64-pc-windows-msvc --no-default-features --features win" ;;
     esac
 }
 

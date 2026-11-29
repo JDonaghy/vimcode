@@ -142,7 +142,7 @@ fn build_script_reads_target_cfg_not_host_cfg() {
         "CARGO_CFG_TARGET_ENV",
         "CARGO_FEATURE_WIN",
         "comctl_v6_link_args",
-        "cargo:rustc-link-arg-bin=vimcode=",
+        "cargo:rustc-link-arg=",
     ] {
         assert!(
             body.contains(needle),

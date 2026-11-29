@@ -17690,6 +17690,10 @@ mod tests {
             let _ = std::fs::remove_dir_all(&tmp);
             std::fs::create_dir_all(&tmp).unwrap();
             std::fs::write(tmp.join("target.txt"), b"").unwrap();
+            // Spliced into the Lua source as a long-bracket string, and the
+            // basename match splits on either separator: on Windows the temp
+            // dir is `C:\Users\...`, which a quoted Lua string would read as
+            // escape sequences.
             let tmp_lua = tmp.display().to_string();
 
             let engine = engine_with_plugin(
@@ -17697,11 +17701,11 @@ mod tests {
                 &format!(
                     r#"
                     vimcode.command("ZqPick", function(_)
-                        vimcode.platform.show_open_dialog({{ initial_dir = "{tmp_lua}" }}, function(path)
+                        vimcode.platform.show_open_dialog({{ initial_dir = [==[{tmp_lua}]==] }}, function(path)
                             local b = vimcode.buffer.create({{ scratch = true, name = "ZQPICKED" }})
                             local name = "NIL"
                             if path then
-                                name = path:match("([^/]+)$") or path
+                                name = path:match("([^/\\]+)$") or path
                             end
                             vimcode.buffer.set_lines(b, 0, -1, {{ "ZQ_PICKED=" .. name }})
                             vimcode.window.set_buf(0, b)
