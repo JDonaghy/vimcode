@@ -78,7 +78,11 @@ fn corpus_path(name: &str) -> PathBuf {
 fn instantiate_transcript(name: &str, fixture_dir: &Path) -> PathBuf {
     let template = std::fs::read_to_string(corpus_path(name))
         .unwrap_or_else(|e| panic!("corpus transcript {name} should exist and be readable: {e}"));
-    let instantiated = template.replace("__FIXTURE_DIR__", &fixture_dir.to_string_lossy());
+    // The placeholder sits inside JSON string literals, so the path must be
+    // JSON-escaped: a Windows `C:\Users\...` spliced in raw is an invalid
+    // escape and the whole message fails to parse.
+    let fixture_dir_json = fixture_dir.to_string_lossy().replace('\\', "\\\\");
+    let instantiated = template.replace("__FIXTURE_DIR__", &fixture_dir_json);
     let out = std::env::temp_dir().join(format!(
         "vimcode-acp-contract-{name}-{}-{:?}.transcript",
         std::process::id(),

@@ -88,6 +88,7 @@
 #   macos  `uname` = Darwin                   cargo test --lib --no-default-features --features macos
 #   win    cargo-xwin on PATH                 cargo xwin test --target x86_64-pc-windows-msvc \
 #          + WSL interop (full tier)            --no-default-features --features win
+#                                               (inside `with_windows_test_env`, below)
 #          cargo-xwin on PATH, no interop     cargo xwin build --target x86_64-pc-windows-msvc \
 #          (check-only tier)                    --no-default-features --features win
 #
@@ -375,6 +376,104 @@ probe_lane() {
     esac
 }
 
+# --- win full tier: the Windows-side environment ------------------------
+
+# The win full tier's test binaries are Windows processes launched through
+# WSL interop, so the WSL side's environment reaches them only through
+# WSLENV, and the throwaway `HOME` the gate runs under (RELEASING.md 1.0)
+# isolates nothing: vimcode resolves its config from %APPDATA%, its state
+# from %LOCALAPPDATA% and the home dir from %USERPROFILE%. Without this
+# wrapper every Windows test reads -- and some write -- the real Windows
+# user's `%APPDATA%\vimcode`.
+#
+#   with_windows_test_env <command...>
+#
+# * points APPDATA / LOCALAPPDATA / USERPROFILE / TEMP / TMP at a fresh
+#   directory under the Windows user's own temp dir (a Windows-native path,
+#   so the test binaries are not doing their file I/O over 9P), exported
+#   through WSLENV with `/p` path translation, and removes exactly that
+#   directory afterwards;
+# * makes Git for Windows reachable: the git / project-search /
+#   source-control tests shell out to `git`, and a Windows process cannot
+#   run the WSL side's /usr/bin/git. A Windows process launched from a
+#   non-interactive ssh session gets the Windows default PATH, not a
+#   translation of the WSL one, so appending to the WSL PATH is not enough:
+#   cargo's runner for the target is a generated script that exports
+#   <Windows PATH>:<Git for Windows> through WSLENV as `Path/l` just for the
+#   test binary. The mixed-case name matters: Windows' own variable is
+#   `Path`, and exporting `PATH` adds a second, differently-cased entry to
+#   the Windows environment block. cmd.exe shows the right value, but Git
+#   for Windows' shell then cannot find `git-receive-pack`, so every push
+#   to a local remote fails.
+#   That runner also replaces cargo-xwin's default runner (`wine`); under
+#   WSL interop the .exe runs natively.
+# * lets Git for Windows use the checkout: cargo starts each test binary
+#   in the WSL checkout, which Windows sees as a `\\wsl.localhost\...` path
+#   owned by another user, so git refuses it as a "dubious ownership"
+#   repository (the extension git API tests then read nil). A
+#   `safe.directory=*` entry is injected through GIT_CONFIG_COUNT /
+#   GIT_CONFIG_KEY_0 / GIT_CONFIG_VALUE_0 for the test processes only; no
+#   git config file is touched.
+with_windows_test_env() {
+    local win_temp profile rc cmd_exe
+    cmd_exe="$(command -v cmd.exe 2>/dev/null || echo /mnt/c/Windows/System32/cmd.exe)"
+    win_temp="$(cd /mnt/c && "$cmd_exe" /c 'echo %TEMP%' 2>/dev/null </dev/null | tr -d '\r')"
+    if [ -z "$win_temp" ] || ! win_temp="$(wslpath -u "$win_temp" 2>/dev/null)" \
+        || [ ! -d "$win_temp" ]; then
+        echo "platform-conformance: cannot resolve the Windows %TEMP% through WSL interop" >&2
+        return 1
+    fi
+    profile="$(mktemp -d "$win_temp/vimcode-platconf.XXXXXX")" || return 1
+    mkdir -p "$profile/Roaming" "$profile/Local" "$profile/Temp"
+
+    # The Windows-side PATH, in WSL form, entry by entry.
+    local win_path wsl_form="" entry
+    win_path="$(cd /mnt/c && "$cmd_exe" /c 'echo %PATH%' 2>/dev/null </dev/null | tr -d '\r')"
+    local IFS=';'
+    for entry in $win_path; do
+        [ -n "$entry" ] || continue
+        entry="$(wslpath -u "$entry" 2>/dev/null)" || continue
+        wsl_form="${wsl_form:+$wsl_form:}$entry"
+    done
+    unset IFS
+
+    local git_dir="" candidate
+    for candidate in "/mnt/c/Program Files/Git/cmd" "/mnt/c/Program Files (x86)/Git/cmd"; do
+        if [ -x "$candidate/git.exe" ]; then
+            git_dir="$candidate"
+            break
+        fi
+    done
+    if [ -z "$git_dir" ]; then
+        echo "platform-conformance: WARNING: Git for Windows not found; the" \
+             "git-backed tests will fail with 'program not found'" >&2
+    fi
+
+    local runner="$profile/runner.sh"
+    {
+        echo '#!/usr/bin/env bash'
+        printf 'export Path=%q\n' "${wsl_form}${git_dir:+:$git_dir}"
+        echo 'export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="*"'
+        echo 'export WSLENV="${WSLENV:+$WSLENV:}Path/l:GIT_CONFIG_COUNT:GIT_CONFIG_KEY_0:GIT_CONFIG_VALUE_0"'
+        echo 'exec "$@"'
+    } >"$runner"
+    chmod +x "$runner"
+
+    (
+        export APPDATA="$profile/Roaming" LOCALAPPDATA="$profile/Local" \
+               USERPROFILE="$profile" TEMP="$profile/Temp" TMP="$profile/Temp"
+        export WSLENV="${WSLENV:+$WSLENV:}APPDATA/p:LOCALAPPDATA/p:USERPROFILE/p:TEMP/p:TMP/p"
+        export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER="$runner"
+        "$@"
+    )
+    rc=$?
+    # A child a test left running (with its cwd inside $profile) keeps
+    # Windows from deleting that directory; say so rather than fail.
+    rm -rf -- "$profile" 2>/dev/null \
+        || echo "platform-conformance: could not fully remove $profile (a test's child process still holds part of it)" >&2
+    return "$rc"
+}
+
 # --- commands ------------------------------------------------------------
 
 command_for() {
@@ -403,7 +502,7 @@ command_for() {
         tui) printf '%s' "cargo test --no-default-features" ;;
         gtk) printf '%s' "cargo test" ;;
         macos) printf '%s' "cargo test --lib --no-default-features --features macos" ;;
-        win) printf '%s' "RUSTFLAGS=\"-C target-feature=+crt-static\" cargo xwin test --target x86_64-pc-windows-msvc --no-default-features --features win" ;;
+        win) printf '%s' "with_windows_test_env env RUSTFLAGS=\"-C target-feature=+crt-static\" cargo xwin test --no-fail-fast --target x86_64-pc-windows-msvc --no-default-features --features win" ;;
     esac
 }
 

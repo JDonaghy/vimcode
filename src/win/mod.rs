@@ -918,23 +918,70 @@ mod win_driver_tests {
     // ── #1657: smoke-spec coordinate staleness, Win-GUI mirror ──────────
     //
     // This is the Win-GUI mirror of the GTK test. The two findings this can
-    // check — the File menu item's real left edge, and the Command Center
-    // search box coverage — are both reached through `WinDriver::find_bounds`.
-    // Only type-checked on this Linux worktree (`#[cfg_attr(target_os =
-    // "windows", test)]`) — see the module-top doc for why it cannot yet be
-    // *executed* on this host.
+    // check are the File menu item's real left edge and the Command Center
+    // search box coverage.
+    //
+    // Finding 1 goes through `MenuBarLayout::hit_test`, the call a real
+    // menu-row click is routed through, exactly as the GTK mirror does. The
+    // File label's painted ink is only a proxy for the hit region, and a
+    // fragile one: its left edge is `app-icon slot + item padding`, both
+    // derived from the UI font's metrics, so comparing `file.x` against
+    // `24 + file.width` leaves a margin of a pixel or two that DirectWrite's
+    // real metrics do not clear. The hit region clears x=24 by the whole
+    // app-icon slot.
     #[cfg_attr(target_os = "windows", test)]
     fn win_gui_smoke_spec_title_band_coordinates_are_stale_1657() {
-        let h = conformance_harness(plain_engine(), 1024, 768);
+        let (mut h, menu_row_rect) =
+            conformance_harness_with_menu_row_rect(plain_engine(), 1024, 768);
+        h.driver.render();
 
-        let file = h
-            .driver
-            .find_bounds("File")
-            .expect("the File menu label must paint");
+        let menu_row = menu_row_rect.get();
         assert!(
-            file.x > 24.0 + file.width,
-            "the smoke-spec's stale x=24 assumption must land in blank \
-             padding left of the real File label (got {file:?})"
+            menu_row.width > 0.0 && menu_row.height > 0.0,
+            "the menu row band must have painted a non-degenerate rect"
+        );
+        // Win-GUI's `titlebar_control_inset()` is the trait default (zero),
+        // so menu items start right after the app-icon slot.
+        let (_app_icon, items_rect) = crate::render::split_menu_row_for_app_icon(menu_row, 0.0);
+        let menu_bar = h.engine.borrow().app_menu.borrow().build_menu_bar();
+        let file_idx = menu_bar
+            .items
+            .iter()
+            .position(|i| i.label.replace('&', "") == "File")
+            .expect("the menu bar must carry a File item");
+        let mb_layout = {
+            use quadraui::DrawsPrimitives as _;
+            h.driver
+                .backend()
+                .layout_primitive(items_rect, &menu_bar)
+                .layout
+        };
+        let file = mb_layout
+            .visible_items
+            .iter()
+            .find(|vi| vi.item_idx == file_idx)
+            .expect("the File menu item must be visible in the laid-out bar")
+            .bounds;
+        let band_y = menu_row.y + menu_row.height / 2.0;
+        // Positive control, so a failure below means "x=24 is stale" and
+        // never "this hit-test resolves to nothing".
+        assert_eq!(
+            mb_layout.hit_test(file.x + file.width / 2.0, band_y),
+            quadraui::MenuBarHit::Item(file_idx),
+            "the File item's own centre must hit-test to File"
+        );
+        assert_ne!(
+            mb_layout.hit_test(24.0, band_y),
+            quadraui::MenuBarHit::Item(file_idx),
+            "the smoke-spec's stale x=24 assumption must NOT hit-test to the \
+             File menu item (which spans {}..{})",
+            file.x,
+            file.x + file.width
+        );
+        assert!(
+            24.0 < file.x,
+            "x=24 must fall left of the real File item's leading edge \
+             (got {file:?})"
         );
 
         let cc = h
@@ -1004,38 +1051,47 @@ mod win_driver_tests {
     // non-Windows implementation. Only type-checked on this Linux worktree.
     #[cfg_attr(target_os = "windows", test)]
     fn win_gui_blank_title_band_strip_is_caption_1661() {
-        let h = conformance_harness(plain_engine(), 1024, 768);
+        // Gated: this still reproduces on a real Windows host (every x
+        // across the title band at y=16 answers HTCLIENT, so the window has
+        // no draggable region). `known_bug_gate` fails the test
+        // once the fix lands, so the KNOWN_BUGS entry cannot go stale.
+        crate::harness::known_bug_gate(
+            "win_gui_blank_title_band_strip_is_caption_1661::win",
+            || {
+                let h = conformance_harness(plain_engine(), 1024, 768);
 
-        let cc = h
-            .engine
-            .borrow()
-            .command_center_layout
-            .borrow()
-            .clone()
-            .expect("the Command Center must paint on a window_chrome backend");
-        let back = cc
-            .back_bounds
-            .expect("the back-navigation arrow must have painted bounds");
+                let cc = h
+                    .engine
+                    .borrow()
+                    .command_center_layout
+                    .borrow()
+                    .clone()
+                    .expect("the Command Center must paint on a window_chrome backend");
+                let back = cc
+                    .back_bounds
+                    .expect("the back-navigation arrow must have painted bounds");
 
-        // A point inside the Command Center's own container, but strictly
-        // left of its leftmost painted widget — the exact blank padding this
-        // issue reports.
-        let probe_x = (cc.bounds.x + back.x) / 2.0;
-        assert!(
-            probe_x < back.x,
-            "fixture assumption: the Command Center must leave blank \
-             padding left of its back-navigation arrow (cc={cc:?}, \
-             back={back:?})"
-        );
+                // A point inside the Command Center's own container, but strictly
+                // left of its leftmost painted widget — the exact blank padding this
+                // issue reports.
+                let probe_x = (cc.bounds.x + back.x) / 2.0;
+                assert!(
+                    probe_x < back.x,
+                    "fixture assumption: the Command Center must leave blank \
+                     padding left of its back-navigation arrow (cc={cc:?}, \
+                     back={back:?})"
+                );
 
-        assert_eq!(
-            h.driver.backend().nc_hit_test(probe_x, 16.0),
-            Some(true),
-            "blank title-band padding at x={probe_x} (inside the Command \
-             Center's own container, left of its back arrow) must report \
-             HTCAPTION so the OS treats it as the window's drag handle; \
-             vimcode#1661 found this reporting HTCLIENT on real hardware \
-             instead"
+                assert_eq!(
+                    h.driver.backend().nc_hit_test(probe_x, 16.0),
+                    Some(true),
+                    "blank title-band padding at x={probe_x} (inside the Command \
+                     Center's own container, left of its back arrow) must report \
+                     HTCAPTION so the OS treats it as the window's drag handle; \
+                     vimcode#1661 found this reporting HTCLIENT on real hardware \
+                     instead"
+                );
+            },
         );
     }
 
@@ -1065,6 +1121,11 @@ mod win_driver_tests {
         engine
             .buffer_mut()
             .insert(0, "\nvimcodeprobelineforcolorschemerepaint\n");
+        // Put the cursor on the probe line so the blank row above it is
+        // plain editor background, not the cursor line (`cursorline` is on
+        // by default and paints `theme.cursorline_bg`, and the cursor cell
+        // itself sits at that row's column 0, right where the probe samples).
+        engine.view_mut().cursor.line = 1;
         engine.app_shell.show_panel(&quadraui::WidgetId::new(
             crate::core::engine::sidebar::PANEL_EXPLORER,
         ));
@@ -1104,9 +1165,13 @@ mod win_driver_tests {
             .driver
             .find_bounds("EXPLORER")
             .expect("the Explorer sidebar header must paint its panel title");
+        // Sampled a few rows below the header: the first rows carry the
+        // Explorer's selection highlights (`#1d7a6c`, then
+        // `sidebar_sel_bg_inactive`), both light-theme colours themselves,
+        // so the plain tree background starts below them.
         let tree_px = h.driver.pixel(
             header.x as u32 + 10,
-            (header.y + header.height + 20.0) as u32,
+            (header.y + header.height + 64.0) as u32,
         );
         assert_eq!(
             (tree_px.r, tree_px.g, tree_px.b),
@@ -1390,7 +1455,7 @@ mod win_driver_tests {
         h.driver.render();
 
         assert!(
-            !h.driver.screen_contains("Go to File"),
+            !h.driver.screen_contains("Find Files"),
             "precondition: the fuzzy-finder picker starts closed; painted \
              texts were {:?}",
             h.driver.painted_texts()
@@ -1408,7 +1473,7 @@ mod win_driver_tests {
              render::ACC_FUZZY_FINDER and open the Files picker"
         );
         assert!(
-            h.driver.screen_contains("Go to File"),
+            h.driver.screen_contains("Find Files"),
             "the fuzzy-finder picker must actually paint, not just set \
              engine state; painted texts were {:?}",
             h.driver.painted_texts()
@@ -1424,15 +1489,20 @@ mod win_driver_tests {
     // `handle`. `ShellContext` is reachable only from `ShellApp::handle`/
     // `on_shell_event_ctx` (quadraui 0.2.1), not from `setup`/`pre_render`,
     // so the accent is still unset on the very first painted frame — this
-    // test renders once to learn the activity bar's geometry, clicks the
-    // already-active Explorer row (a real `WinDriver` click, idempotent on
-    // engine state but routed through the same dispatch path as #1689's
-    // report) to exercise the accent-paint call, then re-renders before
-    // sampling pixels.
+    // test renders once to learn the activity bar's geometry, presses Escape
+    // (a real `WinDriver` key event, a no-op in Normal mode, routed through
+    // the same `App::handle` dispatch as #1689's report) to exercise the
+    // accent-paint call, then re-renders before sampling pixels.
     #[cfg_attr(target_os = "windows", test)]
     fn activity_bar_paints_active_accent_strip_on_the_open_panel_1689() {
         let mut engine = plain_engine();
         engine.settings.colorscheme = "vscode-dark".to_string();
+        // `explorer_visible_on_startup` defaults to false, so a fresh engine
+        // starts with the sidebar hidden. Open it through the real
+        // `Engine::toggle_sidebar`, as the macOS mirror does.
+        if !engine.app_shell.sidebar_visible() {
+            engine.toggle_sidebar();
+        }
         let (mut h, menu_row_rect) = conformance_harness_with_menu_row_rect(engine, 1400, 900);
         h.driver.render();
 
@@ -1468,11 +1538,12 @@ mod win_driver_tests {
         // Search: top_items[1] -> bar-local y in [row_h, 2*row_h).
         let search_mid_y = (ab_top + row_h + row_h / 2.0) as u32;
 
-        // Re-click the already-open Explorer row: a no-op for engine state,
-        // but a real dispatch through `WinDriver` -> `App::handle` /
-        // `on_shell_event_ctx`, which is what actually paints the accent
-        // (see this test's doc comment above).
-        h.driver.click(row_h / 2.0, explorer_mid_y as f32);
+        // Any real dispatch through `WinDriver` -> `App::handle` runs the
+        // accent-paint call (see this test's doc comment above). Escape in
+        // Normal mode changes nothing. Re-clicking the open Explorer row is
+        // not a no-op: like VS Code, clicking the active panel's icon closes
+        // the sidebar, which leaves no open panel to carry an accent.
+        h.driver.press_named(quadraui::NamedKey::Escape);
         h.driver.render();
 
         let active_px = h.driver.pixel(1, explorer_mid_y);

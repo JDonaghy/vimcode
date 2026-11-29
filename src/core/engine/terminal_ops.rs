@@ -2653,7 +2653,10 @@ mod tests {
     fn install_exit_code_path_sanitizes_key_and_avoids_collisions() {
         let lsp_path = install_exit_code_path("ext:bicep:lsp");
         let dap_path = install_exit_code_path("dap:bicep");
-        assert!(!lsp_path.display().to_string().contains(':'));
+        // Only the file name is derived from the key; the temp-dir prefix is
+        // the OS's own (`C:\...` on Windows, which legitimately has a `:`).
+        let file_name = lsp_path.file_name().unwrap().to_string_lossy();
+        assert!(!file_name.contains(':'), "{file_name}");
         assert_ne!(lsp_path, dap_path);
     }
 
@@ -2773,8 +2776,14 @@ mod tests {
     use super::{binary_on_path, Engine, InstallContext};
     use crate::core::extensions::{ExtensionManifest, LspConfig};
 
-    /// Create a fake `$HOME/.local/bin/<binary_name>` script and return
+    /// Create a fake `$HOME/.local/bin/<binary_name>` executable and return
     /// `(home_dir, binary_path)`. Caller is responsible for cleanup.
+    ///
+    /// On Unix it is a `#!/bin/sh` script that prints and exits. Windows
+    /// cannot spawn a shebang script, so there it is a copy of the system's
+    /// `hostname.exe` (also prints and exits) named `<binary_name>.exe`, which
+    /// `resolve_command`'s `.exe` probe finds the same way it finds a real
+    /// Windows language server.
     fn fake_home_with_local_bin_binary(tag: &str, binary_name: &str) -> (PathBuf, PathBuf) {
         let home = std::env::temp_dir().join(format!(
             "vimcode_test_home_{tag}_{}_{}",
@@ -2787,7 +2796,20 @@ mod tests {
         let local_bin = home.join(".local").join("bin");
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&local_bin).unwrap();
+        #[cfg(windows)]
+        let binary_path = {
+            let path = local_bin.join(format!("{binary_name}.exe"));
+            let system_root =
+                std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+            let hostname = PathBuf::from(system_root)
+                .join("System32")
+                .join("hostname.exe");
+            std::fs::copy(&hostname, &path).unwrap();
+            path
+        };
+        #[cfg(not(windows))]
         let binary_path = local_bin.join(binary_name);
+        #[cfg(not(windows))]
         std::fs::write(&binary_path, "#!/bin/sh\necho fake\n").unwrap();
         #[cfg(unix)]
         {

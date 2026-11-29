@@ -3119,7 +3119,13 @@ pub(crate) fn assert_text_metrics_backend_applies_metrics<B: quadraui::Backend>(
 /// category (unit/caps/feature/quadraui/product) and target child are
 /// recorded next to it, not just its issue number, per that issue's own
 /// gate-labelling requirement.
-pub(crate) const KNOWN_BUGS: &[&str] = &[];
+///
+/// The current entry: the Win-GUI title band answers HTCLIENT everywhere,
+/// so the window has no draggable region. Its test is a
+/// Windows-only `win_driver_tests` case, so the entry is exercised by the
+/// `dell64` win lane (`scripts/platform-conformance.sh --lane win`), not on
+/// Linux or macOS. Category: quadraui (`WinBackend`'s non-client hit zones).
+pub(crate) const KNOWN_BUGS: &[&str] = &["win_gui_blank_title_band_strip_is_caption_1661::win"];
 
 /// A regression guard, not a "list stays empty forever" rule: an empty
 /// list and a list with a genuine, still-open entry (see the doc above
@@ -3131,7 +3137,7 @@ pub(crate) const KNOWN_BUGS: &[&str] = &[];
 mod known_bugs_is_empty {
     #[test]
     fn known_bugs_has_the_expected_entries() {
-        let expected: &[&str] = &[];
+        let expected: &[&str] = &["win_gui_blank_title_band_strip_is_caption_1661::win"];
         assert_eq!(
             super::KNOWN_BUGS,
             expected,

@@ -4774,7 +4774,12 @@ impl Engine {
                         self.message = format!("Filter error: {}", stderr.trim());
                         return Some(EngineAction::None);
                     }
-                    stdout
+                    let line_ending = self
+                        .buffer_manager
+                        .get(self.active_buffer_id())
+                        .map(|s| s.line_ending)
+                        .unwrap_or(crate::core::buffer_manager::LineEnding::LF);
+                    filter_output_for_buffer(&stdout, line_ending)
                 }
                 Err(e) => {
                     self.message = format!("Filter error: {}", e);
@@ -4848,5 +4853,54 @@ impl Engine {
             return None;
         }
         Some((n - 1).min(last))
+    }
+}
+
+/// A filter command's stdout, re-ended to match the buffer it replaces.
+///
+/// Windows tools (`sort.exe`, anything run through `cmd /C`) end their
+/// output lines with `\r\n` even when fed `\n` lines; inserted verbatim
+/// into an LF buffer that leaves a stray `\r` on every filtered line. The
+/// buffer's own rope holds `\r\n` only for a CRLF buffer, so the output is
+/// normalised to LF and then converted to the buffer's line ending.
+fn filter_output_for_buffer(
+    stdout: &str,
+    line_ending: crate::core::buffer_manager::LineEnding,
+) -> String {
+    let lf = stdout.replace("\r\n", "\n");
+    match line_ending {
+        crate::core::buffer_manager::LineEnding::LF => lf,
+        crate::core::buffer_manager::LineEnding::Crlf => lf.replace('\n', "\r\n"),
+    }
+}
+
+#[cfg(test)]
+mod filter_output_tests {
+    use super::filter_output_for_buffer;
+    use crate::core::buffer_manager::LineEnding;
+
+    #[test]
+    fn crlf_output_into_an_lf_buffer_loses_the_carriage_returns() {
+        assert_eq!(
+            filter_output_for_buffer("apple\r\nbanana\r\n", LineEnding::LF),
+            "apple\nbanana\n"
+        );
+    }
+
+    #[test]
+    fn lf_output_into_a_crlf_buffer_gains_them() {
+        assert_eq!(
+            filter_output_for_buffer("apple\nbanana\n", LineEnding::Crlf),
+            "apple\r\nbanana\r\n"
+        );
+        assert_eq!(
+            filter_output_for_buffer("apple\r\nbanana\r\n", LineEnding::Crlf),
+            "apple\r\nbanana\r\n"
+        );
+    }
+
+    #[test]
+    fn lf_output_into_an_lf_buffer_is_unchanged() {
+        assert_eq!(filter_output_for_buffer("a\nb\n", LineEnding::LF), "a\nb\n");
     }
 }

@@ -74,6 +74,11 @@ dependencies = ["npm"]
         .arg(ext_name)
         .arg("--json")
         .env("HOME", &home)
+        // Windows resolves the config dir from %APPDATA%, not $HOME; point it
+        // at the same `.config` so `vimcode\extensions` is the fixture's.
+        .env("APPDATA", home.join(".config"))
+        .env("LOCALAPPDATA", home.join(".local").join("state"))
+        .env("USERPROFILE", &home)
         .env("VIMCODE_TEST_HOME_ISOLATED", "1")
         .env("PATH", "/usr/bin:/bin")
         .env(
@@ -146,6 +151,11 @@ display_name = "Unused"
         .arg("vc-test-totally-unknown-extension-1719")
         .arg("--json")
         .env("HOME", &home)
+        // Windows resolves the config dir from %APPDATA%, not $HOME; point it
+        // at the same `.config` so `vimcode\extensions` is the fixture's.
+        .env("APPDATA", home.join(".config"))
+        .env("LOCALAPPDATA", home.join(".local").join("state"))
+        .env("USERPROFILE", &home)
         .env("VIMCODE_TEST_HOME_ISOLATED", "1")
         .env("PATH", "/usr/bin:/bin")
         .env(
@@ -196,6 +206,11 @@ requires_vimcode = ">=9999.0.0"
         .arg(ext_name)
         .arg("--json")
         .env("HOME", &home)
+        // Windows resolves the config dir from %APPDATA%, not $HOME; point it
+        // at the same `.config` so `vimcode\extensions` is the fixture's.
+        .env("APPDATA", home.join(".config"))
+        .env("LOCALAPPDATA", home.join(".local").join("state"))
+        .env("USERPROFILE", &home)
         .env("VIMCODE_TEST_HOME_ISOLATED", "1")
         .env("PATH", "/usr/bin:/bin")
         .env(

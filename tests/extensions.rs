@@ -7259,6 +7259,8 @@ fn http_request_url_that_looks_like_a_curl_flag_is_never_parsed_as_one() {
     // being a single argv token (no shell is involved in `Command::arg`, so
     // an embedded space could never split into two argv entries anyway).
     let malicious_url = format!("-K{}", config_path.display());
+    // Spliced into the Lua source below as a long-bracket string: a Windows
+    // temp path's backslashes are invalid escapes in a quoted Lua string.
     let mut e = engine_with_plugin(
         "",
         "http_url_injection_1632",
@@ -7267,7 +7269,7 @@ fn http_request_url_that_looks_like_a_curl_flag_is_never_parsed_as_one() {
             _G.done = false
             vimcode.command("DoRequest", function(_)
                 vimcode.http.request({{
-                    method = "GET", url = "{malicious_url}", timeout_ms = 2000,
+                    method = "GET", url = [==[{malicious_url}]==], timeout_ms = 2000,
                 }}, function(resp)
                     _G.has_error = resp.error ~= nil and resp.error ~= ""
                     _G.done = true
