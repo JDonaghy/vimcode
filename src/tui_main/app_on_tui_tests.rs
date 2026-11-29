@@ -1924,6 +1924,115 @@ mod tests {
             );
         }
 
+        /// Moving the activity-bar keyboard cursor with `j`/`k` (or entering
+        /// the toolbar at all via Ctrl-W) painted no visual feedback -- only
+        /// mouse hover changed anything, which the backends drive
+        /// independently of keyboard state.
+        ///
+        /// Root cause: `quadraui::ShellView::build_activity_bar` sets
+        /// `ActivityItem::is_keyboard_selected` from its *own*
+        /// `activity_cursor`/`activity_cursor_visible` fields -- not from
+        /// `engine.app_shell`, the shadow copy `Engine::activity_bar_move_
+        /// down`/`_up`/`activity_bar_focus_in_at` actually mutate (via
+        /// `Engine::sync_activity_cursor_to_app_shell`). Nothing pushed that
+        /// state onto the runner's live `ShellView`, the same class of gap
+        /// `sync_runner_sidebar_visibility` exists for on the sidebar-
+        /// visibility side.
+        ///
+        /// **Verified RED against unfixed `develop`:** before
+        /// `render::sync_runner_activity_bar_keyboard_state` existed, the
+        /// runner's `ShellView::activity_cursor_visible` stayed `false` for
+        /// the whole test, so `search_style.bg` below painted the plain
+        /// chrome background and this assertion failed. Confirmed again
+        /// after adding the function but calling it only from `App::
+        /// run_post_key_epilogue`: still red, because `App::handle_key_
+        /// press`'s `FocusKeyRoute::ActivityBar` arm (the one `j`/`k`
+        /// actually dispatches through) returns before ever reaching that
+        /// epilogue — the fix needs its own call sites in both of that arm's
+        /// branches, not just the shared epilogue.
+        #[test]
+        fn activity_bar_keyboard_cursor_paints_selection_highlight_via_shell_app() {
+            use crate::core::engine::sidebar::{PANEL_EXPLORER, PANEL_SEARCH};
+
+            let mut engine = plain_engine();
+            let colorscheme = engine.settings.colorscheme.clone();
+            let explorer_idx = engine
+                .activity_bar_idx_for_item_id(PANEL_EXPLORER)
+                .expect("Explorer must have a keyboard (toolbar) index");
+            engine.activity_bar_focus_in_at(explorer_idx);
+            let mut h = harness(engine);
+            let driver = &mut h.driver;
+
+            let zone_bounds = |driver: &quadraui::tui::testing::TuiDriver<_>, id: &str| {
+                driver
+                    .inventory()
+                    .zones()
+                    .iter()
+                    .find(|z| z.id.as_str() == id)
+                    .map(|z| z.bounds)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{id} icon must register a chrome zone; screen:\n{}",
+                            driver.screen()
+                        )
+                    })
+            };
+
+            let theme = crate::render::Theme::from_name(&colorscheme);
+            let expected_bg = quadraui::tui::ratatui_color(theme.cursor);
+
+            // Precondition only: the runner's `ShellView` never learns about
+            // `engine.activity_bar_focus_in_at`'s pre-set state above until a
+            // real `UiEvent` dispatches through `App::run_post_key_epilogue`
+            // — the same "until a real click/event lands" construction-time
+            // gap `App::paint_active_accent`'s own doc already lives with.
+            // So the highlight is *not* expected yet on this very first
+            // frame; the `j` dispatch below is what exercises the fix.
+            let explorer_bounds = zone_bounds(driver, PANEL_EXPLORER);
+            let baseline_explorer = driver
+                .style_at(explorer_bounds.x as u16, explorer_bounds.y as u16)
+                .expect("Explorer icon cell must paint a style");
+            assert_ne!(
+                baseline_explorer.bg,
+                expected_bg,
+                "precondition: before any real `UiEvent` dispatches, the \
+                 runner's `ShellView` must not yet show the highlight; \
+                 screen:\n{}",
+                driver.screen()
+            );
+
+            driver.dispatch(quadraui::UiEvent::KeyPressed {
+                key: quadraui::Key::Char('j'),
+                modifiers: quadraui::Modifiers::default(),
+                repeat: false,
+            });
+
+            let search_bounds = zone_bounds(driver, PANEL_SEARCH);
+            let search_style = driver
+                .style_at(search_bounds.x as u16, search_bounds.y as u16)
+                .expect("Search icon cell must paint a style");
+            assert_eq!(
+                search_style.bg,
+                expected_bg,
+                "moving the toolbar cursor to Search with `j` must paint \
+                 Search's row with the keyboard-selection highlight \
+                 (ActivityBar::selection_bg, theme.cursor); screen:\n{}",
+                driver.screen()
+            );
+
+            let explorer_bounds = zone_bounds(driver, PANEL_EXPLORER);
+            let explorer_style = driver
+                .style_at(explorer_bounds.x as u16, explorer_bounds.y as u16)
+                .expect("Explorer icon cell must paint a style");
+            assert_ne!(
+                explorer_style.bg,
+                expected_bg,
+                "Explorer is no longer under the toolbar cursor, so its row \
+                 must not keep the keyboard-selection highlight; screen:\n{}",
+                driver.screen()
+            );
+        }
+
         /// `tests/smoke-spec/tui.yaml`'s header comment claimed the real-terminal
         /// activity-bar row order is Explorer/Search/Debug/Source-Control/Extensions/
         /// AI/Board. The *actual* order — `sidebar::FIXED_ACTIVITY_PANEL_IDS`,

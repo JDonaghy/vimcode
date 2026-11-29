@@ -766,6 +766,13 @@ impl App {
             // The toolbar is a stop in the same Ctrl-W window-navigation
             // chain as sidebar panels and editor windows, so the chord is
             // checked before falling back to the toolbar's own key table.
+            //
+            // Both arms below return before reaching `run_post_key_epilogue`
+            // (further down this function), which is where every other
+            // activity-bar-state change gets its runner-sync call — so each
+            // arm needs its own call to keep the toolbar's keyboard-cursor
+            // highlight live for every `j`/`k`/chord hop, not just the ones
+            // that happen to fall through to the shared epilogue.
             if render::route_sidebar_chord_key(
                 &mut self.engine.borrow_mut(),
                 &key_name,
@@ -774,10 +781,12 @@ impl App {
             )
             .is_some()
             {
+                render::sync_runner_activity_bar_keyboard_state(&self.engine.borrow(), ctx);
                 self.draw_needed.set(true);
                 return;
             }
             self.handle_activity_bar_key(&key_name, ctrl);
+            render::sync_runner_activity_bar_keyboard_state(&self.engine.borrow(), ctx);
             self.draw_needed.set(true);
             return;
         }
@@ -1150,6 +1159,12 @@ impl App {
         // to report through — so this just reconciles the two copies
         // unconditionally, the same way TUI's `on_shell_event` tail does.
         self.sync_runner_sidebar_visibility(ctx);
+        // Same reasoning, for the activity-bar keyboard-cursor highlight:
+        // every `j`/`k`/Ctrl-W hop above mutates `engine.activity_bar_focused`/
+        // `activity_bar_selected` (the shadow), never the runner's own
+        // `ShellView`, which is what `render` actually paints the highlight
+        // from. See `render::sync_runner_activity_bar_keyboard_state`'s doc.
+        render::sync_runner_activity_bar_keyboard_state(&self.engine.borrow(), ctx);
 
         // If a yank just happened, arm a 200 ms deadline; `tick_dispatch` polls it
         // and clears the highlight once it elapses — mirrors TUI's behavior.

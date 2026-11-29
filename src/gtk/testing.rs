@@ -3841,6 +3841,91 @@ mod tests {
         );
     }
 
+    /// GTK twin of `tui_main::app_on_tui_tests::tests::activity_bar::
+    /// activity_bar_keyboard_cursor_paints_selection_highlight_via_shell_app`
+    /// — see that test's doc for the root cause
+    /// (`quadraui::ShellView::build_activity_bar` paints
+    /// `ActivityItem::is_keyboard_selected` from the runner's own
+    /// `activity_cursor`/`activity_cursor_visible`, which nothing pushed
+    /// there) and the fix (`render::sync_runner_activity_bar_keyboard_state`).
+    ///
+    /// **Verified RED against unfixed `develop`:** before that function
+    /// existed and was called from `App::handle_key_press`'s
+    /// `FocusKeyRoute::ActivityBar` arm, `search_px` below sampled the plain
+    /// chrome background, identical to `baseline`.
+    #[test]
+    fn activity_bar_keyboard_cursor_paints_selection_highlight_via_gtk_driver() {
+        use crate::core::engine::sidebar::{PANEL_EXPLORER, PANEL_SEARCH};
+        use quadraui::testing::ConformanceDriver;
+
+        let mut engine = Engine::new();
+        engine.settings.use_nerd_fonts = Some(false);
+        let colorscheme = engine.settings.colorscheme.clone();
+        engine
+            .app_shell
+            .show_panel(&quadraui::WidgetId::new(PANEL_EXPLORER));
+        let explorer_idx = engine
+            .activity_bar_idx_for_item_id(PANEL_EXPLORER)
+            .expect("Explorer must have a keyboard (toolbar) index");
+        engine.activity_bar_focus_in_at(explorer_idx);
+        let mut h = harness(engine, 1400, 900);
+
+        let theme = crate::render::Theme::from_name(&colorscheme);
+        let expected_bg = (theme.cursor.r, theme.cursor.g, theme.cursor.b);
+
+        let zone_bounds = |h: &Harness<_>, id: &str| {
+            h.driver
+                .inventory()
+                .zones()
+                .iter()
+                .find(|z| z.id.as_str() == id)
+                .map(|z| z.bounds)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{id} icon must register a chrome zone; painted: {:?}",
+                        h.driver.painted_texts()
+                    )
+                })
+        };
+        // Inset from the zone's left edge, not its center: the glyph itself
+        // paints at the center, and sampling it would read the icon's own
+        // foreground colour instead of the row's background fill.
+        let sample = |h: &mut Harness<_>, bounds: quadraui::Rect| {
+            h.driver.pixel(
+                (bounds.x + 2.0) as i32,
+                (bounds.y + bounds.height / 2.0) as i32,
+            )
+        };
+
+        let explorer_bounds = zone_bounds(&h, PANEL_EXPLORER);
+        let baseline = sample(&mut h, explorer_bounds);
+        assert_ne!(
+            baseline, expected_bg,
+            "precondition: before any real `UiEvent` dispatches, the \
+             runner's `ShellView` must not yet show the highlight"
+        );
+
+        h.driver.type_char('j');
+        h.driver.render();
+
+        let search_bounds = zone_bounds(&h, PANEL_SEARCH);
+        let search_px = sample(&mut h, search_bounds);
+        assert_eq!(
+            search_px, expected_bg,
+            "moving the toolbar cursor to Search with `j` must paint \
+             Search's row with the keyboard-selection highlight \
+             (ActivityBar::selection_bg, theme.cursor)"
+        );
+
+        let explorer_bounds = zone_bounds(&h, PANEL_EXPLORER);
+        let explorer_px = sample(&mut h, explorer_bounds);
+        assert_ne!(
+            explorer_px, expected_bg,
+            "Explorer is no longer under the toolbar cursor, so its row \
+             must not keep the keyboard-selection highlight"
+        );
+    }
+
     /// A double-click on an activity-bar icon that is *already active* must
     /// re-show the sidebar if it was hidden by the first click. Dispatches
     /// the raw `UiEvent`s directly (`h.driver.click` then `h.driver.dispatch`

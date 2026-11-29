@@ -1118,6 +1118,11 @@ impl quadraui::ShellApp for App {
             }
         }
         self.sync_runner_sidebar_visibility(ctx);
+        // A mouse click (`ItemClicked`/activation) can flip
+        // `engine.activity_bar_focused` off (`Engine::activity_bar_activate`)
+        // without going through `App::run_post_key_epilogue` at all, so this
+        // path needs the same keyboard-highlight sync that rung does.
+        render::sync_runner_activity_bar_keyboard_state(&self.engine.borrow(), ctx);
         // `ShellAdapter::handle` consumes `PanelChanged`/`SidebarHidden` for
         // top-row panels and never calls `Self::handle`. This call ensures
         // `render::sync_menu_bar_title_row` runs on every path, so any future

@@ -14,6 +14,12 @@ no matching section fails the release job before anything is published (see
 `scripts/release_notes.py`).
 
 ## [Unreleased]
+### Fixed
+- Activity-bar toolbar: moving the keyboard cursor with `j`/`k`, or entering
+  the toolbar at all via `Ctrl-W`, now paints a visible selection highlight
+  on the focused icon, matching mouse hover. Previously nothing pushed the
+  keyboard cursor/focus state onto the runner's live shell, so the toolbar
+  was keyboard-navigable but gave no visual feedback while doing so.
 
 ## [0.16.0] - 2026-11-28
 ### Added
