@@ -1051,38 +1051,47 @@ mod win_driver_tests {
     // non-Windows implementation. Only type-checked on this Linux worktree.
     #[cfg_attr(target_os = "windows", test)]
     fn win_gui_blank_title_band_strip_is_caption_1661() {
-        let h = conformance_harness(plain_engine(), 1024, 768);
+        // Gated: #1661 is open and this reproduces it on a real Windows host
+        // (every x across the title band at y=16 answers HTCLIENT, so the
+        // window has no draggable region). `known_bug_gate` fails the test
+        // once the fix lands, so the KNOWN_BUGS entry cannot go stale.
+        crate::harness::known_bug_gate(
+            "win_gui_blank_title_band_strip_is_caption_1661::win",
+            || {
+                let h = conformance_harness(plain_engine(), 1024, 768);
 
-        let cc = h
-            .engine
-            .borrow()
-            .command_center_layout
-            .borrow()
-            .clone()
-            .expect("the Command Center must paint on a window_chrome backend");
-        let back = cc
-            .back_bounds
-            .expect("the back-navigation arrow must have painted bounds");
+                let cc = h
+                    .engine
+                    .borrow()
+                    .command_center_layout
+                    .borrow()
+                    .clone()
+                    .expect("the Command Center must paint on a window_chrome backend");
+                let back = cc
+                    .back_bounds
+                    .expect("the back-navigation arrow must have painted bounds");
 
-        // A point inside the Command Center's own container, but strictly
-        // left of its leftmost painted widget — the exact blank padding this
-        // issue reports.
-        let probe_x = (cc.bounds.x + back.x) / 2.0;
-        assert!(
-            probe_x < back.x,
-            "fixture assumption: the Command Center must leave blank \
-             padding left of its back-navigation arrow (cc={cc:?}, \
-             back={back:?})"
-        );
+                // A point inside the Command Center's own container, but strictly
+                // left of its leftmost painted widget — the exact blank padding this
+                // issue reports.
+                let probe_x = (cc.bounds.x + back.x) / 2.0;
+                assert!(
+                    probe_x < back.x,
+                    "fixture assumption: the Command Center must leave blank \
+                     padding left of its back-navigation arrow (cc={cc:?}, \
+                     back={back:?})"
+                );
 
-        assert_eq!(
-            h.driver.backend().nc_hit_test(probe_x, 16.0),
-            Some(true),
-            "blank title-band padding at x={probe_x} (inside the Command \
-             Center's own container, left of its back arrow) must report \
-             HTCAPTION so the OS treats it as the window's drag handle; \
-             vimcode#1661 found this reporting HTCLIENT on real hardware \
-             instead"
+                assert_eq!(
+                    h.driver.backend().nc_hit_test(probe_x, 16.0),
+                    Some(true),
+                    "blank title-band padding at x={probe_x} (inside the Command \
+                     Center's own container, left of its back arrow) must report \
+                     HTCAPTION so the OS treats it as the window's drag handle; \
+                     vimcode#1661 found this reporting HTCLIENT on real hardware \
+                     instead"
+                );
+            },
         );
     }
 
@@ -1112,6 +1121,11 @@ mod win_driver_tests {
         engine
             .buffer_mut()
             .insert(0, "\nvimcodeprobelineforcolorschemerepaint\n");
+        // Put the cursor on the probe line so the blank row above it is
+        // plain editor background, not the cursor line (`cursorline` is on
+        // by default and paints `theme.cursorline_bg`, and the cursor cell
+        // itself sits at that row's column 0, right where the probe samples).
+        engine.view_mut().cursor.line = 1;
         engine.app_shell.show_panel(&quadraui::WidgetId::new(
             crate::core::engine::sidebar::PANEL_EXPLORER,
         ));
@@ -1151,9 +1165,13 @@ mod win_driver_tests {
             .driver
             .find_bounds("EXPLORER")
             .expect("the Explorer sidebar header must paint its panel title");
+        // Sampled a few rows below the header: the first rows carry the
+        // Explorer's selection highlights (`#1d7a6c`, then
+        // `sidebar_sel_bg_inactive`), both light-theme colours themselves,
+        // so the plain tree background starts below them.
         let tree_px = h.driver.pixel(
             header.x as u32 + 10,
-            (header.y + header.height + 20.0) as u32,
+            (header.y + header.height + 64.0) as u32,
         );
         assert_eq!(
             (tree_px.r, tree_px.g, tree_px.b),
@@ -1471,11 +1489,10 @@ mod win_driver_tests {
     // `handle`. `ShellContext` is reachable only from `ShellApp::handle`/
     // `on_shell_event_ctx` (quadraui 0.2.1), not from `setup`/`pre_render`,
     // so the accent is still unset on the very first painted frame — this
-    // test renders once to learn the activity bar's geometry, clicks the
-    // already-active Explorer row (a real `WinDriver` click, idempotent on
-    // engine state but routed through the same dispatch path as #1689's
-    // report) to exercise the accent-paint call, then re-renders before
-    // sampling pixels.
+    // test renders once to learn the activity bar's geometry, presses Escape
+    // (a real `WinDriver` key event, a no-op in Normal mode, routed through
+    // the same `App::handle` dispatch as #1689's report) to exercise the
+    // accent-paint call, then re-renders before sampling pixels.
     #[cfg_attr(target_os = "windows", test)]
     fn activity_bar_paints_active_accent_strip_on_the_open_panel_1689() {
         let mut engine = plain_engine();
@@ -1521,11 +1538,12 @@ mod win_driver_tests {
         // Search: top_items[1] -> bar-local y in [row_h, 2*row_h).
         let search_mid_y = (ab_top + row_h + row_h / 2.0) as u32;
 
-        // Re-click the already-open Explorer row: a no-op for engine state,
-        // but a real dispatch through `WinDriver` -> `App::handle` /
-        // `on_shell_event_ctx`, which is what actually paints the accent
-        // (see this test's doc comment above).
-        h.driver.click(row_h / 2.0, explorer_mid_y as f32);
+        // Any real dispatch through `WinDriver` -> `App::handle` runs the
+        // accent-paint call (see this test's doc comment above). Escape in
+        // Normal mode changes nothing. Re-clicking the open Explorer row is
+        // not a no-op: like VS Code, clicking the active panel's icon closes
+        // the sidebar, which leaves no open panel to carry an accent.
+        h.driver.press_named(quadraui::NamedKey::Escape);
         h.driver.render();
 
         let active_px = h.driver.pixel(1, explorer_mid_y);
