@@ -62,6 +62,92 @@ steps:
     text: "NORMAL"
     ms: 5000
 
+  # vimcode#1803/#1970: the activity-bar toolbar is a stop in the Ctrl-W
+  # window-navigation chain. This is a real-input regression check, not a
+  # duplicate of `panel_toolbar_round_trip_uses_the_active_panel_not_the_
+  # toolbar_cursor` (src/harness.rs): that proof drives the engine through
+  # a synthetic `ConformanceDriver`, which cannot see a bug living in the
+  # real terminal-input-parsing or real quadraui-widget-event path (the same
+  # class of gap #1970 itself was). The quadraui Widget Contract migration
+  # (49d5a53d, replacing `AppShell`/`SidebarSystem` with `ShellView`/
+  # `Sidebar`) touched exactly this code without this scenario running
+  # against it anywhere in CI — `tui.yaml`'s own `ctrl-w-nav-1970` section
+  # only exercises toolbar-cursor-then-Enter (activation), never the
+  # Ctrl-W-l/Right "return to the panel that was active" hop, and `tui.yaml`
+  # itself is fleet-only (see this file's own header), not part of any
+  # GitHub Actions lane. This section closes that gap.
+  #
+  # Click Search (row 2, col 1 — hamburger=0, Explorer=1, Search=2 in
+  # `FIXED_ACTIVITY_PANEL_IDS`) and type into its query box, mirroring the
+  # synthetic proof's own technique: the query box's text is the only
+  # reliable way to observe *which* panel keyboard focus actually landed in
+  # over a real PTY, short of asserting on internal engine state.
+  - type: click
+    id: ctrl-w-nav-click-search
+    row: 2
+    col: 1
+  - type: expect_within
+    id: ctrl-w-nav-search-active
+    text: "SEARCH"
+    ms: 5000
+  - type: wait_idle
+    id: ctrl-w-nav-settle-after-click
+    ms: 300
+    timeout_ms: 2000
+
+  - type: type_text
+    id: ctrl-w-nav-type-zz
+    text: "zz"
+  - type: expect_within
+    id: ctrl-w-nav-zz-visible
+    text: "zz"
+    ms: 2000
+
+  # Panel -> toolbar (the `Left` arrow, not `h` -- #1803's own history notes
+  # a driver-only proof using `h` missed a real-input bug the arrow form
+  # hit), then move the toolbar's own cursor off the Search row with `j`
+  # *without* activating anything, then toolbar -> panel with `Right`. The
+  # return must land back on Search -- the panel that was active when the
+  # toolbar was entered -- never the row the toolbar cursor ends up on, and
+  # must never collapse the sidebar.
+  - type: key
+    id: ctrl-w-nav-arm-1
+    key: 'ctrl+w'
+  - type: key
+    id: ctrl-w-nav-to-toolbar
+    key: 'left'
+  - type: key
+    id: ctrl-w-nav-move-cursor-off-search
+    key: 'j'
+  - type: key
+    id: ctrl-w-nav-arm-2
+    key: 'ctrl+w'
+  - type: key
+    id: ctrl-w-nav-to-panel
+    key: 'right'
+
+  - type: type_text
+    id: ctrl-w-nav-type-y
+    text: "y"
+  - type: expect_within
+    id: ctrl-w-nav-zzy-visible
+    text: "zzy"
+    ms: 2000
+
+  # Hand focus back to the editor (Search panel -> editor, the chain's own
+  # next hop) so the quit sequence below reaches `Engine::handle_key`'s
+  # command-line path rather than typing `:q!` into the Search query box.
+  - type: key
+    id: ctrl-w-nav-arm-3
+    key: 'ctrl+w'
+  - type: key
+    id: ctrl-w-nav-to-editor
+    key: 'right'
+  - type: expect_within
+    id: ctrl-w-nav-editor-focused
+    text: "NORMAL"
+    ms: 2000
+
   - type: key
     id: colon
     key: ':'
