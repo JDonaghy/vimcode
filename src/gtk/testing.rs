@@ -4004,6 +4004,73 @@ mod tests {
         );
     }
 
+    /// GTK twin of `tui_main::app_on_tui_tests::tests::sidebar_panels::
+    /// sc_panel_selects_first_row_on_initial_focus_via_shell_app` -- see
+    /// that test's doc for the root cause
+    /// (`SidebarAction::HeaderActivated` activates a section with no row
+    /// selected) and the fix (`populate_sc_sidebar_system` now pre-selects
+    /// the first row of the first non-empty section on initial focus).
+    ///
+    /// **Verified RED against unfixed `develop`:** `file1_px`/`file2_px`
+    /// below painted identically before the fix -- neither row showed any
+    /// selection until a follow-up `j`/`k`.
+    #[test]
+    fn sc_panel_selects_first_row_on_initial_focus_via_gtk_driver() {
+        use crate::harness::{RoleClick, UiRole};
+
+        let dir = std::env::temp_dir().join(format!(
+            "vc_sc_initial_focus_gtk_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("file1.txt"), "a\n").unwrap();
+        std::fs::write(dir.join("file2.txt"), "b\n").unwrap();
+        let run_git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+        };
+        run_git(&["init"]);
+
+        let mut engine = Engine::new();
+        engine.settings.use_nerd_fonts = Some(false);
+        engine.cwd = dir.clone();
+        engine.sc_refresh();
+        let mut h = harness(engine, 1400, 900);
+
+        h.driver.click_role(UiRole::SourceControl);
+        assert!(
+            h.driver.screen_contains("file1.txt") && h.driver.screen_contains("file2.txt"),
+            "precondition: both untracked files must be listed; painted: {:?}",
+            h.driver.painted_texts()
+        );
+
+        let (x1, y1) = h
+            .driver
+            .find("file1.txt")
+            .expect("file1.txt must paint in the Source Control panel");
+        let file1_px = h.driver.pixel(x1 as i32, y1 as i32);
+
+        let (x2, y2) = h
+            .driver
+            .find("file2.txt")
+            .expect("file2.txt must paint in the Source Control panel");
+        let file2_px = h.driver.pixel(x2 as i32, y2 as i32);
+
+        assert_ne!(
+            file1_px, file2_px,
+            "the first file in display order must paint selected the \
+             moment the panel gains keyboard focus (differently from the \
+             unselected second file), with no `j`/`k` needed first"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A double-click on an activity-bar icon that is *already active* must
     /// re-show the sidebar if it was hidden by the first click. Dispatches
     /// the raw `UiEvent`s directly (`h.driver.click` then `h.driver.dispatch`

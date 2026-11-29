@@ -107,7 +107,8 @@ pub fn populate_sc_sidebar_system(engine: &Engine, theme: &Theme) {
     let mut host = engine.sc_sidebar.borrow_mut();
     let sidebar = &mut host.sidebar;
     sidebar.has_focus = engine.sc_has_focus;
-    if engine.sc_has_focus && sidebar.active_section.is_none() {
+    let just_focused = engine.sc_has_focus && sidebar.active_section.is_none();
+    if just_focused {
         // Never land on the (possibly hidden) Merge Changes section by
         // default — its actions resolve conflicts.
         sidebar.active_section = Some(SC_SECTION_STAGED);
@@ -128,11 +129,40 @@ pub fn populate_sc_sidebar_system(engine: &Engine, theme: &Theme) {
     sidebar.sections[SC_SECTION_MERGE].visible = show_merge;
     sidebar.sections[SC_SECTION_WORKTREES].visible = show_worktrees;
 
+    // Captured before the `set_rows` calls below move each `Vec<TreeRow>`.
+    let section_is_empty = [
+        (SC_SECTION_STAGED, staged.is_empty()),
+        (SC_SECTION_CHANGES, unstaged.is_empty()),
+        (SC_SECTION_MERGE, !show_merge || merge.is_empty()),
+        (
+            SC_SECTION_WORKTREES,
+            !show_worktrees || engine.sc_worktrees.is_empty(),
+        ),
+        (SC_SECTION_LOG, engine.sc_log.is_empty()),
+    ];
+
     sidebar.set_rows(SC_SECTION_MERGE, merge_rows);
     sidebar.set_rows(SC_SECTION_STAGED, staged_rows);
     sidebar.set_rows(SC_SECTION_CHANGES, unstaged_rows);
     sidebar.set_rows(SC_SECTION_WORKTREES, worktree_rows);
     sidebar.set_rows(SC_SECTION_LOG, log_rows);
+
+    // `active_section` becoming `Some` only marks the *section* active —
+    // `SidebarAction::HeaderActivated`'s own doc: "the section becomes the
+    // active one, with no row selected." Without an explicit initial
+    // selection here, the very first keyboard focus into this panel paints
+    // no visible highlight anywhere until the user's first `j`/`k` —
+    // unlike Explorer, whose remembered tree selection already defaults to
+    // a row. Pick the first non-empty section in display order so there
+    // is always something visible to land on.
+    if just_focused {
+        if let Some((section, _)) = section_is_empty.iter().find(|(_, empty)| !empty) {
+            sidebar.active_section = Some(*section);
+            if let Some(tree) = sidebar.tree_mut(*section) {
+                tree.selected_path = Some(vec![0]);
+            }
+        }
+    }
 }
 
 /// Populate the Search panel's `Sidebar` with current form + tree

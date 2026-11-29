@@ -20,6 +20,11 @@ no matching section fails the release job before anything is published (see
   on the focused icon, matching mouse hover. Previously nothing pushed the
   keyboard cursor/focus state onto the runner's live shell, so the toolbar
   was keyboard-navigable but gave no visual feedback while doing so.
+- Source Control panel: the first file/section row now highlights the
+  moment the panel gains keyboard focus, instead of needing a `j`/`k`
+  first. Activating a section marks it active but selects no row, so
+  without an explicit initial selection the panel looked unfocused until
+  the first navigation key.
 
 ## [0.16.0] - 2026-11-28
 ### Added

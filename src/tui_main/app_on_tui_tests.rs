@@ -2583,6 +2583,95 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
         }
 
+        /// The Source Control panel's file-list rows never painted a
+        /// selection highlight the moment the panel gained keyboard focus
+        /// -- only mouse hover changed anything, and a `j`/`k` was needed
+        /// before any row visibly lit up.
+        ///
+        /// Root cause: `populate_sc_sidebar_system` set `sidebar.
+        /// active_section = Some(..)` on first focus, but
+        /// `SidebarAction::HeaderActivated`'s own doc is explicit that
+        /// activating a section selects no row -- so the underlying
+        /// `TreeView::selected_path` stayed `None` until the first
+        /// navigation key issued a real `RowSelected`. Explorer never hits
+        /// this because its own tree's selection is a persistent, already-
+        /// set field by the time focus lands on it.
+        ///
+        /// **Verified RED against unfixed `develop`:** before `populate_
+        /// sc_sidebar_system` pre-selected the first row of the first
+        /// non-empty section on that same first-focus transition,
+        /// `file1_style.bg` below painted the plain chrome background,
+        /// identical to `file2_style.bg`.
+        #[test]
+        fn sc_panel_selects_first_row_on_initial_focus_via_shell_app() {
+            use crate::harness::{RoleClick, UiRole};
+
+            let dir = std::env::temp_dir().join(format!(
+                "vc_sc_initial_focus_{}_{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("file1.txt"), "a\n").unwrap();
+            std::fs::write(dir.join("file2.txt"), "b\n").unwrap();
+            let run_git = |args: &[&str]| {
+                std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(&dir)
+                    .output()
+                    .unwrap();
+            };
+            run_git(&["init"]);
+
+            let mut engine = plain_engine();
+            engine.cwd = dir.clone();
+            engine.sc_refresh();
+            let mut h = harness(engine);
+            let driver = &mut h.driver;
+
+            driver.click_role(UiRole::SourceControl);
+            assert!(
+                driver.screen_has("file1.txt") && driver.screen_has("file2.txt"),
+                "precondition: both untracked files must be listed; screen:\n{}",
+                driver.screen()
+            );
+
+            let (x1, y1) = driver
+                .find("file1.txt")
+                .expect("file1.txt must paint in the Source Control panel");
+            let file1_bg = driver
+                .style_at(x1 as u16, y1 as u16)
+                .expect("file1.txt's row must paint a styled cell")
+                .bg;
+
+            let (x2, y2) = driver
+                .find("file2.txt")
+                .expect("file2.txt must paint in the Source Control panel");
+            let file2_bg = driver
+                .style_at(x2 as u16, y2 as u16)
+                .expect("file2.txt's row must paint a styled cell")
+                .bg;
+
+            // Not an exact-colour match against a named theme token: the
+            // selected row's painted background is quadraui's own
+            // focused-selection blend over the base row colour, an opaque
+            // rendering detail rather than a flat theme field. The
+            // behaviour under test is which row is selected, so compare
+            // the two rows against each other instead.
+            assert_ne!(
+                file1_bg,
+                file2_bg,
+                "the first file in display order must paint selected the \
+                 moment the panel gains keyboard focus (differently from \
+                 the unselected second file), with no `j`/`k` needed \
+                 first; screen:\n{}",
+                driver.screen()
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
         /// The sidebar header row (the `" EXPLORER "` strip above the
         /// tree, painted by quadraui's `ShellView::render`) must come from
         /// vimcode's own theme, not quadraui's hard-coded literal.
