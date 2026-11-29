@@ -19,7 +19,7 @@ Like Neovim, VimCode supports **Lua 5.4** for extensions — but with its own AP
 | Platform | GUI | TUI |
 |----------|-----|-----|
 | **Linux** | GTK4 + Cairo + Pango | ratatui + crossterm |
-| **macOS** | Native AppKit + Core Graphics + Core Text, or GTK4 via Homebrew | ratatui + crossterm |
+| **macOS** | Native AppKit + Core Graphics + Core Text | ratatui + crossterm |
 | **Windows** | Native Win32 + Direct2D + DirectWrite (**alpha**) | ratatui + crossterm |
 
 ### Status — Beta
@@ -47,7 +47,7 @@ For detailed how-to guides and configuration references, see the **[VimCode Wiki
 
 some test text
 - **First-class Vim mode** — deeply integrated modal editing, not a plugin bolted onto a different editor
-- **Cross-platform** — GTK4 on Linux/macOS, native Win32+Direct2D on Windows, full TUI everywhere
+- **Cross-platform** — GTK4 on Linux, native AppKit on macOS, native Win32+Direct2D on Windows, full TUI everywhere
 - **No GPU required** — Cairo/Pango and Direct2D/DirectWrite rendering; hardware compositing when available, software fallback always works (VMs, remote desktops, SSH)
 - **Clean architecture** — platform-agnostic core (`src/core/`), 5,572 tests, zero async runtime dependency
 
@@ -102,8 +102,8 @@ brew install vcd               # TUI only (no GUI dependencies)
 
 > **Note:** The native Windows GUI is in **alpha** — several features (scrollbars, tab clicks, preview tabs) are not yet implemented. The TUI build is recommended for Windows users until the native GUI matures. See [Known Bugs](BUGS.md) for details.
 
-**Option A — Native GUI** (`vimcode-win.exe`)
-Download `vimcode-win-x86_64.exe` from the release page. No dependencies required — Direct2D and DirectWrite are built into Windows.
+**Option A — Native GUI** (`vimcode-windows-x86_64.exe`)
+Download `vimcode-windows-x86_64.exe` from the release page. No dependencies required — Direct2D and DirectWrite are built into Windows.
 
 **Option B — TUI** (`vcd.exe`)
 Download `vcd-windows-x86_64.exe` from the release page (rename to `vcd.exe` for convenience). Run it in Windows Terminal, PowerShell, or cmd.exe. No dependencies required. This is the same `vcd` binary used on Linux and macOS.
@@ -124,7 +124,7 @@ feature flag — neither is part of the default build, and neither needs GTK4.
 | Fedora | `sudo dnf install gtk4-devel gcc pkg-config` |
 | Arch | `sudo pacman -S gtk4 base-devel pkgconf` |
 | openSUSE | `sudo zypper install gtk4-devel gcc pkg-config` |
-| macOS | `brew install gtk4 pkg-config` |
+| macOS | `brew install gtk4 pkg-config` (unsupported — releases ship the native build below instead) |
 
 **Platform notes:**
 - **TUI-only mode** (`--tui` or `-t`) works without GTK4 — only a terminal emulator is needed
