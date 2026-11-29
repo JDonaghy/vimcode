@@ -6299,8 +6299,8 @@ mod tests {
         assert!(s.use_nerd_fonts.is_none(), "must start unset");
         // GTK/macOS bundle and register the icon font, so they default on.
         // Win-GUI deliberately keeps the conservative `false` until its
-        // DirectWrite path is confirmed to resolve the bundled font
-        // (`default_use_nerd_fonts`'s doc comment; vimcode#178, #161).
+        // DirectWrite path is confirmed to resolve the bundled font (see
+        // `default_use_nerd_fonts`'s doc comment).
         assert_eq!(
             s.use_nerd_fonts(),
             !cfg!(target_os = "windows"),

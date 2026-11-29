@@ -1051,9 +1051,9 @@ mod win_driver_tests {
     // non-Windows implementation. Only type-checked on this Linux worktree.
     #[cfg_attr(target_os = "windows", test)]
     fn win_gui_blank_title_band_strip_is_caption_1661() {
-        // Gated: #1661 is open and this reproduces it on a real Windows host
-        // (every x across the title band at y=16 answers HTCLIENT, so the
-        // window has no draggable region). `known_bug_gate` fails the test
+        // Gated: this still reproduces on a real Windows host (every x
+        // across the title band at y=16 answers HTCLIENT, so the window has
+        // no draggable region). `known_bug_gate` fails the test
         // once the fix lands, so the KNOWN_BUGS entry cannot go stale.
         crate::harness::known_bug_gate(
             "win_gui_blank_title_band_strip_is_caption_1661::win",

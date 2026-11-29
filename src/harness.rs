@@ -3120,8 +3120,8 @@ pub(crate) fn assert_text_metrics_backend_applies_metrics<B: quadraui::Backend>(
 /// recorded next to it, not just its issue number, per that issue's own
 /// gate-labelling requirement.
 ///
-/// #1661 is the current entry: the Win-GUI title band answers HTCLIENT
-/// everywhere, so the window has no draggable region. Its test is a
+/// The current entry: the Win-GUI title band answers HTCLIENT everywhere,
+/// so the window has no draggable region. Its test is a
 /// Windows-only `win_driver_tests` case, so the entry is exercised by the
 /// `dell64` win lane (`scripts/platform-conformance.sh --lane win`), not on
 /// Linux or macOS. Category: quadraui (`WinBackend`'s non-client hit zones).
