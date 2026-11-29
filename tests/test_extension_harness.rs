@@ -66,6 +66,10 @@ fn view_demo_fixture_passes() {
 /// must pass — proving process stubbing works end to end without any
 /// real `kubectl` on this machine's `PATH`.
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "t.stub_command only spawns on Unix: vimcode.loop.spawn cannot run its .cmd or #!/bin/sh shim on Windows (src/test_extension.rs::stub_command)"
+)]
 fn stub_demo_fixture_passes() {
     let ext_dir = fixture_ext("stub_demo");
     let spec = ext_dir.join("tests/basic_spec.lua");
