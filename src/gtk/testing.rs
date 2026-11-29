@@ -3926,6 +3926,84 @@ mod tests {
         );
     }
 
+    /// GTK twin of `tui_main::app_on_tui_tests::tests::activity_bar::
+    /// activity_bar_entered_via_ctrl_w_from_panel_paints_selection_
+    /// highlight_immediately_via_shell_app` -- see that test's doc.
+    ///
+    /// Dispatches the real `Ctrl-W h` chord (not a pre-set
+    /// `activity_bar_focus_in_at`, the previous test's shortcut) from a
+    /// *focused* Explorer panel, and asserts the highlight paints on
+    /// Explorer's own icon immediately, with no follow-up `j`/`k`.
+    ///
+    /// **Verified RED against unfixed `develop`:** before the "Shared
+    /// Ctrl-W sidebar chord rung" in `App::handle_key_press` (the one the
+    /// panel-to-toolbar hop actually returns through) called
+    /// `render::sync_runner_activity_bar_keyboard_state` itself --
+    /// `explorer_px` below painted the plain chrome background right after
+    /// the chord, identical to `baseline`.
+    #[test]
+    fn activity_bar_entered_via_ctrl_w_from_panel_paints_selection_highlight_immediately_via_gtk_driver(
+    ) {
+        use crate::core::engine::sidebar::PANEL_EXPLORER;
+        use quadraui::testing::ConformanceDriver;
+
+        let mut engine = Engine::new();
+        engine.settings.use_nerd_fonts = Some(false);
+        let colorscheme = engine.settings.colorscheme.clone();
+        engine.focus_sidebar_panel(PANEL_EXPLORER);
+        let mut h = harness(engine, 1400, 900);
+
+        // `App::shell_config`'s frame-1 seed covers sidebar *visibility*
+        // only; the runner's `ShellView` starts on `ShellConfig::new`'s own
+        // default active panel (the hamburger) until a real `UiEvent`
+        // dispatches and `ShellApp::take_requested_panel` syncs it. A mouse
+        // move is the one event every dispatch runs that sync after and
+        // that no focus-owner rung can misread as "leave the panel" the
+        // way even `Escape` risks.
+        h.driver.dispatch(quadraui::mouse_moved(
+            0.0,
+            0.0,
+            quadraui::ButtonMask::default(),
+        ));
+        assert!(
+            h.driver.screen_contains("EXPLORER"),
+            "precondition: Explorer must be the focused, visible panel; \
+             painted: {:?}",
+            h.driver.painted_texts()
+        );
+
+        h.driver.ctrl_char('w');
+        h.driver.type_char('h');
+
+        let theme = crate::render::Theme::from_name(&colorscheme);
+        let expected_bg = (theme.cursor.r, theme.cursor.g, theme.cursor.b);
+        let zone_bounds = |h: &Harness<_>, id: &str| {
+            h.driver
+                .inventory()
+                .zones()
+                .iter()
+                .find(|z| z.id.as_str() == id)
+                .map(|z| z.bounds)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{id} icon must register a chrome zone; painted: {:?}",
+                        h.driver.painted_texts()
+                    )
+                })
+        };
+        let explorer_bounds = zone_bounds(&h, PANEL_EXPLORER);
+        let explorer_px = h.driver.pixel(
+            (explorer_bounds.x + 2.0) as i32,
+            (explorer_bounds.y + explorer_bounds.height / 2.0) as i32,
+        );
+        assert_eq!(
+            explorer_px, expected_bg,
+            "entering the toolbar via `Ctrl-W h` from a focused Explorer \
+             panel must immediately paint Explorer's own row with the \
+             keyboard-selection highlight, with no `j`/`k` needed first"
+        );
+    }
+
     /// A double-click on an activity-bar icon that is *already active* must
     /// re-show the sidebar if it was hidden by the first click. Dispatches
     /// the raw `UiEvent`s directly (`h.driver.click` then `h.driver.dispatch`

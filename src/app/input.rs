@@ -831,6 +831,14 @@ impl App {
         // `FocusKeyRoute::ActivityBar`, so this rung only ever sees sidebar
         // panel focus routes; there is nothing else to do here besides
         // redraw.
+        //
+        // A panel's own `Ctrl-W h`/`Left` lands here with `SidebarChordAction::
+        // FocusOut` -- `resolve_chord_direction`'s panel-to-toolbar branch
+        // already called `Engine::activity_bar_focus_in_at`, so the runner
+        // needs the same keyboard-highlight sync every other activity-bar
+        // focus change gets, or the toolbar paints no highlight at all until
+        // the next `j`/`k` (which *does* go through the sync, since that's
+        // `FocusKeyRoute::ActivityBar`'s own rung above).
         if focus_route != render::FocusKeyRoute::None
             && render::route_sidebar_chord_key(
                 &mut self.engine.borrow_mut(),
@@ -840,6 +848,7 @@ impl App {
             )
             .is_some()
         {
+            render::sync_runner_activity_bar_keyboard_state(&self.engine.borrow(), ctx);
             self.draw_needed.set(true);
             return;
         }

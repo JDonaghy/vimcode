@@ -2033,6 +2033,93 @@ mod tests {
             );
         }
 
+        /// The other half of the same bug: entering the toolbar from a
+        /// focused sidebar panel via the real `Ctrl-W h` chord (not a
+        /// pre-set `activity_bar_focus_in_at` call, the previous test's
+        /// shortcut) must paint the highlight on the panel's own icon
+        /// *immediately* -- without a follow-up `j`/`k` -- because
+        /// `resolve_chord_direction`'s panel-to-toolbar branch calls
+        /// `Engine::activity_bar_focus_in_at` from `App::handle_key_press`'s
+        /// *sidebar*-focus-route rung, a different early return than the
+        /// one `FocusKeyRoute::ActivityBar`'s own rung takes.
+        ///
+        /// **Verified RED against unfixed `develop`:** before this rung's
+        /// own call to `render::sync_runner_activity_bar_keyboard_state`
+        /// existed, `explorer_style.bg` below painted the plain chrome
+        /// background right after the chord — the highlight only appeared
+        /// once a subsequent `j`/`k` routed through
+        /// `FocusKeyRoute::ActivityBar`'s own (already-fixed) rung instead.
+        #[test]
+        fn activity_bar_entered_via_ctrl_w_from_panel_paints_selection_highlight_immediately_via_shell_app(
+        ) {
+            use crate::core::engine::sidebar::PANEL_EXPLORER;
+
+            let mut engine = plain_engine();
+            let colorscheme = engine.settings.colorscheme.clone();
+            engine.focus_sidebar_panel(PANEL_EXPLORER);
+            let mut h = harness(engine);
+            let driver = &mut h.driver;
+
+            // `App::shell_config`'s own frame-1 seed only covers sidebar
+            // *visibility*, not *which panel* -- the runner's `ShellView`
+            // starts on `ShellConfig::new`'s own default (the hamburger
+            // panel, "Menu") until a real `UiEvent` dispatches and
+            // `ShellApp::take_requested_panel` syncs it to the shadow's
+            // actual active panel. A mouse move is the one event every
+            // `ShellApp::handle` dispatch runs `take_requested_panel` after
+            // (its own doc: "once immediately after every `Self::handle`
+            // dispatch") that cannot itself be interpreted as a key by any
+            // focus-owner rung -- a key, even `Escape`, risks being read as
+            // "leave the panel" by whichever rung currently owns the
+            // keyboard, undoing the very focus this test depends on.
+            driver.dispatch(quadraui::mouse_moved(
+                0.0,
+                0.0,
+                quadraui::ButtonMask::default(),
+            ));
+
+            assert!(
+                driver.screen_has("EXPLORER"),
+                "precondition: Explorer must be the focused, visible panel; \
+                 screen:\n{}",
+                driver.screen()
+            );
+
+            driver.ctrl_char('w');
+            driver.type_char('h');
+
+            let zone_bounds = |driver: &quadraui::tui::testing::TuiDriver<_>, id: &str| {
+                driver
+                    .inventory()
+                    .zones()
+                    .iter()
+                    .find(|z| z.id.as_str() == id)
+                    .map(|z| z.bounds)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{id} icon must register a chrome zone; screen:\n{}",
+                            driver.screen()
+                        )
+                    })
+            };
+            let theme = crate::render::Theme::from_name(&colorscheme);
+            let expected_bg = quadraui::tui::ratatui_color(theme.cursor);
+
+            let explorer_bounds = zone_bounds(driver, PANEL_EXPLORER);
+            let explorer_style = driver
+                .style_at(explorer_bounds.x as u16, explorer_bounds.y as u16)
+                .expect("Explorer icon cell must paint a style");
+            assert_eq!(
+                explorer_style.bg,
+                expected_bg,
+                "entering the toolbar via `Ctrl-W h` from a focused Explorer \
+                 panel must immediately paint Explorer's own row with the \
+                 keyboard-selection highlight, with no `j`/`k` needed first; \
+                 screen:\n{}",
+                driver.screen()
+            );
+        }
+
         /// `tests/smoke-spec/tui.yaml`'s header comment claimed the real-terminal
         /// activity-bar row order is Explorer/Search/Debug/Source-Control/Extensions/
         /// AI/Board. The *actual* order — `sidebar::FIXED_ACTIVITY_PANEL_IDS`,
