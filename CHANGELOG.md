@@ -14,6 +14,8 @@ no matching section fails the release job before anything is published (see
 `scripts/release_notes.py`).
 
 ## [Unreleased]
+
+## [0.16.0] - 2026-11-28
 ### Added
 - Plugin-declared views gain a `date` field kind, rendered as a
   `quadraui::DatePicker`. `Left`/`Right`/`Up`/`Down`/`PageUp`/`PageDown`
@@ -23,12 +25,67 @@ no matching section fails the release job before anything is published (see
 ### Changed
 - quadraui bumped from 0.11 to 0.12.0. vimcode now renders and hit-tests
   through quadraui's widget contract (`Surface::Widget` + `FrameTree`).
+- macOS: the GTK4 build (`vimcode-macos-arm64.tar.gz`, which needed
+  Homebrew GTK4) is no longer published. The native AppKit build
+  (`vimcode-macos-native-arm64.tar.gz`, `VimCode.app`, and what
+  `brew install vimcode` installs) is the macOS GUI. `vcd` for macOS is
+  unchanged.
 
 ### Fixed
+- Windows: filtering lines through an external command (`:{range}!cmd`,
+  `!{motion}`) no longer leaves a carriage return at the end of every
+  filtered line. Output now takes the buffer's own line ending.
+- The release's git tag now points at the `main` commit that was built.
+  Earlier tags were created on `develop`'s head instead (`v0.15.2`'s tag
+  is on a commit still versioned 0.15.1).
 - With more than one editor group open, focusing a pane by clicking inside
   its body (gutter, text area, status row, minimap, or scrollbar — not just
   its tab label) now reveals/selects that group's active file in the
   Explorer sidebar, matching the existing tab-click behaviour.
+
+### Reproduced, not yet fixed
+`src/harness.rs`'s `KNOWN_BUGS` list has one entry, which only runs on a
+Windows host:
+- Windows GUI: the title band reports `HTCLIENT` at every point, so the
+  window has no mouse-draggable region (#1661).
+
+The VS Code
+keybinding-parity suite (`tests/vscode_keybinding_parity.rs`, audit #1746)
+still gates these gaps as reproducing in its `KNOWN_GAPS` list:
+- macOS: `Cmd+Option+F` find/replace unreachable; `Cmd+Shift+Z` redo
+  unreachable; `Option+Backspace` / `Option+Delete` word-delete unbound;
+  panel-accelerator `Cmd` chords dead in the native macOS GUI;
+  `Ctrl+-` navigate back/forward unverified.
+- Key decoder: the Shift bit is dropped on `Shift+PageUp`/`PageDown`, and
+  the Ctrl bit on `Ctrl+Shift+Home`/`End` and `Ctrl+Backspace`/`Delete`.
+- `Ctrl+K Ctrl+C` / `Ctrl+K Ctrl+U` toggle comments instead of only
+  adding / removing them; `Ctrl+K Ctrl+W` leaves one tab open.
+- Unbound in VS Code mode: `Ctrl+W` (close active editor), `Ctrl+\`
+  (split editor), `Ctrl+PageUp`/`PageDown` (previous/next editor),
+  `Ctrl+1` (focus first editor group), `Ctrl+K Ctrl+0` / `Ctrl+K Ctrl+J`
+  (fold all / unfold all).
+
+### Release gate
+Run at `develop` 534af7de, every lane under a throwaway `HOME`
+(`docs/RELEASING.md` §1):
+- Linux TUI (`precision`): 6439 passed.
+- Linux GTK (`precision`): 7013 passed, 2 failed. Both are pixel probes
+  that depend on the host's fonts
+  (`editor_hover_popup_registers_every_bare_url_as_its_own_click_region_on_gtk`,
+  `breadcrumb_path_paints_dimmer_than_editor_body_text`), waived.
+- macOS TUI (macmini): 6438 passed.
+- macOS native AppKit (macmini): 4632 passed, 36 of them
+  `mac_driver_tests`.
+- Windows (`dell64`, `cargo xwin test --features win` run on the Windows
+  host): 6242 passed, 10 failed. All 10 need Neovim, which is not
+  installed on that host. Nine of them are the Neovim oracle suites; the
+  tenth is the normal-mode audit's `!!tr` row, which also needs Unix
+  `tr`. These suites run green on the Linux and macOS lanes.
+- macOS GTK is no longer shipped and was not part of the gate.
+- #2068 (make "content survives behind an overlay" a standard TUI/GTK
+  assertion and backfill it across overlays) is still open. It was waived
+  for this release: overlays other than the Ctrl+P picker have no test
+  that the content behind them survives.
 
 ## [0.15.5] - 2026-10-17
 ### Changed
