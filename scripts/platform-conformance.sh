@@ -405,6 +405,17 @@ probe_lane() {
 #   translations of the Linux entries before the real ones.
 #   That runner also replaces cargo-xwin's default runner (`wine`); under
 #   WSL interop the .exe runs natively.
+# * runs each test binary from a Windows-filesystem mirror of the checkout
+#   at `/mnt/c<checkout path>` (C:\<checkout path>). cargo would start it in
+#   the WSL checkout, which Windows sees as a `\\wsl.localhost\...` UNC
+#   path: `cmd.exe` refuses a UNC working directory (so every `:!` / filter
+#   command fails), and Git for Windows rejects the repo as not owned by
+#   the current user. A real Windows checkout has neither problem. The
+#   mirror sits at the *same* path on C: so the compile-time Linux
+#   `CARGO_MANIFEST_DIR` (`/home/...`, which Windows reads as `\home\...`
+#   on the current drive) still resolves to it. It carries a marker file,
+#   the wrapper refuses to sync into an existing directory without one, and
+#   it is removed afterwards along with any parent directories it created.
 with_windows_test_env() {
     local win_temp profile rc cmd_exe
     cmd_exe="$(command -v cmd.exe 2>/dev/null || echo /mnt/c/Windows/System32/cmd.exe)"
@@ -440,11 +451,37 @@ with_windows_test_env() {
              "git-backed tests will fail with 'program not found'" >&2
     fi
 
+    local mirror="/mnt/c$PWD" marker=".platconf-windows-mirror" created_root=""
+    if [ -e "$mirror" ] && [ ! -e "$mirror/$marker" ]; then
+        echo "platform-conformance: $mirror exists and is not a mirror this script made; refusing to sync over it" >&2
+        rm -rf -- "$profile"
+        return 1
+    fi
+    if [ ! -e "$mirror" ]; then
+        created_root="$mirror"
+        while [ ! -e "$(dirname "$created_root")" ]; do
+            created_root="$(dirname "$created_root")"
+        done
+        mkdir -p "$mirror"
+    fi
+    : >"$mirror/$marker"
+    if [ -f .git ]; then
+        echo "platform-conformance: WARNING: $PWD is a git worktree (.git is a file);" \
+             "the mirror's .git points at a Linux path, so tests that inspect" \
+             "this checkout's own history will fail" >&2
+    fi
+    rsync -a --delete --exclude=/target --exclude="/$marker" ./ "$mirror/" || {
+        echo "platform-conformance: could not mirror the checkout to $mirror" >&2
+        rm -rf -- "$profile"
+        return 1
+    }
+
     local runner="$profile/runner.sh"
     {
         echo '#!/usr/bin/env bash'
         printf 'export PATH=%q\n' "${wsl_form}${git_dir:+:$git_dir}:$PATH"
         echo 'export WSLENV="${WSLENV:+$WSLENV:}PATH/l"'
+        printf 'cd %q || exit 1\n' "$mirror"
         echo 'exec "$@"'
     } >"$runner"
     chmod +x "$runner"
@@ -461,6 +498,8 @@ with_windows_test_env() {
     # Windows from deleting that directory; say so rather than fail.
     rm -rf -- "$profile" 2>/dev/null \
         || echo "platform-conformance: could not fully remove $profile (a test's child process still holds part of it)" >&2
+    rm -rf -- "${created_root:-$mirror}" 2>/dev/null \
+        || echo "platform-conformance: could not fully remove ${created_root:-$mirror}" >&2
     return "$rc"
 }
 
