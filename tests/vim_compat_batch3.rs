@@ -340,9 +340,13 @@ fn test_ctrl_o_does_not_activate_for_insert_commands() {
 #[test]
 fn test_filter_command_reverse() {
     let mut e = engine_with("apple\nbanana\ncherry\n");
-    // tac on Linux, tail -r on macOS (both reverse lines)
+    // tac on Linux, tail -r on macOS (both reverse lines). Windows has
+    // neither; `sort /R` is a reverse *sort*, which for this already-sorted
+    // fixture yields the same reversed lines.
     let cmd = if cfg!(target_os = "macos") {
         "1,3!tail -r"
+    } else if cfg!(windows) {
+        "1,3!sort /R"
     } else {
         "1,3!tac"
     };
