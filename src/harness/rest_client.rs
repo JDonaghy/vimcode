@@ -557,21 +557,30 @@ mod tests {
     // scenario needs `vimcode.storage` to resolve to a throwaway directory,
     // not a developer's real one.
     //
-    // Mirrors `src/gtk/testing.rs`'s `acquire_status_paint_1345::EnvVarGuard`
-    // exactly — same lock (shared by every mutator of this one process-global
-    // env var), same restore-on-drop shape. Not reused directly: that struct
-    // is private to its own test module.
+    // The guard holds `paths::VIMCODE_TEST_DATA_HOME_LOCK` (shared by every
+    // mutator of this one process-global env var) for its whole lifetime, so
+    // concurrently running tests never see each other's data home. The lock
+    // field is declared last so it is released only after `Drop::drop` has
+    // restored the previous value.
 
     struct EnvVarGuard {
         key: &'static str,
         old: Option<std::ffi::OsString>,
+        _lock: std::sync::MutexGuard<'static, ()>,
     }
 
     impl EnvVarGuard {
         fn set(key: &'static str, value: &std::ffi::OsStr) -> Self {
+            let lock = crate::core::paths::VIMCODE_TEST_DATA_HOME_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let old = std::env::var_os(key);
             std::env::set_var(key, value);
-            Self { key, old }
+            Self {
+                key,
+                old,
+                _lock: lock,
+            }
         }
     }
 
