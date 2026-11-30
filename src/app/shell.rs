@@ -724,11 +724,8 @@ impl quadraui::ShellApp for App {
                 }
 
                 // ── Find/replace overlay ────────────────────────────────────────
-                // Confirmed to open in engine state with nothing painting on GTK.
-                // Unlike quickfix/panel_hover there was a dead painter to port —
-                // `draw.rs::draw_find_replace_popup` — but it routed through a rect the
-                // rasteriser ignores; calling `DrawsPrimitives::draw_primitive` directly
-                // (same trait method TUI calls) is simpler and identical in effect.
+                // Paints the `FindReplacePanel` through the same
+                // `DrawsPrimitives::draw_primitive` call TUI uses.
                 render::FrameOp::FindReplace => {
                     if let Some(ref find_replace) = screen.find_replace {
                         render::paint_find_replace_rung(backend, find_replace, popup_viewport);

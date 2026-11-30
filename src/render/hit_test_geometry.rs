@@ -530,12 +530,12 @@ pub fn divider_ratio_from_pos(div: &impl DividerGeometry, x: f64, y: f64) -> f64
 }
 
 /// Convert a [`DividerGeometry`] divider into the `(quadraui::Split,
-/// quadraui::Rect)` pair a backend needs to paint it via the shared
-/// `backend.draw_split()` primitive. Both backends can reuse quadraui's
-/// existing `Split` primitive — it draws one divider line from a ratio +
-/// bounds. `ratio` is back-derived from `position`/`axis_start`/`axis_size`
-/// so this works uniformly for both `GroupDivider` and `WindowDivider`,
-/// neither of which carries a ratio field.
+/// quadraui::Rect)` pair a backend needs to paint it via
+/// `quadraui::DrawsPrimitives::draw_primitive`. Both backends can reuse
+/// quadraui's existing `Split` primitive — it draws one divider line from a
+/// ratio + bounds. `ratio` is back-derived from `position`/`axis_start`/
+/// `axis_size` so this works uniformly for both `GroupDivider` and
+/// `WindowDivider`, neither of which carries a ratio field.
 pub fn divider_to_split(
     div: &impl DividerGeometry,
     id: quadraui::WidgetId,
@@ -2165,10 +2165,11 @@ pub(crate) mod tests {
     }
 
     /// Companion to the above for the paint side: `divider_to_split` must
-    /// reconstruct the divider's *absolute* node bounds, so `Backend::
-    /// draw_split` lands the line on the same pixels `divider_hit_test`
-    /// accepts. An origin-relative rect here would paint the line away from
-    /// its own hit band.
+    /// reconstruct the divider's *absolute* node bounds, so painting its
+    /// `Split` via `quadraui::DrawsPrimitives::draw_primitive` lands the
+    /// line on the same pixels `divider_hit_test` accepts. An
+    /// origin-relative rect here would paint the line away from its own hit
+    /// band.
     #[test]
     fn divider_to_split_preserves_absolute_origin() {
         let div = WindowDivider {
