@@ -2583,6 +2583,98 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
         }
 
+        /// `j`/`Down` on a focused Explorer tree must move the painted
+        /// selection highlight to the next row — the keyboard half of
+        /// `TreeHost::handle`'s `Interactive` routing
+        /// (`Engine::dispatch_explorer_key`'s `"j" | "Down"` arm, driving
+        /// `TreeNavCore::move_selection_by` underneath), exercised through
+        /// the real `App` keyboard-focus ladder rather than a direct
+        /// `Engine` method call.
+        #[test]
+        fn explorer_j_key_moves_the_selection_highlight_to_the_next_row_via_shell_app() {
+            let dir = std::env::temp_dir().join(format!(
+                "vc2177explnav_{}_{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("aa2177.txt"), b"").unwrap();
+            std::fs::write(dir.join("bb2177.txt"), b"").unwrap();
+
+            let mut engine = plain_engine();
+            engine.settings.colorscheme = "vscode-light".to_string();
+            engine.cwd = dir.clone();
+            engine.explorer_reveal_path(&dir.join("aa2177.txt"));
+            engine.app_shell.show_panel(&quadraui::WidgetId::new(
+                crate::core::engine::sidebar::PANEL_EXPLORER,
+            ));
+            engine.session.explorer_visible = true;
+            let mut h = harness(engine);
+            let driver = &mut h.driver;
+
+            // The tab bar also paints "aa2177.txt" (the file `explorer_
+            // reveal_path` already opened), so every needle below is
+            // prefixed with the ASCII fallback file-icon glyph
+            // (`icons::file_icon_for_name`'s `"."`  — see
+            // `sidebar_tree_population::populate_explorer_tree_controller`)
+            // to land on the tree row specifically, not the tab.
+            let row_aa = ". aa2177.txt";
+            let row_bb = ". bb2177.txt";
+
+            // A real click, not a direct `explorer_has_focus` poke, so the
+            // test exercises the same keyboard-focus grant every other
+            // scenario in this module relies on.
+            driver.click_text(row_aa);
+
+            // Not `theme.sidebar_sel_bg` (unused by any paint path, since
+            // `TreeStyle::default()` carries the selection colour):
+            // `to_quadraui_theme_chrome` maps the quadraui `Theme`'s
+            // generic `selected_bg`/`inactive_selected_bg` from `theme.
+            // fuzzy_selected_bg`/`theme.sidebar_sel_bg_inactive`
+            // respectively, and `TreeView` paints from those.
+            let focused_bg =
+                quadraui::tui::ratatui_color(crate::render::Theme::light().fuzzy_selected_bg);
+            let plain_bg = quadraui::tui::ratatui_color(crate::render::Theme::light().tab_bar_bg);
+
+            let (ax, ay) = driver
+                .find(row_aa)
+                .expect("aa2177.txt must paint its own row in the explorer sidebar");
+            assert_eq!(
+                driver.style_at(ax as u16, ay as u16).map(|s| s.bg),
+                Some(focused_bg),
+                "clicking aa2177.txt's row must select and focus it; \
+                 screen:\n{}",
+                driver.screen()
+            );
+
+            driver.type_text("j");
+
+            let (bx, by) = driver
+                .find(row_bb)
+                .expect("bb2177.txt must paint its own row in the explorer sidebar");
+            assert_eq!(
+                driver.style_at(bx as u16, by as u16).map(|s| s.bg),
+                Some(focused_bg),
+                "'j' must move the Explorer's selection highlight down to \
+                 bb2177.txt; screen:\n{}",
+                driver.screen()
+            );
+
+            let (ax, ay) = driver
+                .find(row_aa)
+                .expect("aa2177.txt's row must still paint after the selection moved");
+            assert_eq!(
+                driver.style_at(ax as u16, ay as u16).map(|s| s.bg),
+                Some(plain_bg),
+                "aa2177.txt must lose its highlight once the selection \
+                 moves off it; screen:\n{}",
+                driver.screen()
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
         /// The Source Control panel's file-list rows never painted a
         /// selection highlight the moment the panel gained keyboard focus
         /// -- only mouse hover changed anything, and a `j`/`k` was needed
