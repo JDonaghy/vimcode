@@ -17927,7 +17927,13 @@ fn test_command_mode_return_executes_command_with_no_open_workspace() {
 /// directly.
 #[test]
 fn open_folder_does_not_leak_the_process_cwd() {
-    let before = std::env::current_dir().expect("test process must have a cwd");
+    // Both cwd reads take a shared claim on `CWD_LOCK`, so a concurrent
+    // `CwdGuard` holder in another test cannot be observed mid-chdir.
+    let read_cwd = || {
+        let _read = crate::test_cwd::CwdReadGuard::acquire();
+        std::env::current_dir().ok()
+    };
+    let before = read_cwd().expect("test process must have a cwd");
     let dir = test_temp_path("vimcode_test_cwd_guard");
     std::fs::create_dir_all(&dir).unwrap();
 
@@ -17945,7 +17951,7 @@ fn open_folder_does_not_leak_the_process_cwd() {
     }
 
     assert_eq!(
-        std::env::current_dir().ok(),
+        read_cwd(),
         Some(before),
         "dropping CwdGuard must put the process working directory back; a \
          leak here reaches every later test in the run, including the GTK \
