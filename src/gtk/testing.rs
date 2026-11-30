@@ -4849,6 +4849,7 @@ mod sidebar_panel_clicks {
             }],
             selected_card_id: Some(quadraui::WidgetId::new("card:1")),
             col_scroll_offset: 0,
+            has_focus: true,
         }
     }
 

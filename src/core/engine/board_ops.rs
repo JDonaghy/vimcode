@@ -601,6 +601,7 @@ mod tests {
             }],
             selected_card_id: Some(WidgetId::new("card:1")),
             col_scroll_offset: 0,
+            has_focus: true,
         }
     }
 
@@ -946,6 +947,7 @@ mod tests {
             columns: vec![],
             selected_card_id: None,
             col_scroll_offset: 0,
+            has_focus: true,
         });
         let still_focused = engine.dispatch_board_key_unified("R");
         assert!(still_focused);
