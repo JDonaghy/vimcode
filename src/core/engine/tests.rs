@@ -17990,6 +17990,82 @@ fn test_plugin_loads_and_command_runs() {
     assert_eq!(engine.message, "hi:world");
 }
 
+/// `Engine::dispatch_ui_event` installs the same `EngineLoan` every other
+/// plugin dispatch does before handing the event to `PluginManager::
+/// dispatch_ui_event`, so a `handle:on` callback's `vimcode.buffer.*` calls
+/// reach this live engine, not just the `PluginCallContext` the bare-`PluginManager`
+/// unit tests in `core::plugin` exercise.
+#[test]
+fn test_engine_dispatch_ui_event_reaches_live_buffer_api() {
+    let dir = write_plugin_lua(
+        "test_ui_event_buffer",
+        r#"
+        local h = ui.widget("switch", { id = "sw:engine", value = false })
+        h:on("SwitchToggled", function(event)
+            local buf = vimcode.buffer.current()
+            vimcode.buffer.set_lines(buf, 0, -1, { "toggled:" .. tostring(event.value) })
+        end)
+        "#,
+    );
+    let mut engine = Engine::new_for_test();
+    match plugin::PluginManager::new() {
+        Ok(mut mgr) => {
+            mgr.load_plugins_dir(&dir, &[]);
+            engine.set_plugin_manager(mgr);
+        }
+        Err(_) => return,
+    }
+    engine.buffer_mut().insert(0, "original\n");
+
+    engine.dispatch_ui_event(&quadraui::UiEvent::SwitchToggled {
+        widget: quadraui::WidgetId::new("sw:engine"),
+        value: true,
+    });
+
+    let buf = engine.active_buffer_id();
+    assert_eq!(
+        engine.plugin_api_get_lines(buf, 0, -1),
+        vec!["toggled:true".to_string()],
+        "the handle:on callback's vimcode.buffer.set_lines must mutate the \
+         live engine's buffer, proving the EngineLoan the Engine-level \
+         dispatch installs actually reaches the callback"
+    );
+}
+
+/// An error raised inside a `handle:on` callback is caught by
+/// `quadraui_lua`, queued through `PluginManager::take_ui_errors`, and
+/// drained into `engine.message` by `Engine::dispatch_ui_event` — the same
+/// place every other plugin-dispatch error surfaces.
+#[test]
+fn test_engine_dispatch_ui_event_surfaces_callback_error_in_message() {
+    let dir = write_plugin_lua(
+        "test_ui_event_error",
+        r#"
+        local h = ui.widget("switch", { id = "sw:err", value = false })
+        h:on("SwitchToggled", function(event) error("boom") end)
+        "#,
+    );
+    let mut engine = Engine::new_for_test();
+    match plugin::PluginManager::new() {
+        Ok(mut mgr) => {
+            mgr.load_plugins_dir(&dir, &[]);
+            engine.set_plugin_manager(mgr);
+        }
+        Err(_) => return,
+    }
+
+    engine.dispatch_ui_event(&quadraui::UiEvent::SwitchToggled {
+        widget: quadraui::WidgetId::new("sw:err"),
+        value: true,
+    });
+
+    assert!(
+        engine.message.contains("boom"),
+        "a callback error must land in engine.message: {:?}",
+        engine.message
+    );
+}
+
 #[test]
 fn test_lua_ui_toast_pushes_engine_toast() {
     let dir = write_plugin_lua(

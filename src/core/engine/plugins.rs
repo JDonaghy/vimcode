@@ -2097,15 +2097,18 @@ impl Engine {
     /// calls reach this engine exactly like a command or hook callback's
     /// would. Any error `quadraui_lua` caught on its own (an isolated
     /// callback failure, never a panic) is surfaced through `self.message`,
-    /// the same place every other plugin-dispatch error lands.
+    /// the same place every other plugin-dispatch error lands. Every error
+    /// queued since the last drain is joined into one message, so a batch of
+    /// several does not silently lose all but the last.
     pub fn dispatch_ui_event(&mut self, event: &quadraui::UiEvent) {
         let ctx = self.make_plugin_ctx(true);
         if let Some(ctx) = self.with_plugin_dispatch(|pm| pm.dispatch_ui_event(event, ctx)) {
             self.apply_plugin_ctx(ctx);
         }
         if let Some(pm) = self.plugin_manager.as_ref() {
-            for err in pm.take_ui_errors() {
-                self.message = format!("plugin ui error: {err}");
+            let errors = pm.take_ui_errors();
+            if !errors.is_empty() {
+                self.message = format!("plugin ui error: {}", errors.join("; "));
             }
         }
     }
