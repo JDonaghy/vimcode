@@ -20520,32 +20520,20 @@ mod engine_key_from_ui_gtk_tests {
             }
             px
         };
-        let nothing_selected = sample(&mut h);
-
-        // First PageDown: nothing selected -> row 0 (`(1, 0)` via
-        // `sc_selected_from_sidebar_system`, verified while writing this
-        // test). Establishes a starting selection so the second PageDown
-        // below has somewhere to move *from*.
-        press(&mut h, Key::Named(NamedKey::PageDown), Modifiers::default());
-        h.driver.render();
+        // The panel's first focus selects row 0 of the first non-empty
+        // section, so the initial paint already highlights row 0.
         let at_row_0 = sample(&mut h);
-        assert_ne!(
-            nothing_selected, at_row_0,
-            "PageDown decoded via the shared `engine_key_from_ui` \
-             (\"Page_Down\") must move the SC sidebar's selection and \
-             repaint the highlight"
-        );
 
-        // Second PageDown: row 0 -> row 2 (the last row — all three fit in
-        // one page at this window height).
+        // PageDown: row 0 -> row 2 (the last row — all three fit in one
+        // page at this window height).
         press(&mut h, Key::Named(NamedKey::PageDown), Modifiers::default());
         h.driver.render();
         let at_row_2 = sample(&mut h);
         assert_ne!(
             at_row_0, at_row_2,
-            "a second PageDown must move the selection further (row 0 -> \
-             row 2), not clamp back to where the first PageDown already \
-             landed"
+            "PageDown decoded via the shared `engine_key_from_ui` \
+             (\"Page_Down\") must move the SC sidebar's selection from row \
+             0 to row 2 and repaint the highlight"
         );
 
         // PageUp: row 2 -> row 0 — the return trip, proving `NamedKey::
@@ -20558,7 +20546,7 @@ mod engine_key_from_ui_gtk_tests {
             after_up, at_row_0,
             "PageUp decoded via the shared `engine_key_from_ui` (\"Page_Up\") \
              must move the selection back to row 0, matching the highlight \
-             the first PageDown produced"
+             painted when the panel first gained focus"
         );
     }
 
