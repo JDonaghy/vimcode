@@ -2089,6 +2089,27 @@ impl Engine {
         self.refresh_plugin_view(&event.view);
     }
 
+    /// Delivers a `quadraui::UiEvent` to whatever `ui.widget`/`ui.tree`
+    /// `handle:on` Lua callback is registered for it
+    /// (`plugin::PluginManager::dispatch_ui_event`), with the same
+    /// `EngineLoan` every other plugin dispatch installs — so the
+    /// callback's own `vimcode.buffer.*`/`vimcode.loop.*`/`vimcode.http.*`
+    /// calls reach this engine exactly like a command or hook callback's
+    /// would. Any error `quadraui_lua` caught on its own (an isolated
+    /// callback failure, never a panic) is surfaced through `self.message`,
+    /// the same place every other plugin-dispatch error lands.
+    pub fn dispatch_ui_event(&mut self, event: &quadraui::UiEvent) {
+        let ctx = self.make_plugin_ctx(true);
+        if let Some(ctx) = self.with_plugin_dispatch(|pm| pm.dispatch_ui_event(event, ctx)) {
+            self.apply_plugin_ctx(ctx);
+        }
+        if let Some(pm) = self.plugin_manager.as_ref() {
+            for err in pm.take_ui_errors() {
+                self.message = format!("plugin ui error: {err}");
+            }
+        }
+    }
+
     /// Whether a Lua dispatch could actually run right now — plugins enabled, a
     /// manager installed, and no dispatch already in flight. Callers use this to
     /// skip building a [`plugin::PluginCallContext`] (which snapshots registers,

@@ -58,10 +58,12 @@
 //!   either shape.
 
 use mlua::prelude::*;
+use quadraui_lua::{LuaUi, LuaUiHost};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use super::buffer::{DecorOpts, HlGroupDef, VirtTextChunk, VirtTextPos};
 use super::engine::{
@@ -1419,9 +1421,51 @@ struct StoredView {
     title: String,
 }
 
+/// What [`PluginUiHost`] (the `quadraui_lua::LuaUiHost` bridge) records,
+/// held behind its own `Rc` so it can be built — and handed into
+/// `quadraui_lua::LuaUi::with_lua` — inside [`PluginManager::new`], before
+/// any `Rc<PluginManager>` of the manager itself exists.
+#[derive(Default)]
+struct PluginUiState {
+    /// Set by `request_repaint` — a `ui.widget`/`handle:set`/`handle:
+    /// update_row`/`insert_row`/`remove_row` mutation (or this bridge's own
+    /// event dispatch) changed the retained descriptor tree since the last
+    /// drain. Placement/painting a changed tree is a later child; this flag
+    /// is plumbing for it, drained via [`PluginManager::take_ui_repaint_requested`].
+    repaint_requested: Cell<bool>,
+    /// Queued by `report_error` — a Lua error `quadraui_lua` caught on its
+    /// own (an isolated `handle:on` callback failure, which by the time it's
+    /// caught has no Lua call stack left to raise into) rather than letting
+    /// it unwind. Drained via [`PluginManager::take_ui_errors`].
+    errors: RefCell<Vec<String>>,
+    /// Queued by `schedule_callback` — a callback `quadraui_lua` asked to
+    /// run again once the host's own loop next gets to it. Nothing in this
+    /// crate runs one yet (no timer/idle integration exists for it); a later
+    /// child drains this via [`PluginManager::take_ui_scheduled_callbacks`].
+    scheduled_callbacks: RefCell<Vec<LuaRegistryKey>>,
+}
+
+/// The `quadraui_lua::LuaUiHost` this crate installs onto `PluginManager`'s
+/// own `Lua` — see [`PluginUiState`]'s doc for why the state it records into
+/// is a separate `Rc`, not `PluginManager` itself.
+struct PluginUiHost(Rc<PluginUiState>);
+
+impl LuaUiHost for PluginUiHost {
+    fn request_repaint(&self) {
+        self.0.repaint_requested.set(true);
+    }
+
+    fn report_error(&self, message: &str) {
+        self.0.errors.borrow_mut().push(message.to_string());
+    }
+
+    fn schedule_callback(&self, callback: mlua::RegistryKey) {
+        self.0.scheduled_callbacks.borrow_mut().push(callback);
+    }
+}
+
 /// Manages all loaded Lua plugins and their registered callbacks.
 pub struct PluginManager {
-    lua: Lua,
     /// Metadata for every plugin that was discovered (including disabled/errored ones).
     pub plugins: Vec<LoadedPlugin>,
     /// Registered `:Command` → Lua function.
@@ -1542,6 +1586,15 @@ pub struct PluginManager {
     /// `http_callbacks` except each handle has two callbacks (`on_batch`,
     /// called zero or more times, then `on_done` once) instead of one.
     fs_callbacks: RefCell<HashMap<u64, FsCallbacks>>,
+    /// The `quadraui_lua` embedding: owns this manager's one `mlua::Lua`
+    /// (see [`Self::new`] and [`Self::lua`]), installs `ui.widget`/
+    /// `ui.tree` onto it, retains every descriptor an extension builds, and
+    /// routes a dispatched [`quadraui::UiEvent`] to the `handle:on`
+    /// callback registered for it.
+    lua_ui: LuaUi,
+    /// What `lua_ui`'s [`PluginUiHost`] bridge has recorded since the last
+    /// drain — see that type's own doc.
+    ui_state: Rc<PluginUiState>,
 }
 
 /// A `vimcode.fs.walk`/`vimcode.fs.grep` handle's registered callbacks.
@@ -2358,8 +2411,17 @@ impl PluginManager {
     pub fn new() -> LuaResult<Self> {
         let lua = Lua::new();
         Self::setup_vimcode_api(&lua)?;
+        let ui_state = Rc::new(PluginUiState::default());
+        // `LuaUi::with_lua` takes ownership of `lua` and installs `ui.widget`/
+        // `ui.tree` onto it alongside the `vimcode` global `setup_vimcode_api`
+        // just installed — one VM, both namespaces. `mlua::Lua` has no public
+        // way to mint a second handle onto the same state (no `Clone`), so
+        // `Self::lua` below reads it back out through `lua_ui.lua()` rather
+        // than this struct holding its own `Lua` field.
+        let lua_ui = LuaUi::with_lua(lua, Rc::new(PluginUiHost(Rc::clone(&ui_state))))?;
         Ok(Self {
-            lua,
+            lua_ui,
+            ui_state,
             plugins: Vec::new(),
             commands: HashMap::new(),
             command_meta: HashMap::new(),
@@ -2387,6 +2449,13 @@ impl PluginManager {
             terminal_callbacks: RefCell::new(HashMap::new()),
             fs_callbacks: RefCell::new(HashMap::new()),
         })
+    }
+
+    /// The one `mlua::Lua` this manager and its `quadraui_lua` embedding
+    /// both run in — see [`Self::new`] for why it is read back out through
+    /// `lua_ui` rather than a field of its own.
+    fn lua(&self) -> &Lua {
+        self.lua_ui.lua()
     }
 
     /// Scan `dir` for `.lua` files and `*/init.lua` directories, load each one.
@@ -2446,12 +2515,12 @@ impl PluginManager {
         };
 
         // Install registration accumulator so vimcode.command/on/keymap can write to it.
-        self.lua.set_app_data(PluginRegistrations::default());
+        self.lua().set_app_data(PluginRegistrations::default());
 
-        let result = self.lua.load(&code).set_name(name).exec();
+        let result = self.lua().load(&code).set_name(name).exec();
 
         // Harvest whatever was registered before any error.
-        if let Some(reg) = self.lua.remove_app_data::<PluginRegistrations>() {
+        if let Some(reg) = self.lua().remove_app_data::<PluginRegistrations>() {
             for (cmd_name, key) in reg.commands {
                 self.command_sources
                     .insert(cmd_name.clone(), name.to_string());
@@ -2557,12 +2626,12 @@ impl PluginManager {
         let Some(key) = self.commands.get(name) else {
             return (false, ctx);
         };
-        self.lua.set_app_data(ctx);
-        if let Ok(f) = self.lua.registry_value::<LuaFunction>(key) {
+        self.lua().set_app_data(ctx);
+        if let Ok(f) = self.lua().registry_value::<LuaFunction>(key) {
             let _ = f.call::<String, ()>(args.to_string());
         }
         let ctx = self
-            .lua
+            .lua()
             .remove_app_data::<PluginCallContext>()
             .unwrap_or_default();
         (true, ctx)
@@ -2608,21 +2677,76 @@ impl PluginManager {
         if hooks.is_empty() {
             return ctx;
         }
-        self.lua.set_app_data(ctx);
+        self.lua().set_app_data(ctx);
         for key in hooks {
-            if let Ok(f) = self.lua.registry_value::<LuaFunction>(key) {
+            if let Ok(f) = self.lua().registry_value::<LuaFunction>(key) {
                 let _ = f.call::<String, ()>(arg.to_string());
             }
         }
-        self.lua
+        self.lua()
             .remove_app_data::<PluginCallContext>()
             .unwrap_or_default()
+    }
+
+    /// Delivers `event` to whatever `handle:on` Lua callback a `ui.widget`/
+    /// `ui.tree` descriptor registered for it
+    /// (`quadraui_lua::LuaUi::dispatch_event`), with `ctx` installed as
+    /// app data for the callback's whole run — exactly the `call_command`/
+    /// `call_event` pattern above, so a callback that calls
+    /// `vimcode.buffer.*`/`vimcode.loop.*`/`vimcode.http.*` reaches the same
+    /// immediate API those do. A callback error is caught inside
+    /// `quadraui_lua` itself and queued via [`Self::take_ui_errors`] —
+    /// never propagated here, never a panic.
+    pub fn dispatch_ui_event(
+        &self,
+        event: &quadraui::UiEvent,
+        ctx: PluginCallContext,
+    ) -> PluginCallContext {
+        self.lua().set_app_data(ctx);
+        self.lua_ui.dispatch_event(event);
+        self.lua()
+            .remove_app_data::<PluginCallContext>()
+            .unwrap_or_default()
+    }
+
+    /// The kind and current retained descriptor for a `ui.widget`/`ui.tree`
+    /// id, if an extension has built one — the host's only read access into
+    /// `quadraui_lua`'s retained `Store`.
+    pub fn ui_widget(&self, id: &str) -> Option<(String, serde_json::Value)> {
+        self.lua_ui.widget(quadraui::WidgetId::new(id))
+    }
+
+    /// Drains every error `quadraui_lua` reported through
+    /// [`PluginUiHost::report_error`] since the last call — an isolated
+    /// `handle:on` callback failure, caught inside `quadraui_lua` with no
+    /// Lua call stack left to raise into by the time it's caught.
+    pub fn take_ui_errors(&self) -> Vec<String> {
+        std::mem::take(&mut self.ui_state.errors.borrow_mut())
+    }
+
+    /// Whether a `ui.widget`/`handle:set`/... mutation (or a dispatched
+    /// event's own callback) asked the host to repaint since the last call
+    /// — `true` exactly once per repaint-worthy change, reset by this call.
+    /// Placement/painting a changed tree is a later child; this is the
+    /// plumbing for it.
+    pub fn take_ui_repaint_requested(&self) -> bool {
+        self.ui_state.repaint_requested.replace(false)
+    }
+
+    /// Drains every callback `quadraui_lua` asked to run again via
+    /// `schedule_callback` since the last call. Nothing in this crate runs
+    /// one yet — the host decides how (a timer, an idle task) in a later
+    /// child; for now this exists so the registered callback's
+    /// `LuaRegistryKey` is at least reachable, not leaked for the life of
+    /// the process.
+    pub fn take_ui_scheduled_callbacks(&self) -> Vec<mlua::RegistryKey> {
+        std::mem::take(&mut self.ui_state.scheduled_callbacks.borrow_mut())
     }
 
     /// Check if an operatorfunc has been registered via `vimcode.set_operatorfunc()`.
     #[allow(dead_code)]
     pub fn has_operatorfunc(&self) -> bool {
-        self.lua
+        self.lua()
             .named_registry_value::<LuaRegistryKey>("__operatorfunc")
             .is_ok()
     }
@@ -2635,18 +2759,18 @@ impl PluginManager {
         ctx: PluginCallContext,
     ) -> (bool, PluginCallContext) {
         let key = match self
-            .lua
+            .lua()
             .named_registry_value::<LuaRegistryKey>("__operatorfunc")
         {
             Ok(k) => k,
             Err(_) => return (false, ctx),
         };
-        self.lua.set_app_data(ctx);
-        if let Ok(f) = self.lua.registry_value::<LuaFunction>(&key) {
+        self.lua().set_app_data(ctx);
+        if let Ok(f) = self.lua().registry_value::<LuaFunction>(&key) {
             let _ = f.call::<String, ()>(motion_type.to_string());
         }
         let ctx = self
-            .lua
+            .lua()
             .remove_app_data::<PluginCallContext>()
             .unwrap_or_default();
         (true, ctx)
@@ -2669,12 +2793,12 @@ impl PluginManager {
         let Some(reg_key) = self.keymaps.get(&(mode.to_string(), key.to_string())) else {
             return (false, ctx);
         };
-        self.lua.set_app_data(ctx);
-        if let Ok(f) = self.lua.registry_value::<LuaFunction>(reg_key) {
+        self.lua().set_app_data(ctx);
+        if let Ok(f) = self.lua().registry_value::<LuaFunction>(reg_key) {
             let _ = f.call::<(), ()>(());
         }
         let ctx = self
-            .lua
+            .lua()
             .remove_app_data::<PluginCallContext>()
             .unwrap_or_default();
         (true, ctx)
@@ -2713,7 +2837,7 @@ impl PluginManager {
         id: u64,
         ctx: PluginCallContext,
     ) -> (Option<String>, PluginCallContext) {
-        self.lua.set_app_data(ctx);
+        self.lua().set_app_data(ctx);
         // Look the function up and drop the borrow before calling it — the
         // callback might itself call `vimcode.keymap.set` (a fresh
         // registration), which needs to `borrow_mut()` the same `RefCell`.
@@ -2721,7 +2845,9 @@ impl PluginManager {
             let callbacks = self.lua_keymap_callbacks.borrow();
             match callbacks.get(&id) {
                 Some(entry) => (
-                    self.lua.registry_value::<LuaFunction>(&entry.callback).ok(),
+                    self.lua()
+                        .registry_value::<LuaFunction>(&entry.callback)
+                        .ok(),
                     entry.expr,
                 ),
                 None => (None, false),
@@ -2736,7 +2862,7 @@ impl PluginManager {
             None => None,
         };
         let ctx = self
-            .lua
+            .lua()
             .remove_app_data::<PluginCallContext>()
             .unwrap_or_default();
         (result, ctx)
@@ -2782,19 +2908,19 @@ impl PluginManager {
         buf: i64,
         ctx: PluginCallContext,
     ) -> (bool, PluginCallContext) {
-        self.lua.set_app_data(ctx);
+        self.lua().set_app_data(ctx);
         let f = {
             let handlers = self.write_handlers.borrow();
             handlers
                 .get(&buf)
-                .and_then(|k| self.lua.registry_value::<LuaFunction>(k).ok())
+                .and_then(|k| self.lua().registry_value::<LuaFunction>(k).ok())
         };
         let found = f.is_some();
         if let Some(f) = f {
             let _ = f.call::<i64, ()>(buf);
         }
         let ctx = self
-            .lua
+            .lua()
             .remove_app_data::<PluginCallContext>()
             .unwrap_or_default();
         (found, ctx)
@@ -2826,16 +2952,16 @@ impl PluginManager {
 
     /// Fire timer/schedule/defer id `id`'s callback with no arguments.
     pub(crate) fn call_timer_callback(&self, id: u64, ctx: PluginCallContext) -> PluginCallContext {
-        self.lua.set_app_data(ctx);
+        self.lua().set_app_data(ctx);
         let f = self
             .timer_callbacks
             .borrow()
             .get(&id)
-            .and_then(|k| self.lua.registry_value::<LuaFunction>(k).ok());
+            .and_then(|k| self.lua().registry_value::<LuaFunction>(k).ok());
         if let Some(f) = f {
             let _ = f.call::<(), ()>(());
         }
-        self.lua
+        self.lua()
             .remove_app_data::<PluginCallContext>()
             .unwrap_or_default()
     }
@@ -2867,20 +2993,20 @@ impl PluginManager {
         path: Option<String>,
         ctx: PluginCallContext,
     ) -> PluginCallContext {
-        self.lua.set_app_data(ctx);
+        self.lua().set_app_data(ctx);
         let f = self
             .platform_dialog_callbacks
             .borrow()
             .get(&id)
-            .and_then(|k| self.lua.registry_value::<LuaFunction>(k).ok());
+            .and_then(|k| self.lua().registry_value::<LuaFunction>(k).ok());
         if let Some(f) = f {
-            let arg = match path.and_then(|p| self.lua.create_string(&p).ok()) {
+            let arg = match path.and_then(|p| self.lua().create_string(&p).ok()) {
                 Some(s) => LuaValue::String(s),
                 None => LuaValue::Nil,
             };
             let _ = f.call::<LuaValue, ()>(arg);
         }
-        self.lua
+        self.lua()
             .remove_app_data::<PluginCallContext>()
             .unwrap_or_default()
     }
@@ -2917,17 +3043,17 @@ impl PluginManager {
         ctx: PluginCallContext,
         which: impl Fn(&SpawnCallbacks) -> Option<&LuaRegistryKey>,
     ) -> PluginCallContext {
-        self.lua.set_app_data(ctx);
+        self.lua().set_app_data(ctx);
         let f = {
             let cbs = self.spawn_callbacks.borrow();
             cbs.get(&id)
                 .and_then(which)
-                .and_then(|k| self.lua.registry_value::<LuaFunction>(k).ok())
+                .and_then(|k| self.lua().registry_value::<LuaFunction>(k).ok())
         };
         if let Some(f) = f {
             let _ = f.call::<String, ()>(text.to_string());
         }
-        self.lua
+        self.lua()
             .remove_app_data::<PluginCallContext>()
             .unwrap_or_default()
     }
@@ -2962,12 +3088,12 @@ impl PluginManager {
         signal: Option<i32>,
         ctx: PluginCallContext,
     ) -> PluginCallContext {
-        self.lua.set_app_data(ctx);
+        self.lua().set_app_data(ctx);
         let f = {
             let cbs = self.spawn_callbacks.borrow();
             cbs.get(&id)
                 .and_then(|c| c.on_exit.as_ref())
-                .and_then(|k| self.lua.registry_value::<LuaFunction>(k).ok())
+                .and_then(|k| self.lua().registry_value::<LuaFunction>(k).ok())
         };
         if let Some(f) = f {
             let _ = f.call::<(Option<i64>, Option<i64>), ()>((
@@ -2975,7 +3101,7 @@ impl PluginManager {
                 signal.map(i64::from),
             ));
         }
-        self.lua
+        self.lua()
             .remove_app_data::<PluginCallContext>()
             .unwrap_or_default()
     }
@@ -3010,17 +3136,17 @@ impl PluginManager {
         chunk: &str,
         ctx: PluginCallContext,
     ) -> PluginCallContext {
-        self.lua.set_app_data(ctx);
+        self.lua().set_app_data(ctx);
         let f = {
             let cbs = self.terminal_callbacks.borrow();
             cbs.get(&id)
                 .and_then(|c| c.on_output.as_ref())
-                .and_then(|k| self.lua.registry_value::<LuaFunction>(k).ok())
+                .and_then(|k| self.lua().registry_value::<LuaFunction>(k).ok())
         };
         if let Some(f) = f {
             let _ = f.call::<String, ()>(chunk.to_string());
         }
-        self.lua
+        self.lua()
             .remove_app_data::<PluginCallContext>()
             .unwrap_or_default()
     }
@@ -3032,17 +3158,17 @@ impl PluginManager {
         code: i64,
         ctx: PluginCallContext,
     ) -> PluginCallContext {
-        self.lua.set_app_data(ctx);
+        self.lua().set_app_data(ctx);
         let f = {
             let cbs = self.terminal_callbacks.borrow();
             cbs.get(&id)
                 .and_then(|c| c.on_exit.as_ref())
-                .and_then(|k| self.lua.registry_value::<LuaFunction>(k).ok())
+                .and_then(|k| self.lua().registry_value::<LuaFunction>(k).ok())
         };
         if let Some(f) = f {
             let _ = f.call::<i64, ()>(code);
         }
-        self.lua
+        self.lua()
             .remove_app_data::<PluginCallContext>()
             .unwrap_or_default()
     }
@@ -3071,18 +3197,18 @@ impl PluginManager {
         result: crate::core::engine::execute::HttpResult,
         ctx: PluginCallContext,
     ) -> PluginCallContext {
-        self.lua.set_app_data(ctx);
+        self.lua().set_app_data(ctx);
         let f = self
             .http_callbacks
             .borrow()
             .get(&id)
-            .and_then(|k| self.lua.registry_value::<LuaFunction>(k).ok());
+            .and_then(|k| self.lua().registry_value::<LuaFunction>(k).ok());
         if let Some(f) = f {
-            if let Ok(resp_table) = self.lua.create_table() {
+            if let Ok(resp_table) = self.lua().create_table() {
                 match result {
                     crate::core::engine::execute::HttpResult::Ok(resp) => {
                         let _ = resp_table.set("status", resp.status);
-                        if let Ok(headers_tbl) = self.lua.create_table() {
+                        if let Ok(headers_tbl) = self.lua().create_table() {
                             for (k, v) in &resp.headers {
                                 let _ = headers_tbl.set(k.as_str(), v.as_str());
                             }
@@ -3098,7 +3224,7 @@ impl PluginManager {
                 let _ = f.call::<LuaTable, ()>(resp_table);
             }
         }
-        self.lua
+        self.lua()
             .remove_app_data::<PluginCallContext>()
             .unwrap_or_default()
     }
@@ -3226,17 +3352,17 @@ impl PluginManager {
         PluginCallContext,
         Result<Option<Vec<PluginCompletionItemSpec>>, String>,
     ) {
-        self.lua.set_app_data(ctx);
+        self.lua().set_app_data(ctx);
         let f = {
             let sources = self.completion_sources.borrow();
             sources
                 .get(&id)
-                .and_then(|s| self.lua.registry_value::<LuaFunction>(&s.callback).ok())
+                .and_then(|s| self.lua().registry_value::<LuaFunction>(&s.callback).ok())
         };
         let result = match f {
             None => Ok(None),
             Some(f) => {
-                let ctx_table = match self.lua.create_table() {
+                let ctx_table = match self.lua().create_table() {
                     Ok(t) => {
                         let _ = t.set("buf", call.buf);
                         let _ = t.set("line", call.line_1indexed as i64);
@@ -3270,7 +3396,7 @@ impl PluginManager {
         Result<Option<Vec<PluginCompletionItemSpec>>, String>,
     ) {
         let ctx = self
-            .lua
+            .lua()
             .remove_app_data::<PluginCallContext>()
             .unwrap_or_default();
         (ctx, result)
@@ -3313,21 +3439,21 @@ impl PluginManager {
         paths: Vec<PathBuf>,
         ctx: PluginCallContext,
     ) -> PluginCallContext {
-        self.lua.set_app_data(ctx);
+        self.lua().set_app_data(ctx);
         let f = {
             let cbs = self.fs_callbacks.borrow();
             cbs.get(&id)
-                .and_then(|c| self.lua.registry_value::<LuaFunction>(&c.on_batch).ok())
+                .and_then(|c| self.lua().registry_value::<LuaFunction>(&c.on_batch).ok())
         };
         if let Some(f) = f {
-            if let Ok(t) = self.lua.create_table() {
+            if let Ok(t) = self.lua().create_table() {
                 for (i, path) in paths.iter().enumerate() {
                     let _ = t.set(i + 1, path.to_string_lossy().into_owned());
                 }
                 let _ = f.call::<LuaTable, ()>(t);
             }
         }
-        self.lua
+        self.lua()
             .remove_app_data::<PluginCallContext>()
             .unwrap_or_default()
     }
@@ -3347,16 +3473,16 @@ impl PluginManager {
         matches: Vec<crate::core::project_search::FsGrepMatch>,
         ctx: PluginCallContext,
     ) -> PluginCallContext {
-        self.lua.set_app_data(ctx);
+        self.lua().set_app_data(ctx);
         let f = {
             let cbs = self.fs_callbacks.borrow();
             cbs.get(&id)
-                .and_then(|c| self.lua.registry_value::<LuaFunction>(&c.on_batch).ok())
+                .and_then(|c| self.lua().registry_value::<LuaFunction>(&c.on_batch).ok())
         };
         if let Some(f) = f {
-            if let Ok(t) = self.lua.create_table() {
+            if let Ok(t) = self.lua().create_table() {
                 for (i, m) in matches.iter().enumerate() {
-                    if let Ok(entry) = self.lua.create_table() {
+                    if let Ok(entry) = self.lua().create_table() {
                         let _ = entry.set("path", m.path.to_string_lossy().into_owned());
                         let _ = entry.set("line", m.line + 1);
                         let _ = entry.set("col", m.col + 1);
@@ -3367,7 +3493,7 @@ impl PluginManager {
                 let _ = f.call::<LuaTable, ()>(t);
             }
         }
-        self.lua
+        self.lua()
             .remove_app_data::<PluginCallContext>()
             .unwrap_or_default()
     }
@@ -3376,16 +3502,16 @@ impl PluginManager {
     /// grep has finished delivering every batch. Never fires for a
     /// cancelled handle (see `Engine::plugin_api_fs_cancel`).
     pub(crate) fn call_fs_done(&self, id: u64, ctx: PluginCallContext) -> PluginCallContext {
-        self.lua.set_app_data(ctx);
+        self.lua().set_app_data(ctx);
         let f = {
             let cbs = self.fs_callbacks.borrow();
             cbs.get(&id)
-                .and_then(|c| self.lua.registry_value::<LuaFunction>(&c.on_done).ok())
+                .and_then(|c| self.lua().registry_value::<LuaFunction>(&c.on_done).ok())
         };
         if let Some(f) = f {
             let _ = f.call::<(), ()>(());
         }
-        self.lua
+        self.lua()
             .remove_app_data::<PluginCallContext>()
             .unwrap_or_default()
     }
@@ -3476,43 +3602,43 @@ impl PluginManager {
         item_id: u64,
         ctx: PluginCallContext,
     ) -> PluginCallContext {
-        self.lua.set_app_data(ctx);
+        self.lua().set_app_data(ctx);
         let (on_select, data) = {
             let pickers = self.pickers.borrow();
             let on_select = pickers
                 .get(&id)
                 .and_then(|p| p.on_select.as_ref())
-                .and_then(|k| self.lua.registry_value::<LuaFunction>(k).ok());
+                .and_then(|k| self.lua().registry_value::<LuaFunction>(k).ok());
             let data = pickers
                 .get(&id)
                 .and_then(|p| p.items.get(&item_id))
                 .and_then(|e| e.data.as_ref())
-                .and_then(|k| self.lua.registry_value::<LuaValue>(k).ok())
+                .and_then(|k| self.lua().registry_value::<LuaValue>(k).ok())
                 .unwrap_or(LuaValue::Nil);
             (on_select, data)
         };
         if let Some(f) = on_select {
             let _ = f.call::<LuaValue, ()>(data);
         }
-        self.lua
+        self.lua()
             .remove_app_data::<PluginCallContext>()
             .unwrap_or_default()
     }
 
     /// Fire picker `id`'s `on_cancel` callback with no arguments.
     pub(crate) fn call_picker_cancel(&self, id: u64, ctx: PluginCallContext) -> PluginCallContext {
-        self.lua.set_app_data(ctx);
+        self.lua().set_app_data(ctx);
         let on_cancel = {
             let pickers = self.pickers.borrow();
             pickers
                 .get(&id)
                 .and_then(|p| p.on_cancel.as_ref())
-                .and_then(|k| self.lua.registry_value::<LuaFunction>(k).ok())
+                .and_then(|k| self.lua().registry_value::<LuaFunction>(k).ok())
         };
         if let Some(f) = on_cancel {
             let _ = f.call::<(), ()>(());
         }
-        self.lua
+        self.lua()
             .remove_app_data::<PluginCallContext>()
             .unwrap_or_default()
     }
@@ -3527,18 +3653,18 @@ impl PluginManager {
         query: &str,
         ctx: PluginCallContext,
     ) -> PluginCallContext {
-        self.lua.set_app_data(ctx);
+        self.lua().set_app_data(ctx);
         let on_query = {
             let pickers = self.pickers.borrow();
             pickers
                 .get(&id)
                 .and_then(|p| p.on_query.as_ref())
-                .and_then(|k| self.lua.registry_value::<LuaFunction>(k).ok())
+                .and_then(|k| self.lua().registry_value::<LuaFunction>(k).ok())
         };
         if let Some(f) = on_query {
             let _ = f.call::<String, ()>(query.to_string());
         }
-        self.lua
+        self.lua()
             .remove_app_data::<PluginCallContext>()
             .unwrap_or_default()
     }
@@ -3658,8 +3784,8 @@ impl PluginManager {
         let Some(stored) = self.views.get(name) else {
             return (ctx, Err(format!("no registered view named {name:?}")));
         };
-        self.lua.set_app_data(ctx);
-        let result = match self.lua.registry_value::<LuaFunction>(&stored.render) {
+        self.lua().set_app_data(ctx);
+        let result = match self.lua().registry_value::<LuaFunction>(&stored.render) {
             Ok(f) => match f.call::<LuaTable, LuaValue>(self.view_ctx_table(name)) {
                 Ok(LuaValue::Table(t)) => lua_table_to_view(&t).map_err(|e| e.to_string()),
                 Ok(LuaValue::Nil) => Ok(crate::core::plugin_ui::PluginView::default()),
@@ -3671,7 +3797,7 @@ impl PluginManager {
             Err(e) => Err(e.to_string()),
         };
         let ctx = self
-            .lua
+            .lua()
             .remove_app_data::<PluginCallContext>()
             .unwrap_or_default();
         (ctx, result)
@@ -3692,13 +3818,13 @@ impl PluginManager {
         let Some(key) = stored.on_event.as_ref() else {
             return ctx;
         };
-        self.lua.set_app_data(ctx);
-        if let Ok(f) = self.lua.registry_value::<LuaFunction>(key) {
+        self.lua().set_app_data(ctx);
+        if let Ok(f) = self.lua().registry_value::<LuaFunction>(key) {
             if let Ok(tbl) = self.view_event_table(event) {
                 let _ = f.call::<(LuaTable, LuaTable), ()>((self.view_ctx_table(&event.view), tbl));
             }
         }
-        self.lua
+        self.lua()
             .remove_app_data::<PluginCallContext>()
             .unwrap_or_default()
     }
@@ -3710,10 +3836,10 @@ impl PluginManager {
     /// `ctx` only names *which* view is being rendered, so one Lua function
     /// can serve several registered views.
     fn view_ctx_table(&self, view: &str) -> LuaTable<'_> {
-        let tbl = self.lua.create_table().unwrap_or_else(|_| {
+        let tbl = self.lua().create_table().unwrap_or_else(|_| {
             // `create_table` only fails on OOM; there is no useful fallback, and
             // an empty table keeps the signature infallible for callers.
-            self.lua.create_table().expect("lua table")
+            self.lua().create_table().expect("lua table")
         });
         let _ = tbl.set("view", view);
         tbl
@@ -3726,7 +3852,7 @@ impl PluginManager {
         event: &crate::core::plugin_ui::PluginViewEvent,
     ) -> LuaResult<LuaTable<'_>> {
         use crate::core::plugin_ui::ViewEventKind;
-        let tbl = self.lua.create_table()?;
+        let tbl = self.lua().create_table()?;
         tbl.set("view", event.view.as_str())?;
         tbl.set("widget_id", event.widget_id.as_str())?;
         tbl.set("kind", event.kind.kind_name())?;
@@ -3778,7 +3904,7 @@ impl PluginManager {
                 tbl.set("series_idx", *series_idx as i64)?
             }
             ViewEventKind::SelectionChanged { indices } => {
-                let lua_indices = self.lua.create_table()?;
+                let lua_indices = self.lua().create_table()?;
                 for (i, idx) in indices.iter().enumerate() {
                     lua_indices.set(i + 1, *idx as i64)?;
                 }
@@ -7565,6 +7691,113 @@ mod tests {
         let (found, ctx) = pm.call_command("Hello", "world", ctx);
         assert!(found);
         assert_eq!(ctx.message.as_deref(), Some("Hello: world"));
+    }
+
+    /// `ui.widget` and `ui.tree` build a descriptor through `quadraui_lua`
+    /// (installed onto the same VM `vimcode.*` runs in — see
+    /// [`PluginManager::new`]), and the widget-shaped one is retained
+    /// (`PluginManager::ui_widget`) across the call that built it, by id.
+    #[test]
+    fn test_ui_widget_and_tree_build_and_retain_a_descriptor() {
+        let dir = std::env::temp_dir().join("vc_plugin_test_ui_widget");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_temp_plugin(
+            &dir,
+            "uiwidget",
+            r#"
+            ui.widget("switch", { id = "sw:1", value = false })
+            ui.tree({ id = "sw:tree", switch = { id = "sw:tree", value = false } })
+            "#,
+        );
+
+        let mut pm = PluginManager::new().unwrap();
+        pm.load_plugins_dir(&dir, &[]);
+
+        assert_eq!(pm.plugins.len(), 1);
+        assert!(pm.plugins[0].error.is_none(), "{:?}", pm.plugins[0].error);
+
+        let (kind, value) = pm
+            .ui_widget("sw:1")
+            .expect("ui.widget's descriptor should be retained by id");
+        assert_eq!(kind, "switch");
+        assert_eq!(value["value"], serde_json::json!(false));
+    }
+
+    /// A `quadraui::UiEvent` dispatched through `PluginManager::
+    /// dispatch_ui_event` reaches the `handle:on` Lua callback registered
+    /// for it, and that callback can call a `vimcode.*` immediate API
+    /// (`vimcode.message`) — the context it writes into comes back out
+    /// through the returned, updated `PluginCallContext`, exactly like a
+    /// `vimcode.command`/`vimcode.on` callback's would.
+    #[test]
+    fn test_ui_event_dispatch_reaches_callback_and_calls_immediate_api() {
+        let dir = std::env::temp_dir().join("vc_plugin_test_ui_event");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_temp_plugin(
+            &dir,
+            "uievent",
+            r#"
+            local h = ui.widget("switch", { id = "sw:1", value = false })
+            h:on("SwitchToggled", function(event)
+                vimcode.message("toggled: " .. tostring(event.value))
+            end)
+            "#,
+        );
+
+        let mut pm = PluginManager::new().unwrap();
+        pm.load_plugins_dir(&dir, &[]);
+        assert!(pm.plugins[0].error.is_none());
+
+        let ctx = PluginCallContext::default();
+        let ctx = pm.dispatch_ui_event(
+            &quadraui::UiEvent::SwitchToggled {
+                widget: quadraui::WidgetId::new("sw:1"),
+                value: true,
+            },
+            ctx,
+        );
+        assert_eq!(ctx.message.as_deref(), Some("toggled: true"));
+        assert!(pm.take_ui_errors().is_empty());
+    }
+
+    /// A Lua error raised inside a `ui.widget` callback is caught by
+    /// `quadraui_lua` and queued through `LuaUiHost::report_error`
+    /// (`PluginManager::take_ui_errors`) — it never panics and never
+    /// unwinds into `dispatch_ui_event`'s own caller.
+    #[test]
+    fn test_ui_event_callback_error_is_reported_not_panicked() {
+        let dir = std::env::temp_dir().join("vc_plugin_test_ui_event_error");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_temp_plugin(
+            &dir,
+            "uieventerr",
+            r#"
+            local h = ui.widget("switch", { id = "sw:err", value = false })
+            h:on("SwitchToggled", function(event) error("boom") end)
+            "#,
+        );
+
+        let mut pm = PluginManager::new().unwrap();
+        pm.load_plugins_dir(&dir, &[]);
+        assert!(pm.plugins[0].error.is_none());
+
+        // Must not panic -- this call returning at all is what this test
+        // is checking.
+        let ctx = pm.dispatch_ui_event(
+            &quadraui::UiEvent::SwitchToggled {
+                widget: quadraui::WidgetId::new("sw:err"),
+                value: true,
+            },
+            PluginCallContext::default(),
+        );
+        assert!(ctx.message.is_none());
+
+        let errors = pm.take_ui_errors();
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("boom"), "{errors:?}");
     }
 
     #[test]
