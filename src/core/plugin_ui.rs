@@ -399,11 +399,11 @@ pub enum ViewBody {
         footer: Option<Vec<String>>,
         /// When true, reserves a 1-cell/pixel margin on every edge and
         /// paints it as a rounded frame, via `quadraui::DataTable`'s own
-        /// `bordered: bool` field (TUI: `crate::tui::draw_data_table`'s
-        /// `╭─╮ │ ╰─╯` frame; GTK/macOS/Win: the content area is inset by
-        /// the reserved margin, but these backends don't paint a frame in
-        /// it yet). Hit-testing accounts for the inset automatically via
-        /// `DataTableLayout::inset_x`/`inset_y`.
+        /// `bordered: bool` field — the same backend-neutral frame on
+        /// every backend, since the widget contract paints it once inside
+        /// `DataTable`'s own primitive rather than per backend. Hit-testing
+        /// accounts for the inset automatically via `DataTableLayout::
+        /// inset_x`/`inset_y`.
         #[serde(default)]
         bordered: bool,
     },
