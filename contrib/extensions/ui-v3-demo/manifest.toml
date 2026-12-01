@@ -1,0 +1,17 @@
+name = "ui-v3-demo"
+display_name = "UI v3 Demo"
+description = "Worked example of the v3 View API (EXTENSIONS.md): placement, the [ui] sandbox allow-list, view lifecycle, and an event callback."
+version = "0.1.0"
+
+# Pure-Lua extension: no LSP/DAP server, no filetype activation. The whole
+# surface is one `ui.widget("form", ...)` placed via `vimcode.ui.open`.
+scripts = ["ui_v3_demo.lua"]
+
+# Declares only "form" — the one `ui.widget` kind these scripts build.
+# `:UiV3DemoTryDeniedKind` deliberately builds an undeclared kind
+# ("switch") to prove this allow-list is enforced, not decorative.
+# `services` is omitted, so every host service stays allowed by default
+# (see UiConfig's own doc in src/core/extensions.rs) — this extension
+# calls no host service at all, so there is nothing to restrict there.
+[ui]
+kinds = ["form"]

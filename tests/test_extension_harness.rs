@@ -16,6 +16,12 @@
 //! aren't covered by either fixture passing: a failing assertion exits
 //! non-zero and prints the screen dump, and a spec with no extension/spec
 //! at all fails cleanly instead of hanging or panicking.
+//!
+//! Also covers `contrib/extensions/ui-v3-demo` — EXTENSIONS.md's own
+//! worked example for the View API section, checked in as a real
+//! extension rather than a `tests/fixtures/extensions` fixture, so a
+//! change to the doc's code sample and a change to what actually ships
+//! can't silently drift apart.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -27,6 +33,14 @@ use std::process::{Command, Output};
 fn fixture_ext(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/extensions")
+        .join(name)
+}
+
+/// `contrib/extensions/<name>`, as an absolute path — a real, shipped
+/// extension rather than a `tests/fixtures/extensions` test-only fixture.
+fn contrib_ext(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("contrib/extensions")
         .join(name)
 }
 
@@ -186,6 +200,33 @@ fn ui_widget_key_demo_fixture_passes() {
     assert!(
         output.status.success(),
         "ui_widget_key_demo spec must pass; status: {:?}\nstdout: {stdout}\nstderr: {stderr}",
+        output.status.code()
+    );
+    assert!(
+        stdout.contains("PASS:"),
+        "expected a PASS line; got stdout: {stdout}\nstderr: {stderr}"
+    );
+}
+
+/// The checked-in `contrib/extensions/ui-v3-demo` (EXTENSIONS.md's View
+/// API worked example) must pass — proving, through the same CLI path a
+/// real extension's own CI would use, that placement (`vimcode.ui.open`
+/// with `placement = "tab"`), the `[ui]` sandbox allow-list (an
+/// undeclared `ui.widget` kind is refused), view lifecycle
+/// (`view:update`/`view:close`/`vimcode.ui.close_view`) and an event
+/// callback (`handle:on("Form", ...)`) all work exactly as the doc
+/// describes them.
+#[test]
+fn ui_v3_demo_fixture_passes() {
+    let ext_dir = contrib_ext("ui-v3-demo");
+    let spec = ext_dir.join("tests/basic_spec.lua");
+    let output = run_test_extension(&ext_dir, &spec);
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "contrib/extensions/ui-v3-demo spec must pass; status: {:?}\nstdout: {stdout}\nstderr: {stderr}",
         output.status.code()
     );
     assert!(
