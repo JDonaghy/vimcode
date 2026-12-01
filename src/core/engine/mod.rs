@@ -3494,6 +3494,24 @@ pub struct Engine {
     /// clearing it there keeps a stale one-shot launch condition from
     /// outliving the launch it described.
     file_argument_startup: bool,
+    /// The clamped sidebar width restored from the current workspace's saved
+    /// session (set by [`Engine::apply_saved_sidebar_width`]), if any.
+    /// `None` when no workspace has been restored yet, or its saved
+    /// session never resized the sidebar.
+    ///
+    /// `self.app_shell.sidebar_width()` already carries this same value
+    /// once restored (that's what every resize path — mouse drag, Alt+Left/
+    /// Right — reads and mutates), but `self.app_shell`'s own construction-
+    /// time default (`quadraui::ShellView::new`'s hardcoded line-height
+    /// multiple) is a backend-agnostic placeholder, not any particular
+    /// backend's real default width — that real default
+    /// (`UnitProfile::sidebar_width_lh`) is only known once `App::units` is
+    /// built, after the engine already exists. `App::shell_config` reads
+    /// this field to tell "a session genuinely restored a width" apart
+    /// from "the shadow is still sitting at its generic placeholder",
+    /// so a workspace that was never resized still opens at the correct
+    /// per-backend default instead of that placeholder.
+    pub(crate) sidebar_width_restored_lh: Option<f32>,
     /// Snapshot of user settings before any workspace/folder overlay was applied.
     /// Set when entering a workspace, restored when leaving. `None` if no overlay active.
     pub base_settings: Option<Box<Settings>>,
@@ -5702,6 +5720,7 @@ impl Engine {
             workspace_file: None,
             workspace_root: Some(cwd.clone()),
             file_argument_startup: false,
+            sidebar_width_restored_lh: None,
             base_settings: None,
             explorer_has_focus: false,
             search_has_focus: false,

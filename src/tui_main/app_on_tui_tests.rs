@@ -4144,6 +4144,150 @@ mod tests {
                 },
             );
         }
+
+        /// A per-workspace session remembers the sidebar's resized width
+        /// across a restart.
+        ///
+        /// Drives the full lifecycle through the real production path —
+        /// `Engine::open_folder` / `Engine::apply_saved_sidebar_width`, not a
+        /// direct call into either — and asserts on the painted editor
+        /// marker's column, the same proof
+        /// `alt_right_widens_the_painted_sidebar_via_shell_app` above uses
+        /// (CLAUDE.md rule 1: rendered output, not state):
+        ///
+        /// 1. Open workspace A, widen the sidebar 10 columns with Alt+Right.
+        /// 2. "Save and close": write the session file
+        ///    `SessionState::save_for_workspace` would have produced —
+        ///    that save path is a no-op under `#[cfg(test)]` (see its own
+        ///    doc), so this writes it directly, the same pattern
+        ///    `core::engine::tests::test_startup_without_session_restore_
+        ///    ignores_workspace_session` uses.
+        /// 3. Re-open A in a fresh `Engine`/driver: the sidebar must still
+        ///    paint at the widened width.
+        /// 4. Open a different workspace B: it must paint at the default
+        ///    width, untouched by A's saved session.
+        #[test]
+        fn sidebar_width_persists_per_workspace_across_reopen_2227() {
+            let dir_a = crate::harness::scratch_dir("vc2227_sidebar_persist_a");
+            let dir_b = crate::harness::scratch_dir("vc2227_sidebar_persist_b");
+            let _ = std::fs::remove_dir_all(&dir_a);
+            let _ = std::fs::remove_dir_all(&dir_b);
+            std::fs::create_dir_all(&dir_a).unwrap();
+            std::fs::create_dir_all(&dir_b).unwrap();
+            let _ = std::fs::remove_file(
+                crate::core::session::SessionState::session_path_for_workspace(&dir_a),
+            );
+            let _ = std::fs::remove_file(
+                crate::core::session::SessionState::session_path_for_workspace(&dir_b),
+            );
+
+            // Builds the engine for `dir` through the real `open_folder`
+            // chdir path, inside its own `CwdGuard` scope — mirrors
+            // `tab_bar_click_reveals_and_highlights_active_file_in_explorer_1903`
+            // above: the guard must drop *before* `conformance_harness`
+            // takes its `CwdReadGuard`, or the two self-deadlock on this
+            // thread (see `crate::test_cwd`'s module doc).
+            fn open_workspace_engine(dir: &std::path::Path) -> crate::core::Engine {
+                let _cwd = crate::test_cwd::CwdGuard::new();
+                let mut engine = plain_engine();
+                engine.open_folder(dir);
+                engine.app_shell.show_panel(&quadraui::WidgetId::new(
+                    crate::core::engine::sidebar::PANEL_EXPLORER,
+                ));
+                engine.session.explorer_visible = true;
+                engine.buffer_mut().insert(0, "ZQXW2227");
+                engine
+            }
+
+            fn marker_x(
+                driver: &mut quadraui::tui::testing::TuiDriver<impl quadraui::AppLogic>,
+            ) -> f32 {
+                driver
+                    .find_bounds("ZQXW2227")
+                    .expect("the editor marker must paint")
+                    .x
+            }
+
+            fn alt_right(driver: &mut quadraui::tui::testing::TuiDriver<impl quadraui::AppLogic>) {
+                driver.dispatch(quadraui::UiEvent::KeyPressed {
+                    key: quadraui::Key::Named(quadraui::NamedKey::Right),
+                    modifiers: quadraui::Modifiers {
+                        alt: true,
+                        ..Default::default()
+                    },
+                    repeat: false,
+                });
+            }
+
+            // 1. Open workspace A, widen the sidebar with Alt-resize.
+            let mut h = crate::tui_main::testing::conformance_harness(
+                open_workspace_engine(&dir_a),
+                120,
+                24,
+            );
+            let default_x = marker_x(&mut h.driver);
+            for _ in 0..10 {
+                alt_right(&mut h.driver);
+            }
+            let widened_x = marker_x(&mut h.driver);
+            assert_eq!(
+                widened_x,
+                default_x + 10.0,
+                "precondition: 10x Alt+Right must widen the painted sidebar \
+                 by 10 columns; screen:\n{}",
+                h.driver.screen()
+            );
+            let widened_width = h.engine.borrow().app_shell.sidebar_width();
+            // `h` holds a `CwdReadGuard` for its whole lifetime (see
+            // `crate::test_cwd`'s module doc) — drop it now, before the next
+            // `open_workspace_engine` call takes a `CwdGuard` *write* lock on
+            // this same thread, or the two deadlock.
+            drop(h);
+
+            // 2. "Save and close": write the fixture session file the real
+            // save path would have produced.
+            let mut ws_session = crate::core::session::SessionState::default();
+            ws_session.sidebar_width_lh = Some(widened_width);
+            let session_path =
+                crate::core::session::SessionState::session_path_for_workspace(&dir_a);
+            std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+            std::fs::write(
+                &session_path,
+                serde_json::to_string_pretty(&ws_session).unwrap(),
+            )
+            .unwrap();
+
+            // 3. Re-open A: the sidebar paints at the widened width.
+            let mut h2 = crate::tui_main::testing::conformance_harness(
+                open_workspace_engine(&dir_a),
+                120,
+                24,
+            );
+            let reopened_x = marker_x(&mut h2.driver);
+            assert_eq!(
+                reopened_x,
+                widened_x,
+                "re-opening a workspace with a saved sidebar width must \
+                 paint at that width, not the default; screen:\n{}",
+                h2.driver.screen()
+            );
+            drop(h2);
+
+            // 4. Open workspace B: it paints at the default width.
+            let mut h3 = crate::tui_main::testing::conformance_harness(
+                open_workspace_engine(&dir_b),
+                120,
+                24,
+            );
+            let other_x = marker_x(&mut h3.driver);
+            assert_eq!(
+                other_x,
+                default_x,
+                "a different workspace that never saved a sidebar width \
+                 must open at the default width; screen:\n{}",
+                h3.driver.screen()
+            );
+        }
     }
 
     // Driver-tier black-box coverage for VS Code-mode keybindings
@@ -6294,7 +6438,7 @@ mod tests {
     }
 
     // ─────────────────────────────────────────────────────────────────────────
-    // Fixed-height preview pickers (#2226): grep and the file finder both
+    // Fixed-height preview pickers: grep and the file finder both
     // resolve a result to a single file location and paint a preview pane
     // beside the result list, so their popup must claim the full row
     // budget regardless of `item_count` — never shrink the preview to a

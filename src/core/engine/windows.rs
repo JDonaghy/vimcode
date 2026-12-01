@@ -3619,6 +3619,7 @@ impl Engine {
         }
         // Prefer per-workspace session if one exists for cwd
         let ws_session = SessionState::load_for_workspace(&self.cwd.clone());
+        self.apply_saved_sidebar_width(&ws_session);
 
         // Merge workspace file positions into current session.
         if !ws_session.open_files.is_empty() || ws_session.group_layout.is_some() {

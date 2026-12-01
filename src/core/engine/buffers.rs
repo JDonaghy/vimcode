@@ -4061,6 +4061,7 @@ impl Engine {
 
         // Load per-project session (restores open files + positions)
         let ws_session = SessionState::load_for_workspace(&canonical);
+        self.apply_saved_sidebar_width(&ws_session);
         // Restore open files from session
         let open_files: Vec<PathBuf> = ws_session.open_files.clone();
         let active_file = ws_session.active_file.clone();
@@ -4286,6 +4287,37 @@ impl Engine {
         }
     }
 
+    /// Apply a loaded per-workspace [`SessionState`]'s saved sidebar width
+    /// (if any) onto the shadow `self.app_shell`, clamped to the shared
+    /// Alt-resize rung's range. Called from both workspace-restore sites —
+    /// [`Engine::open_folder`] (an explicit "Open Folder"/recent-workspace
+    /// switch) and [`Engine::restore_session_files`] (startup with no CLI
+    /// file argument, which reads a per-workspace session independently
+    /// rather than going through `open_folder`) — so a saved width is
+    /// honoured on every path that can restore a workspace at all.
+    ///
+    /// `None` (no saved width — a fresh workspace, or a session that
+    /// never resized the sidebar) leaves whatever width the shell already
+    /// has (its backend default).
+    /// `set_sidebar_width` clamps against `self.app_shell`'s own
+    /// `min_sidebar_width`/`max_sidebar_width` (quadraui defaults,
+    /// 8.0..800.0), which is wider than the shared Alt-resize rung's
+    /// `render::ALT_SIDEBAR_WIDTH_MIN`/`MAX` (15..150) every backend's
+    /// `ShellConfig` is actually built with — clamp to that narrower,
+    /// shared range explicitly first so a width saved outside it (a
+    /// hand-edited session file, or a future narrower rung) can never push
+    /// the editor area off-screen on reopen.
+    pub(crate) fn apply_saved_sidebar_width(&mut self, ws_session: &SessionState) {
+        if let Some(width) = ws_session.sidebar_width_lh {
+            let clamped = width.clamp(
+                crate::render::ALT_SIDEBAR_WIDTH_MIN as f32,
+                crate::render::ALT_SIDEBAR_WIDTH_MAX as f32,
+            );
+            self.app_shell.set_sidebar_width(clamped);
+            self.sidebar_width_restored_lh = Some(clamped);
+        }
+    }
+
     /// Save per-workspace session state (open files, cursor positions).
     pub fn save_session_for_workspace(&self, root: &Path) {
         let mut ws_session = SessionState::default();
@@ -4339,6 +4371,12 @@ impl Engine {
         }
         // Save the full recursive tree layout (new format).
         ws_session.group_layout = Some(self.build_session_group_layout(&self.group_layout));
+        // `self.app_shell` is the shadow `ShellView` every backend's resize
+        // path (mouse drag via `sync_shell_event_shadow`, Alt-resize via
+        // `App::handle_key_press`) keeps mirrored to the real, live width —
+        // see those call sites' own docs. Saving its current value here is
+        // what makes a resize survive a restart at all.
+        ws_session.sidebar_width_lh = Some(self.app_shell.sidebar_width());
         ws_session.save_for_workspace(root).ok();
     }
 
@@ -4540,5 +4578,102 @@ mod netrw_build_listing_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod sidebar_width_restore_tests {
+    use super::{Engine, SessionState};
+    use crate::test_cwd::CwdGuard;
+
+    /// Writes `width` as the per-workspace saved sidebar width for `dir`.
+    /// `SessionState::save_for_workspace` is a no-op under `#[cfg(test)]`
+    /// (see its own doc), so — matching the established pattern in
+    /// `core::engine::tests::test_startup_without_session_restore_ignores_
+    /// workspace_session` — this writes the fixture session file directly.
+    fn write_saved_sidebar_width(dir: &std::path::Path, width: f32) {
+        let mut ws_session = SessionState::default();
+        ws_session.sidebar_width_lh = Some(width);
+        let path = SessionState::session_path_for_workspace(dir);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, serde_json::to_string_pretty(&ws_session).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn open_folder_applies_a_saved_width_within_range() {
+        let _cwd = CwdGuard::new();
+        let dir = crate::harness::scratch_dir("vc2227_sidebar_width_in_range");
+        std::fs::create_dir_all(&dir).unwrap();
+        write_saved_sidebar_width(&dir, 42.0);
+
+        let mut engine = Engine::new();
+        engine.open_folder(&dir);
+
+        assert_eq!(
+            engine.app_shell.sidebar_width(),
+            42.0,
+            "an in-range saved width must be applied verbatim on open_folder"
+        );
+    }
+
+    #[test]
+    fn open_folder_clamps_an_out_of_range_saved_width() {
+        let _cwd = CwdGuard::new();
+        let dir = crate::harness::scratch_dir("vc2227_sidebar_width_too_wide");
+        std::fs::create_dir_all(&dir).unwrap();
+        write_saved_sidebar_width(&dir, 9999.0);
+
+        let mut engine = Engine::new();
+        engine.open_folder(&dir);
+
+        assert_eq!(
+            engine.app_shell.sidebar_width(),
+            crate::render::ALT_SIDEBAR_WIDTH_MAX as f32,
+            "a saved width outside the shared Alt-resize range must be \
+             clamped on open, never pushing the editor area off-screen"
+        );
+    }
+
+    #[test]
+    fn open_folder_leaves_width_untouched_without_a_saved_session() {
+        let _cwd = CwdGuard::new();
+        let dir = crate::harness::scratch_dir("vc2227_sidebar_width_no_session");
+        std::fs::create_dir_all(&dir).unwrap();
+        let _ = std::fs::remove_file(SessionState::session_path_for_workspace(&dir));
+
+        let mut engine = Engine::new();
+        engine.app_shell.set_sidebar_width(77.0);
+        engine.open_folder(&dir);
+
+        assert_eq!(
+            engine.app_shell.sidebar_width(),
+            77.0,
+            "a workspace with no saved width must not disturb whatever \
+             width the shell already has"
+        );
+    }
+
+    /// Same contract as `open_folder_applies_a_saved_width_within_range`,
+    /// but through [`Engine::restore_session_files`] — the startup path a
+    /// no-CLI-argument launch (`cd workspace && vimcode`) takes instead of
+    /// [`Engine::open_folder`]. Reads `self.cwd` directly rather than
+    /// chdir-ing, so no [`CwdGuard`] is needed here.
+    #[test]
+    fn restore_session_files_applies_a_saved_width() {
+        let dir = crate::harness::scratch_dir("vc2227_sidebar_width_restore_session_files");
+        std::fs::create_dir_all(&dir).unwrap();
+        write_saved_sidebar_width(&dir, 42.0);
+
+        let mut engine = Engine::new_for_test();
+        engine.cwd = dir.clone();
+        engine.workspace_root = Some(dir);
+        engine.restore_session_files();
+
+        assert_eq!(
+            engine.app_shell.sidebar_width(),
+            42.0,
+            "a saved width must also be applied on the no-CLI-argument \
+             startup path, not just an explicit open_folder"
+        );
     }
 }
