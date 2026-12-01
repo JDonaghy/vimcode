@@ -1457,6 +1457,212 @@ pub(crate) fn paint_plugin_view_widget(
     true
 }
 
+/// A generous, fixed cell-grid rect a `ViewBody::Widget` is laid out
+/// against for [`handle_plugin_view_widget_key`], standing in for the
+/// rect the widget actually paints at. Tab/Shift-Tab/Enter/arrow handling
+/// reads a widget's own tab order and field ids, not the exact size it
+/// happens to paint at — the same rationale `quadraui::compose`'s own
+/// `drive_in_cells` gives for a controller with no backend in reach.
+const WIDGET_KEY_LAYOUT_RECT: quadraui::Rect = quadraui::Rect::new(0.0, 0.0, 80.0, 24.0);
+
+/// The `quadraui::interactive::EventHost` [`handle_plugin_view_widget_key`]
+/// drives a `ViewBody::Widget`'s `DynWidget::handle` against: the widget
+/// is the whole view, so it holds focus on every part — there is no
+/// keyboard chrome around it competing for focus the way a real paint
+/// pass's `FocusTree` would arbitrate. Capture, cursor and redraw
+/// requests have nowhere further to go outside a real paint pass, so
+/// those are no-ops; every `EventHost::emit`ted event is collected for
+/// the caller to forward.
+#[derive(Default)]
+struct WidgetKeyHost {
+    emitted: Vec<quadraui::UiEvent>,
+}
+
+impl quadraui::interactive::EventHost for WidgetKeyHost {
+    fn is_focused(
+        &self,
+        _id: &quadraui::WidgetId,
+        _sub: Option<quadraui::interactive::SubTarget>,
+    ) -> bool {
+        true
+    }
+    fn request_focus(
+        &mut self,
+        _id: &quadraui::WidgetId,
+        _sub: Option<quadraui::interactive::SubTarget>,
+    ) {
+    }
+    fn capture_pointer(&mut self, _id: &quadraui::WidgetId) {}
+    fn release_pointer(&mut self) {}
+    fn set_cursor(&mut self, _cursor: quadraui::PointerShape) {}
+    fn request_redraw(&mut self) {}
+    fn emit(&mut self, event: quadraui::UiEvent) {
+        self.emitted.push(event);
+    }
+    fn units(&self) -> quadraui::primitive::Units {
+        quadraui::primitive::Units::Cells
+    }
+}
+
+/// The `quadraui::UiEvent` a `ViewBody::Widget`'s keyboard handling means
+/// by the engine's own `(key, ctrl, unicode)` vocabulary, or `None` for a
+/// key with no translation at all (a bare modifier, an unmapped function
+/// key with no `unicode`).
+///
+/// A named key (`Tab`, `BackTab`/`ISO_Left_Tab`, `Enter`/`Return`,
+/// `Escape`, arrows, `Home`/`End`, `PageUp`/`PageDown`, `BackSpace`,
+/// `Delete`, `Insert`, `F1`-`F24`) always becomes `KeyPressed` — the same
+/// spelling [`quadraui::NamedKey::name`] uses, so this stays the single
+/// reverse mapping of that table rather than drifting from it.
+///
+/// Otherwise, a `ctrl`-chorded character becomes `KeyPressed { key:
+/// Key::Char(c), .. }` (the same convention `combo_box_key_from` /
+/// `number_input_key_from` already use for a chord), since a widget's own
+/// accelerator/undo-redo matching — see `quadraui`'s own
+/// `EditIntent::from_key` — keys off a chord arriving as `RoutedEvent::
+/// Key`, never `RoutedEvent::Text`. An un-chorded character becomes
+/// `CharTyped(c)` instead, the same split `App::handle_dispatch`'s own
+/// `UiEvent::CharTyped` arm draws ("Ctrl-modified characters arrive via
+/// KeyPressed; CharTyped is for... printable characters") — the shape a
+/// text-editing widget's `RoutedEvent::Text` arm expects.
+fn widget_ui_event_from_key(
+    key: &str,
+    ctrl: bool,
+    unicode: Option<char>,
+) -> Option<quadraui::UiEvent> {
+    use quadraui::{Key, Modifiers, NamedKey, UiEvent};
+
+    let named = match key {
+        "Tab" => Some(NamedKey::Tab),
+        "BackTab" | "ISO_Left_Tab" => Some(NamedKey::BackTab),
+        "Enter" | "Return" => Some(NamedKey::Enter),
+        "Escape" => Some(NamedKey::Escape),
+        "BackSpace" => Some(NamedKey::Backspace),
+        "Delete" => Some(NamedKey::Delete),
+        "Insert" => Some(NamedKey::Insert),
+        "Home" => Some(NamedKey::Home),
+        "End" => Some(NamedKey::End),
+        "PageUp" | "Page_Up" => Some(NamedKey::PageUp),
+        "PageDown" | "Page_Down" => Some(NamedKey::PageDown),
+        "Up" => Some(NamedKey::Up),
+        "Down" => Some(NamedKey::Down),
+        "Left" => Some(NamedKey::Left),
+        "Right" => Some(NamedKey::Right),
+        _ => key
+            .strip_prefix('F')
+            .and_then(|rest| rest.parse::<u8>().ok())
+            .map(NamedKey::F),
+    };
+    let modifiers = Modifiers {
+        ctrl,
+        ..Default::default()
+    };
+    if let Some(named) = named {
+        return Some(UiEvent::KeyPressed {
+            key: Key::Named(named),
+            modifiers,
+            repeat: false,
+        });
+    }
+
+    let c = unicode.filter(|c| !c.is_control())?;
+    if ctrl {
+        Some(UiEvent::KeyPressed {
+            key: Key::Char(c),
+            modifiers,
+            repeat: false,
+        })
+    } else {
+        Some(UiEvent::CharTyped(c))
+    }
+}
+
+/// Keyboard handling for a `ViewBody::Widget`-kind view: decodes the
+/// current widget via `PluginManager::ui_widget` (the same decode
+/// [`paint_plugin_view_widget`] runs at paint time), converts the raw key
+/// into a [`quadraui::UiEvent::KeyPressed`]/[`quadraui::UiEvent::
+/// CharTyped`] via [`widget_ui_event_from_key`], routes it through
+/// [`quadraui::compose::routed_event`], and runs the result against the
+/// widget's own `DynWidget::handle` — the type-erased half of the same
+/// contract every quadraui widget implements, kept kind-agnostic so a new
+/// `ui.widget` kind needs no new arm here.
+///
+/// Widget state is read/written through [`quadraui::with_widget_states`],
+/// the same per-thread store [`quadraui::DrawsPrimitives::draw_dyn`]
+/// reads from at paint time, so a keystroke's state mutation (e.g. a
+/// `Form`'s focused field, a `Switch`'s toggled value) is visible the
+/// very next paint with no round trip through this module. The widget is
+/// laid out against a fixed [`WIDGET_KEY_LAYOUT_RECT`] rather than its
+/// real painted rect — see that constant's doc for why a widget's
+/// keyboard handling doesn't need the real one.
+///
+/// Returns `false` when `name` isn't a `Widget`-kind view, no plugin
+/// manager is installed, the widget's id has no retained descriptor
+/// (closed, or never built), decoding its kind fails, the key has no
+/// `quadraui::UiEvent` translation at all, or the widget's own `handle`
+/// answers [`quadraui::Handled::Ignored`] — so an unclaimed key still
+/// falls through to the sidebar's/tab's own generic panel chrome
+/// bindings (`q`/`Escape` to unfocus, `?` help, …), the same fallback
+/// every other body kind's key handling leaves open.
+///
+/// Every `quadraui::UiEvent` the widget's `handle` answers with
+/// ([`quadraui::Handled::Event`]) or emits along the way (via
+/// `quadraui::interactive::EventCx::emit`, collected by
+/// [`WidgetKeyHost`]) is forwarded through [`Engine::dispatch_ui_event`]
+/// — the same `handle:on(...)` bridge a mouse click on this widget
+/// already reaches through `handle_plugin_view_ui_event`.
+pub(crate) fn handle_plugin_view_widget_key(
+    engine: &mut Engine,
+    name: &str,
+    key: &str,
+    ctrl: bool,
+    unicode: Option<char>,
+) -> bool {
+    let Some(ViewBody::Widget { id }) = plugin_view_body(engine, name) else {
+        return false;
+    };
+    let id = id.clone();
+    let Some(event) = widget_ui_event_from_key(key, ctrl, unicode) else {
+        return false;
+    };
+    let Some(pm) = engine.plugin_manager.as_ref() else {
+        return false;
+    };
+    let Some((kind, value)) = pm.ui_widget(&id) else {
+        return false;
+    };
+    let Ok(widget) = quadraui::decode_widget(&kind, value) else {
+        return false;
+    };
+
+    let rect = WIDGET_KEY_LAYOUT_RECT;
+    let ctx = quadraui::primitive::LayoutCtx::new(1.0, 1.0, false);
+    let layout = widget.layout(&ctx, rect);
+    let Some(routed) = quadraui::compose::routed_event(&event, rect, &[]) else {
+        return false;
+    };
+
+    let widget_id = quadraui::WidgetId::new(id);
+    let (handled, emitted) = quadraui::with_widget_states(|states| {
+        let state = states.state_for(widget_id, widget.as_ref());
+        let mut host = WidgetKeyHost::default();
+        let mut cx = quadraui::interactive::EventCx::new(widget_id, &mut host);
+        let handled = widget.handle(state, &routed, layout.as_ref(), &mut cx);
+        (handled, host.emitted)
+    });
+
+    if handled.is_ignored() {
+        return false;
+    }
+    if let quadraui::Handled::Event(ui_event) = handled {
+        engine.dispatch_ui_event(&ui_event);
+    }
+    for ui_event in emitted {
+        engine.dispatch_ui_event(&ui_event);
+    }
+    true
+}
+
 // ── Chart ────────────────────────────────────────────────────────────────
 //
 // `Chart` has no scroll or selection state of its own — a data point can be

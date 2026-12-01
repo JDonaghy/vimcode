@@ -1,0 +1,8 @@
+name = "ui-widget-key-demo"
+display_name = "UI Widget Key Demo"
+description = "Fixture extension exercising keyboard routing into a vimcode.ui.open-placed form widget, for tests/test_extension_harness.rs."
+version = "0.1.0"
+scripts = ["init.lua"]
+
+[ui]
+kinds = ["form"]
