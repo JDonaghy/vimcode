@@ -16,22 +16,24 @@
 //! # Zero extension-specific Rust (epic #1403 / GOALS.md's Platform-
 //! Neutrality Rule)
 //!
-//! `rest_client.lua` is pure `vimcode.*` Lua — `vimcode.ui.register_view`,
-//! `vimcode.http.request`, `vimcode.json.{encode,decode}`,
+//! `rest_client.lua` is pure `vimcode.*`/`ui.*` Lua — `ui.widget`,
+//! `vimcode.ui.open`, `vimcode.http.request`, `vimcode.json.{encode,decode}`,
 //! `vimcode.storage.{get,set}`, `vimcode.command`. Nothing in this module
 //! adds extension-specific code to `src/core/`; every API the extension calls
 //! already shipped.
 //!
-//! # Six views, one hub
+//! # Seven views, one hub
 //!
 //! `rest_client.lua`'s own module doc explains the view split in detail;
-//! in short: the Request view (`rest_client_request`) is a field-stack hub
-//! carrying URL/method/body/status plus navigation buttons, and
-//! Headers/Params (`Table`-kind), Response (`TextView`-kind), History
-//! (`List`-kind), Collections (`Tree`-kind) and Environment (another field
-//! stack) are each their own registered view/tab — `PluginView`'s own doc
-//! (`src/core/plugin_ui.rs`) is explicit that a `Table`/`TextView` body
-//! cannot share a view with field-stack rows.
+//! in short: the Request view (`rest_client:request`) is a `form`-kind hub
+//! carrying URL/method/body/status, dedicated Headers/Params add fields,
+//! plus navigation buttons, and Headers/Params (`data_table`-kind,
+//! read-only), Response (`text_display`-kind), History (`list`-kind),
+//! Collections (`tree`-kind) and Environment (another `form`) are each
+//! opened via their own `vimcode.ui.open` call. Every `vimcode.ui.open`
+//! view's name is minted fresh per call — see that function's own doc
+//! (`src/core/plugin.rs`) — so every scenario below that reopens a tab it
+//! already visited opens a brand new one, never switches back to the old.
 //!
 //! # Driving navigation via `Engine::plugin_run_command`, not typed `:`
 //!
@@ -76,24 +78,16 @@ fn extension_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("contrib/extensions/rest-client")
 }
 
-/// Every view the extension registers — used both to sanity-check the load
-/// and to build the panel-registration harvest `load_extension` mirrors
-/// from `Engine::plugin_init`.
-const VIEWS: &[&str] = &[
-    "rest_client_request",
-    "rest_client_headers",
-    "rest_client_params",
-    "rest_client_response",
-    "rest_client_history",
-    "rest_client_collections",
-    "rest_client_env",
-];
-
 /// Load the real on-disk extension into `engine`, mirroring the harvest
 /// `Engine::plugin_init` performs for a real installed extension (panel
 /// registrations into `ext_panels`, then the manager itself). Shared by
 /// every fixture builder in this module, same rationale as
 /// `crate::harness::plugin_view::load_fixture_plugin`.
+///
+/// No `vimcode.ui.open` view exists yet at this point — unlike the old
+/// `vimcode.ui.register_view` API, a v3 view is minted only once a
+/// `:RestClient*` command actually opens one, so there is nothing to
+/// sanity-check here beyond a clean load.
 fn load_extension(engine: &mut Engine) {
     engine.settings.use_nerd_fonts = Some(false);
     crate::icons::set_nerd_fonts(false);
@@ -121,12 +115,6 @@ fn load_extension(engine: &mut Engine) {
         engine.ext_panels.insert(name.clone(), panel.clone());
     }
     engine.set_plugin_manager(pm);
-    for view in VIEWS {
-        assert!(
-            engine.is_plugin_view(view),
-            "contrib/extensions/rest-client must register {view:?}"
-        );
-    }
 }
 
 /// Build a fresh engine with the extension loaded and the sidebar parked on
@@ -236,52 +224,87 @@ fn painted<D: ConformanceDriver>(driver: &D) -> Vec<String> {
         .collect()
 }
 
-/// `Tab` to the Request view's "Add Header" button and activate it with
-/// `Enter`, from the `url` field (the view's `first_focusable` row, where
-/// every scenario below starts). Keyboard activation rather than
-/// `ConformanceDriver::click_text("Add Header")` deliberately: a quadraui
-/// `Form` row paints a `Button`-kind field's declared `label` **twice** —
-/// once as the row's own label (left column) and once as the clickable
-/// widget's caption (right column, bracketed: `"< Add Header >"`) — so
-/// "Add Header" is not a unique needle on GTK's two-column layout (TUI's
-/// single-column layout happens not to show the ambiguity, which is exactly
-/// why this was missed until the GTK arm of this test failed first:
-/// `click_text` resolves to whichever occurrence `find_bounds` returns
-/// first, and that one is not reliably the real widget). Tab-to-index
-/// sidesteps the ambiguity entirely, on both backends, the same way
-/// `crate::harness::plugin_view::keyboard_activation_reaches_the_plugin_
-/// handler` already does for its own single button.
+/// Keyboard-only: a `ViewBody::Widget` (every `vimcode.ui.open` view) has
+/// no mouse-click routing at all yet (`src/render/plugin_view_body.rs`'s
+/// "Widget (v3 `vimcode.ui.open`)" section wires only paint and keyboard —
+/// `ConformanceDriver::click_text` has nothing to land on), so every
+/// helper below drives focus with `Tab`/`Enter` exclusively, never a
+/// click.
 ///
-/// Field order (`rest_client.lua`'s `rest_client_request` view, 0-based):
-/// `0 hdr(label) 1 url 2 method 3 body 4 add_header 5 add_param 6 send
-/// 7 save 8 status(read_only) 9.. nav buttons`. `first_focusable` skips the
-/// two non-interactive rows (0, 8), so three `Tab`s from `url` reaches
-/// `add_header`, five reaches `send`.
-fn activate_add_header<D: ConformanceDriver>(driver: &mut D) {
+/// Field order (`rest_client.lua`'s `rest_client:request` view, 0-based):
+/// `0 hdr(label) 1 url 2 method 3 body 4 header_key 5 header_value
+/// 6 add_header 7 param_key 8 param_value 9 add_param 10 send 11 save
+/// 12 status(read_only) 13 open_headers 14 open_params 15 open_response
+/// 16 open_history 17 open_collections 18 open_env`. Tab traversal skips
+/// the two non-interactive rows (0, 12), so the focusable sequence is
+/// `url, method, body, header_key, header_value, add_header, param_key,
+/// param_value, add_param, send, save, open_headers, open_params,
+/// open_response, open_history, open_collections, open_env`.
+///
+/// Presses `Tab` once — the *only* way to reach `url`, the first stop in
+/// that sequence: a fresh `rest_client:request` `ui.widget` starts with
+/// **no** field focused at all (unlike the old declarative field-stack
+/// view, nothing auto-focuses the first field when a `vimcode.ui.open`
+/// view showing it opens), and `quadraui::Form`'s own focus traversal
+/// treats "nothing focused" as "enter from the start" on the very first
+/// `Tab`. **Must be the first interaction a test makes with the Request
+/// widget**: every open of this view (the "RestClient" command, or a nav
+/// button) places the *same* underlying widget id, so its `FormState`
+/// (and whatever was last focused) persists across every later reopen
+/// within the same test — every scenario below that reopens "RestClient"
+/// after already having driven it elsewhere (e.g. [`activate_add_header`]
+/// having left focus on `add_header`) therefore Tabs onward from *that*
+/// field instead of calling this again.
+fn type_url<D: ConformanceDriver>(driver: &mut D, url: &str) {
+    driver.press_named(NamedKey::Tab);
+    driver.type_text(url);
+}
+
+/// From `url` (where [`type_url`] leaves focus): types `key`/`value` into
+/// the Headers "add a row" fields and activates `add_header` — three
+/// `Tab`s reaches `header_key`, one more `header_value`, one more
+/// `add_header`, activated with `Enter`.
+///
+/// `Enter`, not a click, activates the button — clicking is unavailable
+/// at all here, see this section's own doc.
+fn activate_add_header<D: ConformanceDriver>(driver: &mut D, key: &str, value: &str) {
     for _ in 0..3 {
         driver.press_named(NamedKey::Tab);
     }
+    driver.type_text(key);
+    driver.press_named(NamedKey::Tab);
+    driver.type_text(value);
+    driver.press_named(NamedKey::Tab);
     driver.press_named(NamedKey::Enter);
 }
 
-/// See [`activate_add_header`] — same reasoning, five `Tab`s from `url` to
-/// `send`.
-fn activate_send<D: ConformanceDriver>(driver: &mut D) {
-    for _ in 0..5 {
+/// From `url` (where [`type_url`] leaves focus): nine `Tab`s reaches
+/// `send`, activated with `Enter` — see [`activate_add_header`]'s own doc
+/// for why `Enter`, not a click.
+fn activate_send_from_url<D: ConformanceDriver>(driver: &mut D) {
+    for _ in 0..9 {
         driver.press_named(NamedKey::Tab);
     }
     driver.press_named(NamedKey::Enter);
 }
 
-/// Click the Request view's "Response" nav button (`open_response`).
-///
-/// Unlike [`activate_add_header`]/[`activate_send`], this is relative to
-/// `send` rather than `url`: it is only ever called right after
-/// [`activate_send`], and clicking a button does not itself move focus, so
-/// the view is still focused on `send` when this runs. `send, save,
-/// open_headers, open_params, open_response` is the focusable list from
-/// there (`status`, read-only, is skipped by `first_focusable`/Tab
-/// traversal) — four `Tab`s reaches `open_response`.
+/// From `add_header` (where [`activate_add_header`] leaves focus —
+/// activating a button does not itself move it): four `Tab`s reaches
+/// `send`, activated with `Enter`. Used instead of
+/// [`activate_send_from_url`] when a scenario reopens "RestClient" after
+/// already having called [`activate_add_header`] on it (see [`type_url`]'s
+/// own doc on why only the *first* interaction may assume a fresh,
+/// unfocused widget).
+fn activate_send_from_add_header<D: ConformanceDriver>(driver: &mut D) {
+    for _ in 0..4 {
+        driver.press_named(NamedKey::Tab);
+    }
+    driver.press_named(NamedKey::Enter);
+}
+
+/// From `send` (where [`activate_send_from_url`] leaves focus — activating
+/// a button does not itself move it): four `Tab`s reaches the Request
+/// view's "Response" nav button (`open_response`), activated with `Enter`.
 fn activate_open_response<D: ConformanceDriver>(driver: &mut D) {
     for _ in 0..4 {
         driver.press_named(NamedKey::Tab);
@@ -294,10 +317,8 @@ fn activate_open_response<D: ConformanceDriver>(driver: &mut D) {
 /// Fill the URL, send, and assert the painted status line and the
 /// pretty-printed JSON body.
 ///
-/// The Request view's `url` field is already focused when its tab opens
-/// (`first_focusable` skips the non-interactive header label), and every
-/// keystroke reaches the plugin as `TextChanged`, so no explicit
-/// commit is needed before clicking Send.
+/// Every keystroke reaches the plugin as `TextInputChanged`, so no
+/// explicit commit is needed before clicking Send.
 pub fn fill_url_send_and_paint_response<D: ConformanceDriver + DrivesIdle>(
     driver: &mut D,
     engine: &Rc<RefCell<Engine>>,
@@ -311,8 +332,8 @@ pub fn fill_url_send_and_paint_response<D: ConformanceDriver + DrivesIdle>(
          status; painted runs were {:?}",
         painted(driver)
     );
-    driver.type_text(get_url);
-    activate_send(driver);
+    type_url(driver, get_url);
+    activate_send_from_url(driver);
     wait_for(driver, engine, STATUS_SEPARATOR, HTTP_TIMEOUT);
     assert!(
         driver.screen_has("200"),
@@ -351,8 +372,8 @@ pub fn open_response_docks_after_send<D: ConformanceDriver + DrivesIdle>(
     response_needle: &str,
 ) {
     open_tab(driver, engine, "RestClient");
-    driver.type_text(get_url);
-    activate_send(driver);
+    type_url(driver, get_url);
+    activate_send_from_url(driver);
     wait_for(driver, engine, STATUS_SEPARATOR, HTTP_TIMEOUT);
     assert!(
         driver.screen_has("200"),
@@ -363,11 +384,19 @@ pub fn open_response_docks_after_send<D: ConformanceDriver + DrivesIdle>(
     activate_open_response(driver);
     {
         let e = engine.borrow();
-        assert_eq!(
-            e.bottom_panel_kind,
-            crate::core::engine::BottomPanelKind::Plugin("rest_client_response".to_string()),
-            "clicking the Response nav button must dock rest_client_response \
-             in the bottom panel rather than opening a new editor-area tab"
+        // The docked view's name is minted fresh by `vimcode.ui.open` (see
+        // this module's own doc) rather than being the plugin-chosen
+        // `"rest_client_response"` string a v2 `vimcode.ui.open_view` would
+        // have used, so only the `Plugin` variant itself is checked here.
+        assert!(
+            matches!(
+                e.bottom_panel_kind,
+                crate::core::engine::BottomPanelKind::Plugin(_)
+            ),
+            "clicking the Response nav button must dock the Response view \
+             in the bottom panel rather than opening a new editor-area tab; \
+             got {:?}",
+            e.bottom_panel_kind
         );
         assert!(
             e.bottom_panel_open,
@@ -388,10 +417,14 @@ pub fn open_response_docks_after_send<D: ConformanceDriver + DrivesIdle>(
     );
 }
 
-/// Add a header row and assert the server received it. Only the *painted*
-/// half (typing the key/value into the Headers table and confirming they're
-/// committed) lives here; the caller checks what the fixture server actually
-/// saw, since that is not something painted output can show at all.
+/// Add a header row (via the Request view's own dedicated Header Key/Value
+/// fields and "Add Header" button — `quadraui::DataTable` has no cell-edit
+/// event, so unlike the old declarative `Table`-kind view this extension no
+/// longer edits a cell in place) and assert the server received it. Only
+/// the *painted* half (typing the key/value and confirming the read-only
+/// Headers view shows the result) lives here; the caller checks what the
+/// fixture server actually saw, since that is not something painted output
+/// can show at all.
 pub fn add_header_row_then_send<D: ConformanceDriver + DrivesIdle>(
     driver: &mut D,
     engine: &Rc<RefCell<Engine>>,
@@ -400,8 +433,8 @@ pub fn add_header_row_then_send<D: ConformanceDriver + DrivesIdle>(
     header_value: &str,
 ) {
     open_tab(driver, engine, "RestClient");
-    driver.type_text(get_url);
-    activate_add_header(driver);
+    type_url(driver, get_url);
+    activate_add_header(driver, header_name, header_value);
     open_tab(driver, engine, "RestClientHeaders");
     assert!(
         driver.screen_has("Key") && driver.screen_has("Value"),
@@ -409,25 +442,18 @@ pub fn add_header_row_then_send<D: ConformanceDriver + DrivesIdle>(
          were {:?}",
         painted(driver)
     );
-    // Row 0 / column 0 ("Key"): Enter starts editing (cursor at the end of
-    // the empty value), type the header name, Enter commits.
-    driver.press_named(NamedKey::Enter);
-    driver.type_text(header_name);
-    driver.press_named(NamedKey::Enter);
-    // Right moves the column selection to the second editable column
-    // ("Value").
-    driver.press_named(NamedKey::Right);
-    driver.press_named(NamedKey::Enter);
-    driver.type_text(header_value);
-    driver.press_named(NamedKey::Enter);
     assert!(
         driver.screen_has(header_name) && driver.screen_has(header_value),
-        "the edited header row must paint its committed key and value; \
-         painted runs were {:?}",
+        "the Headers view must paint the header added through the Request \
+         view's own Key/Value fields; painted runs were {:?}",
         painted(driver)
     );
     open_tab(driver, engine, "RestClient");
-    activate_send(driver);
+    // This view's widget id already carries focus from the
+    // `activate_add_header` call above (reopening it does not reset
+    // `FormState` — see [`type_url`]'s own doc), so `send` is reached
+    // relative to `add_header`, not fresh from `url`.
+    activate_send_from_add_header(driver);
     wait_for(driver, engine, STATUS_SEPARATOR, HTTP_TIMEOUT);
     assert!(
         driver.screen_has("200"),
@@ -444,8 +470,8 @@ pub fn send_then_open_history<D: ConformanceDriver + DrivesIdle>(
     get_url: &str,
 ) {
     open_tab(driver, engine, "RestClient");
-    driver.type_text(get_url);
-    activate_send(driver);
+    type_url(driver, get_url);
+    activate_send_from_url(driver);
     wait_for(driver, engine, STATUS_SEPARATOR, HTTP_TIMEOUT);
     open_tab(driver, engine, "RestClientHistory");
     assert!(
@@ -486,10 +512,14 @@ pub fn env_substitution_then_send<D: ConformanceDriver + DrivesIdle>(
     path: &str,
 ) {
     open_tab(driver, engine, "RestClientEnv");
+    // `rest_client:env` has exactly one focusable field ("vars"): the
+    // same "no field starts focused" rule [`type_url`]'s own doc spells
+    // out for the Request view applies here too, so one `Tab` reaches it.
+    driver.press_named(NamedKey::Tab);
     driver.type_text(&format!("base={base_url}"));
     open_tab(driver, engine, "RestClient");
-    driver.type_text(&format!("{}{path}", "{{base}}"));
-    activate_send(driver);
+    type_url(driver, &format!("{}{path}", "{{base}}"));
+    activate_send_from_url(driver);
     wait_for(driver, engine, STATUS_SEPARATOR, HTTP_TIMEOUT);
     assert!(
         driver.screen_has("200") && !driver.screen_has("ERROR"),
@@ -500,13 +530,11 @@ pub fn env_substitution_then_send<D: ConformanceDriver + DrivesIdle>(
     );
 }
 
-/// Cheap insurance for the three views none of the acceptance scenarios
-/// happen to open: a Lua error inside a `render()` callback is swallowed
-/// silently (`Engine::refresh_plugin_view_inner`'s `Err` arm leaves the
-/// view's last-good content in place rather than panicking), so a typo in
-/// the Params/Collections/Env views' `render()` would otherwise ship
-/// invisibly — the tab would just paint blank, and nothing above would ever
-/// open it to notice. Opens each and asserts its own declared title paints.
+/// Cheap insurance for the three views none of the other acceptance
+/// scenarios happen to open at all: a typo in `rest_client.lua`'s
+/// `render_params`/`render_collections`/`render_env` would otherwise ship
+/// unnoticed, since nothing above ever opens these three views to catch
+/// it. Opens each and asserts its own declared title paints.
 pub fn other_views_render_without_error<D: ConformanceDriver + DrivesIdle>(
     driver: &mut D,
     engine: &Rc<RefCell<Engine>>,
