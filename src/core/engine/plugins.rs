@@ -249,6 +249,11 @@ impl Engine {
         self.plugin_manager = Some(std::rc::Rc::new(mgr));
         drop(old_manager);
         self.reap_stale_plugin_timers_and_spawns();
+        // Every v3 `vimcode.ui.open` view still open at this point belonged
+        // to the generation just dropped above — see
+        // `Self::close_stale_plugin_ui_open_views`'s doc for why no `Weak`
+        // liveness check is needed here, unlike the reap above.
+        self.close_stale_plugin_ui_open_views();
     }
 
     /// Remove (and, for spawns, kill) every `plugin_timers`/`plugin_spawns`
@@ -356,6 +361,51 @@ impl Engine {
         for id in dead_terminals {
             self.plugin_terminals.remove(&id);
             self.ext_terminal_close(id);
+        }
+    }
+
+    /// Close every currently-open v3 `vimcode.ui.open` view (a
+    /// `self.plugin_views` entry whose body is `ViewBody::Widget`), the way
+    /// `vimcode.ui.close_view(name)` closes one. Called from
+    /// [`Self::set_plugin_manager`] right after the outgoing manager is
+    /// dropped.
+    ///
+    /// Unlike every map [`Self::reap_stale_plugin_timers_and_spawns`] reaps
+    /// — each entry there carries its own `Weak<plugin::PluginManager>`,
+    /// because a timer/spawn/picker/http/fs/terminal handle from an *older*
+    /// generation can still be in flight on a background thread after a
+    /// newer one has taken over — a `vimcode.ui.open` view has no such
+    /// overlap. It is built and placed synchronously by the immediate API,
+    /// there is only ever one live `PluginManager` at a time, and its
+    /// widget's retained descriptor plus every `handle:on` callback live
+    /// inside that one manager's `Lua` state. So every widget-backed view
+    /// still in `self.plugin_views` the moment this runs — regardless of
+    /// which generation opened it — belongs to the manager this call just
+    /// replaced: left open, it would paint a `WidgetId` no live `Lua` state
+    /// can ever decode again, and its `handle:on` callbacks are already gone
+    /// with the dropped manager. Closing it here, rather than leaving the
+    /// cleanup to the next paint to discover, also restores window focus to
+    /// wherever it was before the view opened — the same
+    /// [`Self::close_plugin_view`] call `vimcode.ui.close_view` makes.
+    ///
+    /// A `vimcode.ui.register_view` view (every other body kind) is left
+    /// alone: its callbacks are looked up by name on whichever manager is
+    /// current, so a same-named view a reloaded extension re-registers can
+    /// still paint it.
+    fn close_stale_plugin_ui_open_views(&mut self) {
+        let widget_views: Vec<String> = self
+            .plugin_views
+            .iter()
+            .filter(|(_, view)| {
+                matches!(
+                    view.body,
+                    Some(crate::core::plugin_ui::ViewBody::Widget { .. })
+                )
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in widget_views {
+            self.close_plugin_ui_view(&name);
         }
     }
 
@@ -5469,5 +5519,200 @@ mod plugin_view_float_tests {
         engine.open_plugin_view_float("popup", spec);
         assert_eq!(engine.close_plugin_view("popup"), Some(true));
         assert!(engine.plugin_views_float.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod v3_ui_open_lifecycle_tests {
+    //! `vimcode.ui.open` (v3) lifecycle, focus and keymap-layering
+    //! integration: a view it places must close — and drop its
+    //! `handle:on` callback — exactly when the `PluginManager` that built
+    //! it goes away (unload, or a reload through `Engine::plugin_init`,
+    //! both funnel through `Engine::set_plugin_manager`), and the window
+    //! it occupies must join ordinary window-management keys the same way
+    //! any other tab does.
+    use super::*;
+    use crate::core::plugin_ui::ViewBody;
+
+    /// Write a fresh temp plugin directory containing one `name.lua` file —
+    /// local to this module rather than reusing `engine::tests::write_plugin_
+    /// lua` (private to that module) or `tests/extensions.rs::plugin_fixture_
+    /// dir` (a separate integration-test crate this one can't import).
+    fn write_plugin_lua(name: &str, code: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "vc_plugin_v3_lifecycle_{name}_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{name}.lua")), code).unwrap();
+        dir
+    }
+
+    /// Every `self.plugin_views` entry whose body is `ViewBody::Widget` —
+    /// the v3 `vimcode.ui.open` views, as opposed to a `vimcode.ui.
+    /// register_view` entry.
+    fn widget_view_names(engine: &Engine) -> Vec<String> {
+        engine
+            .plugin_views
+            .iter()
+            .filter(|(_, v)| matches!(v.body, Some(ViewBody::Widget { .. })))
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// Reloading the plugin (`Engine::set_plugin_manager`, the single
+    /// mechanism unload, `:PluginEnable`/`:PluginDisable` and extension
+    /// install/uninstall all use) must close a `vimcode.ui.open` view the
+    /// outgoing manager left open, and the `handle:on` callback its widget
+    /// registered must never fire again — the same "unload stops it calling
+    /// back" contract `unloading_plugin_stops_its_timers_and_spawns_from_
+    /// calling_back`/`unloading_plugin_closes_its_terminal_open_panes`
+    /// (`tests/extensions.rs`) already prove for `vimcode.loop.timer`/
+    /// `vimcode.loop.spawn`/`vimcode.terminal.open`.
+    ///
+    /// RED-verified by hand: with `Self::close_stale_plugin_ui_open_views`
+    /// removed from `set_plugin_manager`, the window-count assertion after
+    /// reload fails (the tab survives) and the post-reload dispatch
+    /// overwrites the sentinel with "toggled:true" again (the callback, now
+    /// belonging to a dropped `Lua` state, is never reachable to prove it
+    /// fired — but the stale `plugin_views`/window entries alone already
+    /// fail the first two assertions).
+    #[test]
+    fn reloading_the_plugin_closes_its_ui_open_tab_and_drops_the_callback() {
+        let dir = write_plugin_lua(
+            "v3_lifecycle",
+            r#"
+            vimcode.command("OpenTab", function()
+                local h = ui.widget("switch", { id = "sw:lifecycle", value = false })
+                h:on("SwitchToggled", function(event)
+                    vimcode.message("toggled:" .. tostring(event.value))
+                end)
+                vimcode.ui.open(h, { placement = "tab" })
+            end)
+            "#,
+        );
+
+        let mut engine = Engine::new_for_test();
+        let baseline_windows = engine.windows.len();
+
+        let mut mgr = plugin::PluginManager::new().unwrap();
+        mgr.load_plugins_dir(&dir, &[]);
+        engine.set_plugin_manager(mgr);
+
+        assert!(
+            engine.plugin_run_command("OpenTab", ""),
+            "setup: OpenTab must be a recognised plugin command"
+        );
+        assert_eq!(
+            engine.windows.len(),
+            baseline_windows + 1,
+            "setup: placing the widget as a tab must open a new window"
+        );
+        assert_eq!(
+            widget_view_names(&engine).len(),
+            1,
+            "setup: exactly one v3 widget-backed view must be tracked"
+        );
+
+        // The callback must actually be live before reload — otherwise
+        // "never fires after reload" below would trivially pass for the
+        // wrong reason.
+        engine.dispatch_ui_event(&quadraui::UiEvent::SwitchToggled {
+            widget: quadraui::WidgetId::new("sw:lifecycle"),
+            value: true,
+        });
+        assert_eq!(
+            engine.message, "toggled:true",
+            "setup: the handle:on callback must be reachable before reload"
+        );
+
+        // "Reload" = install a fresh `PluginManager`, exactly the mechanism
+        // the sibling timer/spawn/terminal unload tests in
+        // `tests/extensions.rs` use.
+        let fresh = plugin::PluginManager::new().unwrap();
+        engine.set_plugin_manager(fresh);
+
+        assert!(
+            widget_view_names(&engine).is_empty(),
+            "no v3 widget-backed view may survive a plugin reload; still \
+             tracked: {:?}",
+            widget_view_names(&engine)
+        );
+        assert_eq!(
+            engine.windows.len(),
+            baseline_windows,
+            "the window the view was placed into must close along with the \
+             reload, joining ordinary window-management: no window may be \
+             left behind once its owning manager is gone"
+        );
+
+        engine.message = "SENTINEL_2222".to_string();
+        engine.dispatch_ui_event(&quadraui::UiEvent::SwitchToggled {
+            widget: quadraui::WidgetId::new("sw:lifecycle"),
+            value: true,
+        });
+        assert_eq!(
+            engine.message, "SENTINEL_2222",
+            "no handle:on callback belonging to the unloaded plugin may \
+             fire after reload"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A v3 `vimcode.ui.open` tab's window joins vimcode's ordinary
+    /// window-management keymap layering exactly like any other tab: a key
+    /// the view's own body kind doesn't claim (every key, for a `switch`
+    /// widget — `Engine::handle_plugin_view_key`'s body-kind match falls
+    /// through to `_ => false` for `"widget"`, unlike the field-stack
+    /// navigation a `vimcode.ui.register_view` `Form` claims) reaches
+    /// ordinary vim dispatch instead of being swallowed, so a plain `Escape`
+    /// is the harmless Normal-mode no-op a built-in panel's tab/split window
+    /// gets too, and `:tabclose` closes it like any other tab.
+    #[test]
+    fn ui_open_tab_window_closes_via_ordinary_window_command_and_ignores_escape() {
+        let dir = write_plugin_lua(
+            "v3_focus",
+            r#"
+            vimcode.command("OpenTab", function()
+                local h = ui.widget("switch", { id = "sw:focus", value = false })
+                vimcode.ui.open(h, { placement = "tab" })
+            end)
+            "#,
+        );
+
+        let mut engine = Engine::new_for_test();
+        let baseline_windows = engine.windows.len();
+
+        let mut mgr = plugin::PluginManager::new().unwrap();
+        mgr.load_plugins_dir(&dir, &[]);
+        engine.set_plugin_manager(mgr);
+        assert!(engine.plugin_run_command("OpenTab", ""));
+        assert_eq!(engine.windows.len(), baseline_windows + 1);
+
+        // `Escape` on the freshly placed tab must behave exactly as it
+        // would on any ordinary Normal-mode buffer — a no-op — rather than
+        // being swallowed by field-stack navigation meant for a
+        // `register_view` `Form`.
+        let mode_before = engine.mode;
+        let windows_before = engine.windows.len();
+        engine.handle_key("Escape", None, false);
+        assert_eq!(engine.mode, mode_before);
+        assert_eq!(engine.windows.len(), windows_before);
+
+        // Ordinary window-management (`:tabclose`, wired the same way for
+        // any tab, plugin-backed or not — see `Engine::open_plugin_view_
+        // tab`'s doc) closes it, exactly like a built-in panel's tab.
+        engine.execute_command("tabclose");
+        assert_eq!(
+            engine.windows.len(),
+            baseline_windows,
+            "a v3 ui.open tab must close via the same window-management \
+             commands as any other tab"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
