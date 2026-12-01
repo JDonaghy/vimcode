@@ -10446,6 +10446,181 @@ mod tests {
     }
 
     // ─────────────────────────────────────────────────────────────────────────
+    // Explorer rename / new-entry paste (#2243): `UiEvent::ClipboardPaste`
+    // must reach the tree's inline edit session through `Engine::route_paste`,
+    // not fall through to mode-based dispatch at the bottom of that function.
+    // ─────────────────────────────────────────────────────────────────────────
+    mod explorer_inline_edit_paste {
+        use super::*;
+        use quadraui::UiEvent;
+
+        /// One scratch directory containing one file, with the Explorer
+        /// sidebar open and showing it. `file_name` has no extension so a
+        /// rename's stem pre-selection (`Engine::dispatch_explorer_crud`'s
+        /// `ExplorerAction::Rename` arm) selects the entire name, letting a
+        /// paste fully replace it rather than only the stem.
+        fn engine_with_file(
+            tag: &str,
+            file_name: &str,
+        ) -> (crate::core::Engine, std::path::PathBuf) {
+            let dir = std::env::temp_dir().join(format!(
+                "vimcode_test_2243_{tag}_{}_{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(file_name), b"hello").unwrap();
+
+            let mut engine = plain_engine();
+            engine.cwd = dir.clone();
+            engine.explorer_expanded.insert(dir.clone());
+            engine.explorer_rebuild_rows();
+            engine.session.explorer_visible = true;
+            engine.app_shell.show_panel(&quadraui::WidgetId::new(
+                crate::core::engine::sidebar::PANEL_EXPLORER,
+            ));
+            (engine, dir)
+        }
+
+        /// A paste delivered while an inline rename is active must replace
+        /// the tree's selection and rename the file on Enter — the real
+        /// bracketed-paste path on TUI, not a raw `Ctrl+V` keypress. Also
+        /// asserts the editor buffer is untouched: `route_paste` must stop
+        /// at the tree's `is_editing()` check rather than reach its
+        /// mode-based dispatch, which for the default `Mode::Normal`
+        /// performs a `p` paste into the active buffer instead.
+        #[test]
+        fn clipboard_paste_during_rename_renames_the_file_via_shell_app() {
+            let (engine, dir) = engine_with_file("rename", "rn2243");
+            let mut h = harness(engine);
+
+            // The click itself previews `rn2243`'s own content into the
+            // active buffer (a single left-click on a file row opens a
+            // preview — see `Engine::handle_explorer_mouse_event`), so
+            // `buffer_before` is captured after it, not before, to isolate
+            // what the *paste* does to the buffer rather than the click.
+            h.driver.click_text("rn2243");
+            h.driver.type_text("r");
+            assert!(
+                h.engine.borrow().explorer_tree.borrow().is_editing(),
+                "'r' must start the tree's inline rename; screen:\n{}",
+                h.driver.screen()
+            );
+            let buffer_before = h
+                .engine
+                .borrow()
+                .active_buffer_state()
+                .buffer
+                .content
+                .to_string();
+
+            h.driver
+                .dispatch(UiEvent::ClipboardPaste("pasted-name2243".to_string()));
+            h.driver.press_named(quadraui::NamedKey::Enter);
+
+            let entries: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert!(
+                dir.join("pasted-name2243").is_file(),
+                "the pasted text must become the new file name; dir contains \
+                 {entries:?}; screen:\n{}",
+                h.driver.screen()
+            );
+            assert!(
+                !dir.join("rn2243").exists(),
+                "the old name must no longer exist after the rename; dir \
+                 contains {entries:?}"
+            );
+
+            let buffer_after = h
+                .engine
+                .borrow()
+                .active_buffer_state()
+                .buffer
+                .content
+                .to_string();
+            assert_eq!(
+                buffer_after, buffer_before,
+                "the paste must reach the Explorer's inline rename, not the \
+                 editor buffer"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// New File, paste, Enter must create a file named from the
+        /// clipboard — the inline new-entry edit shares the same tree edit
+        /// session as rename, so it needs the same `route_paste` arm.
+        #[test]
+        fn clipboard_paste_during_new_file_creates_file_named_from_clipboard_via_shell_app() {
+            let (engine, dir) = engine_with_file("newfile", "nf2243");
+            let mut h = harness(engine);
+
+            h.driver.click_text("nf2243");
+            h.driver.type_text("a");
+            assert!(
+                h.engine.borrow().explorer_tree.borrow().is_editing(),
+                "'a' must start the tree's inline new-file edit; screen:\n{}",
+                h.driver.screen()
+            );
+
+            h.driver
+                .dispatch(UiEvent::ClipboardPaste("pasted-new2243".to_string()));
+            h.driver.press_named(quadraui::NamedKey::Enter);
+
+            let entries: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert!(
+                dir.join("pasted-new2243").is_file(),
+                "pasting a name into New File and confirming must create \
+                 that file; dir contains {entries:?}; screen:\n{}",
+                h.driver.screen()
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// A paste containing a newline must use only its first line as the
+        /// new name — `route_paste`'s own `first_line` extraction, exercised
+        /// end-to-end through the tree's rename session.
+        #[test]
+        fn clipboard_paste_with_newline_during_rename_uses_only_the_first_line_via_shell_app() {
+            let (engine, dir) = engine_with_file("multiline", "rm2243");
+            let mut h = harness(engine);
+
+            h.driver.click_text("rm2243");
+            h.driver.type_text("r");
+            h.driver.dispatch(UiEvent::ClipboardPaste(
+                "firstline2243\nsecondline2243".to_string(),
+            ));
+            h.driver.press_named(quadraui::NamedKey::Enter);
+
+            let entries: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert!(
+                dir.join("firstline2243").is_file(),
+                "a multi-line paste must use only its first line as the new \
+                 name; dir contains {entries:?}; screen:\n{}",
+                h.driver.screen()
+            );
+            assert!(
+                !dir.join("secondline2243").exists(),
+                "the paste's second line must not leak into the new name; \
+                 dir contains {entries:?}"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
     // Minimap
     // ─────────────────────────────────────────────────────────────────────────
     mod minimap {

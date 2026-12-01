@@ -10822,21 +10822,18 @@ impl Engine {
             return;
         }
 
-        // Tree inline-edit (explorer rename). Mirrors the selection-replace
-        // + insert behaviour `handle_explorer_rename_key` already has for
-        // Ctrl+V — that branch reads `self.clipboard_read` directly.
-        if let Some(state) = self.explorer_rename.as_mut() {
-            if !first_line.is_empty() {
-                if let Some(anchor) = state.selection_anchor.take() {
-                    let lo = anchor.min(state.cursor);
-                    let hi = anchor.max(state.cursor);
-                    if lo != hi {
-                        state.input.drain(lo..hi);
-                        state.cursor = lo;
-                    }
+        // Tree inline-edit: explorer rename and new-file/new-folder naming
+        // both go through `explorer_tree`'s edit session (`TreeHost`).
+        // `rename_insert` replaces any active selection and inserts at the
+        // caret, the same as a typed character would via
+        // `dispatch_explorer_edit_key`.
+        if self.explorer_tree.borrow().is_editing() {
+            let filtered: String = first_line.chars().filter(|c| !c.is_control()).collect();
+            if !filtered.is_empty() {
+                let event = self.explorer_tree.borrow_mut().rename_insert(&filtered);
+                if let Some(event) = event {
+                    self.dispatch_explorer_tree_event(event);
                 }
-                state.input.insert_str(state.cursor, first_line);
-                state.cursor += first_line.len();
             }
             return;
         }
