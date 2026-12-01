@@ -1464,6 +1464,14 @@ impl Engine {
                 "message_list" => {
                     crate::render::handle_plugin_view_message_list_key(self, name, host, key, 10)
                 }
+                // One `vimcode.ui.open`-placed quadraui widget — see
+                // `render::handle_plugin_view_widget_key`'s doc for the
+                // kind-agnostic key-to-`UiEvent`-to-`DynWidget::handle`
+                // pipeline it drives, shared by every `ui.widget` kind
+                // rather than a per-kind arm here.
+                "widget" => {
+                    crate::render::handle_plugin_view_widget_key(self, name, key, ctrl, unicode)
+                }
                 // `Image` is display-only — no keyboard handling of its own.
                 _ => false,
             };

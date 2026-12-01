@@ -10,8 +10,9 @@
 //! way),
 //! `ui_sandbox_default`/`ui_sandbox_declared` (the v3 UI sandbox
 //! allow-list, proved through the real `Engine::plugin_init` load path),
-//! and `ui_open_demo` (the v3 `vimcode.ui.open` placement API — panel,
-//! tab, split, float). Also pins the two acceptance requirements that
+//! `ui_open_demo` (the v3 `vimcode.ui.open` placement API — panel,
+//! tab, split, float), and `ui_widget_key_demo` (keyboard routing into a
+//! placed `ViewBody::Widget`). Also pins the two acceptance requirements that
 //! aren't covered by either fixture passing: a failing assertion exits
 //! non-zero and prints the screen dump, and a spec with no extension/spec
 //! at all fails cleanly instead of hanging or panicking.
@@ -159,6 +160,32 @@ fn ui_open_demo_fixture_passes() {
     assert!(
         output.status.success(),
         "ui_open_demo spec must pass; status: {:?}\nstdout: {stdout}\nstderr: {stderr}",
+        output.status.code()
+    );
+    assert!(
+        stdout.contains("PASS:"),
+        "expected a PASS line; got stdout: {stdout}\nstderr: {stderr}"
+    );
+}
+
+/// The `ui_widget_key_demo` fixture (keyboard routing into a
+/// `ViewBody::Widget` view — `Engine::handle_plugin_view_key`'s
+/// `"widget"` arm) must pass — proving a real Tab keystroke moves focus
+/// between the placed `form`'s two fields and a real Enter keystroke
+/// activates whichever one is focused, both observed through the
+/// `FormEvent`s the widget's own `DynWidget::handle` answered with,
+/// delivered back to Lua and painted.
+#[test]
+fn ui_widget_key_demo_fixture_passes() {
+    let ext_dir = fixture_ext("ui_widget_key_demo");
+    let spec = ext_dir.join("tests/basic_spec.lua");
+    let output = run_test_extension(&ext_dir, &spec);
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "ui_widget_key_demo spec must pass; status: {:?}\nstdout: {stdout}\nstderr: {stderr}",
         output.status.code()
     );
     assert!(
