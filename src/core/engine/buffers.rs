@@ -4288,33 +4288,50 @@ impl Engine {
     }
 
     /// Apply a loaded per-workspace [`SessionState`]'s saved sidebar width
-    /// (if any) onto the shadow `self.app_shell`, clamped to the shared
-    /// Alt-resize rung's range. Called from both workspace-restore sites —
-    /// [`Engine::open_folder`] (an explicit "Open Folder"/recent-workspace
-    /// switch) and [`Engine::restore_session_files`] (startup with no CLI
-    /// file argument, which reads a per-workspace session independently
-    /// rather than going through `open_folder`) — so a saved width is
-    /// honoured on every path that can restore a workspace at all.
+    /// onto the shadow `self.app_shell`, clamped to the shared Alt-resize
+    /// rung's range — or, when the workspace never saved one, reset the
+    /// shadow to [`Self::default_sidebar_width_lh`] instead of leaving
+    /// whichever width is already sitting there. Called from both
+    /// workspace-restore sites — [`Engine::open_folder`] (an explicit "Open
+    /// Folder"/recent-workspace switch, which can run mid-session with a
+    /// different workspace's width still sitting in the shadow) and
+    /// [`Engine::restore_session_files`] (startup with no CLI file argument,
+    /// which reads a per-workspace session independently rather than going
+    /// through `open_folder`) — so a saved width is honoured, or a missing
+    /// one reset, on every path that can restore a workspace at all.
     ///
-    /// `None` (no saved width — a fresh workspace, or a session that
-    /// never resized the sidebar) leaves whatever width the shell already
-    /// has (its backend default).
+    /// The `None` branch deliberately leaves [`Self::sidebar_width_restored_lh`]
+    /// `None` rather than setting it to the just-applied default: `App::
+    /// shell_config`'s own `None` branch already falls back to `self.units.
+    /// sidebar_width_lh` directly (the correct default at startup, before
+    /// this field has ever been corrected away from its construction-time
+    /// placeholder — see that field's own doc), and setting `Some(default)`
+    /// here would instead pin `shell_config` to whatever this method
+    /// resolved the default to at the time it ran.
+    ///
     /// `set_sidebar_width` clamps against `self.app_shell`'s own
     /// `min_sidebar_width`/`max_sidebar_width` (quadraui defaults,
     /// 8.0..800.0), which is wider than the shared Alt-resize rung's
     /// `render::ALT_SIDEBAR_WIDTH_MIN`/`MAX` (15..150) every backend's
-    /// `ShellConfig` is actually built with — clamp to that narrower,
-    /// shared range explicitly first so a width saved outside it (a
-    /// hand-edited session file, or a future narrower rung) can never push
-    /// the editor area off-screen on reopen.
+    /// `ShellConfig` is actually built with — clamp a saved width to that
+    /// narrower, shared range explicitly first so a width saved outside it
+    /// (a hand-edited session file, or a future narrower rung) can never
+    /// push the editor area off-screen on reopen.
     pub(crate) fn apply_saved_sidebar_width(&mut self, ws_session: &SessionState) {
-        if let Some(width) = ws_session.sidebar_width_lh {
-            let clamped = width.clamp(
-                crate::render::ALT_SIDEBAR_WIDTH_MIN as f32,
-                crate::render::ALT_SIDEBAR_WIDTH_MAX as f32,
-            );
-            self.app_shell.set_sidebar_width(clamped);
-            self.sidebar_width_restored_lh = Some(clamped);
+        match ws_session.sidebar_width_lh {
+            Some(width) => {
+                let clamped = width.clamp(
+                    crate::render::ALT_SIDEBAR_WIDTH_MIN as f32,
+                    crate::render::ALT_SIDEBAR_WIDTH_MAX as f32,
+                );
+                self.app_shell.set_sidebar_width(clamped);
+                self.sidebar_width_restored_lh = Some(clamped);
+            }
+            None => {
+                self.app_shell
+                    .set_sidebar_width(self.default_sidebar_width_lh);
+                self.sidebar_width_restored_lh = None;
+            }
         }
     }
 
@@ -4375,7 +4392,11 @@ impl Engine {
         // path (mouse drag via `sync_shell_event_shadow`, Alt-resize via
         // `App::handle_key_press`) keeps mirrored to the real, live width —
         // see those call sites' own docs. Saving its current value here is
-        // what makes a resize survive a restart at all.
+        // what makes a resize survive a restart at all. This is also why
+        // `App::shell_config` corrects the shadow away from its
+        // construction-time placeholder up front: a workspace that is never
+        // resized before this runs must still save its real per-backend
+        // default, not that placeholder.
         ws_session.sidebar_width_lh = Some(self.app_shell.sidebar_width());
         ws_session.save_for_workspace(root).ok();
     }
@@ -4634,22 +4655,35 @@ mod sidebar_width_restore_tests {
         );
     }
 
+    /// Switching (mid-session) to a workspace that never saved a sidebar
+    /// width must reset to the shared default, not inherit whichever width
+    /// another workspace already left the shadow at — otherwise widening A
+    /// and then opening an unrelated, never-resized B would leave B visually
+    /// wide too.
     #[test]
-    fn open_folder_leaves_width_untouched_without_a_saved_session() {
+    fn open_folder_resets_to_the_default_without_a_saved_session() {
         let _cwd = CwdGuard::new();
         let dir = crate::harness::scratch_dir("vc2227_sidebar_width_no_session");
         std::fs::create_dir_all(&dir).unwrap();
         let _ = std::fs::remove_file(SessionState::session_path_for_workspace(&dir));
 
         let mut engine = Engine::new();
+        engine.default_sidebar_width_lh = 20.0;
         engine.app_shell.set_sidebar_width(77.0);
         engine.open_folder(&dir);
 
         assert_eq!(
             engine.app_shell.sidebar_width(),
-            77.0,
-            "a workspace with no saved width must not disturb whatever \
-             width the shell already has"
+            20.0,
+            "a workspace with no saved width must reset to the per-backend \
+             default, not keep whatever width a previously open workspace \
+             left the shell at"
+        );
+        assert_eq!(
+            engine.sidebar_width_restored_lh, None,
+            "resetting to the default is not the same as a session \
+             restoring one — `App::shell_config`'s own `None` branch still \
+             needs to tell the two apart at startup"
         );
     }
 

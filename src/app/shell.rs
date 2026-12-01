@@ -1017,6 +1017,11 @@ impl quadraui::ShellApp for App {
         if self.engine.borrow().menu_bar_toggleable {
             self.sync_runner_sidebar_visibility(ctx);
         }
+        // Unlike the visibility sync above, not gated on `menu_bar_toggleable`
+        // — every backend's `Engine::open_folder`/`restore_session_files` can
+        // change the shadow's *width* via `Engine::apply_saved_sidebar_width`,
+        // so every backend needs this choke point, not just the cell profile.
+        self.sync_runner_sidebar_width(ctx);
         self.paint_active_accent(ctx);
         if self.exit_requested.get() {
             return quadraui::Reaction::Exit;
@@ -1117,6 +1122,7 @@ impl quadraui::ShellApp for App {
             }
         }
         self.sync_runner_sidebar_visibility(ctx);
+        self.sync_runner_sidebar_width(ctx);
         // A mouse click (`ItemClicked`/activation) can flip
         // `engine.activity_bar_focused` off (`Engine::activity_bar_activate`)
         // without going through `App::run_post_key_epilogue` at all, so this

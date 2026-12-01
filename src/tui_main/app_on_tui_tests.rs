@@ -4288,6 +4288,228 @@ mod tests {
                 h3.driver.screen()
             );
         }
+
+        /// A workspace that is never resized must still save — and later
+        /// reopen at — the real per-backend default width, not
+        /// `quadraui::ShellView::new`'s construction-time placeholder. Pins
+        /// the regression where that gap grew a TUI sidebar from 20 to 30
+        /// columns on the very first quit-with-no-resize/restart cycle: the
+        /// shadow `engine.app_shell` the save path reads was never corrected
+        /// away from the placeholder until `App::shell_config` learned the
+        /// real `UnitProfile`, which happens *after* `Engine::startup`'s own
+        /// `open_folder` call already ran.
+        ///
+        /// Opens through [`crate::tui_main::testing::conformance_harness`],
+        /// the same way this module's other 2227 tests above do — so
+        /// `h.engine` stays a plain, non-type-erased `Rc<RefCell<Engine>>`
+        /// this test can call `Engine::save_session_for_workspace` on
+        /// directly — but, unlike those tests' own `open_workspace_engine`
+        /// helper, measures `default_x` *before* writing anything, and saves
+        /// through the real save method rather than a hand-built fixture.
+        /// `App::shell_config` (called by `conformance_harness` right after
+        /// `Engine::open_folder` here) is exactly where the regression this
+        /// guards lived: the shadow `engine.app_shell` the save method reads
+        /// is only corrected away from its construction-time placeholder
+        /// there, so measuring the save *before* that correction ran would
+        /// miss the bug entirely.
+        ///
+        /// Observed RED against unfixed `develop`: reverting `App::
+        /// shell_config`'s shadow-correction `else` branch and `Engine::
+        /// apply_saved_sidebar_width`'s reset-to-default `None` arm makes
+        /// `reopened_x` paint 10 columns wider than `default_x` (30 vs 20),
+        /// failing the assertion below.
+        #[test]
+        fn never_resized_workspace_reopens_at_the_same_default_width_2227() {
+            let dir = crate::harness::scratch_dir("vc2227_never_resized_default");
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let _ = std::fs::remove_file(
+                crate::core::session::SessionState::session_path_for_workspace(&dir),
+            );
+
+            fn open_workspace_engine(dir: &std::path::Path) -> crate::core::Engine {
+                let _cwd = crate::test_cwd::CwdGuard::new();
+                let mut engine = plain_engine();
+                engine.open_folder(dir);
+                engine.app_shell.show_panel(&quadraui::WidgetId::new(
+                    crate::core::engine::sidebar::PANEL_EXPLORER,
+                ));
+                engine.session.explorer_visible = true;
+                engine.buffer_mut().insert(0, "ZQXW2227D");
+                engine
+            }
+
+            fn marker_x(
+                driver: &mut quadraui::tui::testing::TuiDriver<impl quadraui::AppLogic>,
+            ) -> f32 {
+                driver
+                    .find_bounds("ZQXW2227D")
+                    .expect("the editor marker must paint")
+                    .x
+            }
+
+            // 1. First-ever launch: no session file exists at all. The
+            //    painted column here is the ground truth for "the real
+            //    per-backend default", independent of anything saved below.
+            let mut h =
+                crate::tui_main::testing::conformance_harness(open_workspace_engine(&dir), 120, 24);
+            let default_x = marker_x(&mut h.driver);
+
+            // 2. "Save and close" without ever touching Alt-resize, through
+            //    the real `Engine::save_session_for_workspace` — not a
+            //    hand-built fixture, so the regression this guards (the
+            //    shadow still sitting at its placeholder when this runs)
+            //    can actually reproduce. `SessionState::save_for_workspace`
+            //    is a no-op under `#[cfg(test)]`, so the fixture file still
+            //    has to be written by hand afterward, but the *value* going
+            //    into it is whatever that real save call actually computed.
+            h.engine.borrow().save_session_for_workspace(&dir);
+            let saved_width = h.engine.borrow().app_shell.sidebar_width();
+            // `h` holds a `CwdReadGuard` for its whole lifetime (see
+            // `crate::test_cwd`'s module doc) — drop it now, before the next
+            // `open_workspace_engine` call takes a `CwdGuard` *write* lock on
+            // this same thread, or the two deadlock.
+            drop(h);
+
+            let mut ws_session = crate::core::session::SessionState::default();
+            ws_session.sidebar_width_lh = Some(saved_width);
+            let session_path = crate::core::session::SessionState::session_path_for_workspace(&dir);
+            std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+            std::fs::write(
+                &session_path,
+                serde_json::to_string_pretty(&ws_session).unwrap(),
+            )
+            .unwrap();
+
+            // 3. Re-open the same workspace: it must paint at exactly the
+            //    same column as the untouched first launch, not wider.
+            let mut h2 =
+                crate::tui_main::testing::conformance_harness(open_workspace_engine(&dir), 120, 24);
+            let reopened_x = marker_x(&mut h2.driver);
+            assert_eq!(
+                reopened_x,
+                default_x,
+                "a workspace that was never actually resized must reopen \
+                 at the same default column on the second launch, not \
+                 wider; screen:\n{}",
+                h2.driver.screen()
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// Opening a different workspace while already running — not a
+        /// fresh relaunch — must repaint the sidebar at that workspace's own
+        /// width immediately: a never-resized workspace must not inherit
+        /// whatever a previously open, resized workspace left painted, and
+        /// the live runner `ShellView` (not just the shadow `engine.
+        /// app_shell`) must actually move.
+        ///
+        /// Drives the switch through `:cd <dir>`, the ex-command
+        /// `Engine::execute_command` routes straight into `Engine::
+        /// open_folder` — a real key-dispatch path (not a direct engine
+        /// call), so `App::run_post_key_epilogue`'s choke point, which
+        /// re-syncs the live runner's `ShellView` from the shadow, actually
+        /// runs the same way it would for any other keystroke.
+        #[test]
+        fn switching_workspace_live_resyncs_the_painted_sidebar_width_2227() {
+            let dir_a = crate::harness::scratch_dir("vc2227_live_switch_a");
+            let dir_b = crate::harness::scratch_dir("vc2227_live_switch_b");
+            let _ = std::fs::remove_dir_all(&dir_a);
+            let _ = std::fs::remove_dir_all(&dir_b);
+            std::fs::create_dir_all(&dir_a).unwrap();
+            std::fs::create_dir_all(&dir_b).unwrap();
+            let _ = std::fs::remove_file(
+                crate::core::session::SessionState::session_path_for_workspace(&dir_a),
+            );
+            let _ = std::fs::remove_file(
+                crate::core::session::SessionState::session_path_for_workspace(&dir_b),
+            );
+
+            fn open_workspace_engine(dir: &std::path::Path) -> crate::core::Engine {
+                let _cwd = crate::test_cwd::CwdGuard::new();
+                let mut engine = plain_engine();
+                engine.open_folder(dir);
+                engine.app_shell.show_panel(&quadraui::WidgetId::new(
+                    crate::core::engine::sidebar::PANEL_EXPLORER,
+                ));
+                engine.session.explorer_visible = true;
+                engine.buffer_mut().insert(0, "ZQXW2227S");
+                engine
+            }
+
+            let mut h = crate::tui_main::testing::conformance_harness(
+                open_workspace_engine(&dir_a),
+                120,
+                24,
+            );
+            let driver = &mut h.driver;
+            let default_x = driver
+                .find_bounds("ZQXW2227S")
+                .expect("the editor marker must paint")
+                .x;
+
+            for _ in 0..10 {
+                driver.dispatch(quadraui::UiEvent::KeyPressed {
+                    key: quadraui::Key::Named(quadraui::NamedKey::Right),
+                    modifiers: quadraui::Modifiers {
+                        alt: true,
+                        ..Default::default()
+                    },
+                    repeat: false,
+                });
+            }
+            let widened_x = driver
+                .find_bounds("ZQXW2227S")
+                .expect("the editor marker must still paint after widening")
+                .x;
+            assert_eq!(
+                widened_x,
+                default_x + 10.0,
+                "precondition: 10x Alt+Right must widen the painted \
+                 sidebar by 10 columns; screen:\n{}",
+                driver.screen()
+            );
+
+            // Switch workspaces live, through the same `:cd` ex-command
+            // `Engine::execute_command` routes straight into `Engine::
+            // open_folder` — a real key-dispatch path, not a direct engine
+            // call, so `App::run_post_key_epilogue`'s choke point, which
+            // re-syncs the live runner's `ShellView` from the shadow,
+            // actually runs.
+            driver.type_char(':');
+            for c in format!("cd {}", dir_b.display()).chars() {
+                driver.type_char(c);
+            }
+            driver.press_named(quadraui::NamedKey::Enter);
+            driver.render();
+
+            // `:cd` clears all buffers/tabs, so the previous marker is
+            // gone — type a fresh one into the new, empty buffer to locate
+            // the editor column in workspace B.
+            driver.type_char('i');
+            for c in "ZQXW2227T".chars() {
+                driver.type_char(c);
+            }
+            driver.render();
+
+            let switched_x = driver
+                .find_bounds("ZQXW2227T")
+                .expect("the editor marker must paint in the new workspace")
+                .x;
+            assert_eq!(
+                switched_x,
+                default_x,
+                "opening a different, never-resized workspace while \
+                 already running must repaint the live sidebar at the \
+                 default width immediately, not keep painting the previous \
+                 workspace's resized width; screen:\n{}",
+                driver.screen()
+            );
+
+            let _ = std::fs::remove_dir_all(&dir_a);
+            let _ = std::fs::remove_dir_all(&dir_b);
+        }
     }
 
     // Driver-tier black-box coverage for VS Code-mode keybindings

@@ -691,18 +691,42 @@ impl App {
         // construction rather than in a `cfg!`/`if gtk` branch here
         // (Platform-Neutrality Rule).
         cfg.default_sidebar_width = self.units.sidebar_width_lh;
-        // A per-workspace session can save a resized sidebar width
-        // (`Engine::apply_saved_sidebar_width`, run during startup before
-        // this method is ever reached). When one was actually restored,
-        // open at that width instead of the generic per-unit default above
-        // — `sidebar_width_restored_lh` is `None` whenever no workspace
-        // session saved a width (a fresh workspace, or a session that
-        // never resized the sidebar), in which case the per-unit default
-        // above is left untouched. Already clamped to
-        // `ALT_SIDEBAR_WIDTH_MIN`/`MAX` by that method, the same range
-        // `min_sidebar_width`/`max_sidebar_width` below pin the runner to.
-        if let Some(restored) = self.engine.borrow().sidebar_width_restored_lh {
-            cfg.default_sidebar_width = restored;
+        {
+            let mut engine = self.engine.borrow_mut();
+            // Teach the engine its real per-backend default now that
+            // `self.units` is known — [`Engine::apply_saved_sidebar_width`]'s
+            // own `None` branch reads this for every *later* (mid-session)
+            // workspace switch that saved no width, e.g. "Open Folder" onto
+            // a workspace that was never resized while a different one was
+            // — see that field's own doc.
+            engine.default_sidebar_width_lh = cfg.default_sidebar_width;
+            // A per-workspace session can save a resized sidebar width
+            // (`Engine::apply_saved_sidebar_width`, run during startup
+            // before this method is ever reached). When one was actually
+            // restored, open at that width instead of the generic per-unit
+            // default above — `sidebar_width_restored_lh` is `None`
+            // whenever no workspace session saved a width (a fresh
+            // workspace, or a session that never resized the sidebar), in
+            // which case the per-unit default above is left untouched.
+            // Already clamped to `ALT_SIDEBAR_WIDTH_MIN`/`MAX` by that
+            // method, the same range `min_sidebar_width`/`max_sidebar_width`
+            // below pin the runner to.
+            if let Some(restored) = engine.sidebar_width_restored_lh {
+                cfg.default_sidebar_width = restored;
+            } else {
+                // No workspace session has restored an explicit width yet.
+                // `engine.app_shell` — the shadow every resize path mirrors,
+                // and what `Engine::save_session_for_workspace` reads — is
+                // still sitting at `quadraui::ShellView::new`'s
+                // construction-time placeholder (chosen before any
+                // `UnitProfile` was known), not this real default. Push the
+                // real default onto it now, so a workspace that is never
+                // resized before the next save still records *this* value,
+                // not the placeholder.
+                engine
+                    .app_shell
+                    .set_sidebar_width(cfg.default_sidebar_width);
+            }
         }
         // The shared Alt rung clamps sidebar width, so Alt+Left/Right
         // resolve identically on every backend. #1798 requires

@@ -624,6 +624,27 @@ pub fn sync_runner_sidebar_visibility(engine: &Engine, ctx: &quadraui::ShellCont
     }
 }
 
+/// Keep the runner `ShellView`'s sidebar *width* in sync with the shadow
+/// `engine.app_shell`'s. The shadow is the only thing [`Engine::
+/// apply_saved_sidebar_width`] can mutate when a workspace switch restores a
+/// different saved width, or resets to the per-backend default — the
+/// runner's own live `ShellView` (reachable only through `ctx`) never learns
+/// either change on its own, the same gap `sync_runner_sidebar_visibility`
+/// closes for visibility: `ShellView::compute_layout` lays out from the
+/// runner's own width, not the shadow's, so without this the sidebar keeps
+/// painting whatever width it had before the switch.
+///
+/// Every resize path that *isn't* a workspace switch (mouse drag, Alt-resize)
+/// already sets both copies together at the source — see those call sites'
+/// own docs — so this is a no-op on every frame except the one right after
+/// `Engine::open_folder`/`restore_session_files` actually changed the width.
+pub fn sync_runner_sidebar_width(engine: &Engine, ctx: &quadraui::ShellContext<'_>) {
+    let shadow_width = engine.app_shell.sidebar_width();
+    if (ctx.shell().sidebar_width() - shadow_width).abs() > f32::EPSILON {
+        ctx.shell_mut().set_sidebar_width(shadow_width);
+    }
+}
+
 /// Keep the runner `ShellView`'s activity-bar keyboard-cursor highlight in
 /// sync with `Engine::activity_bar_focused`/`Engine::activity_bar_selected`.
 ///

@@ -1305,6 +1305,13 @@ const MAX_MACRO_RECURSION: usize = 100;
 /// Number of context lines to keep visible around diff changes when hiding unchanged sections.
 const DIFF_CONTEXT_LINES: usize = 3;
 
+/// Construction-time placeholder for the shadow `app_shell`'s sidebar width
+/// and [`Engine::default_sidebar_width_lh`] — neither field's own doc's
+/// "no backend `UnitProfile` is known yet" default means anything on its
+/// own; it just has to be the same literal in both places until `App::
+/// shell_config` corrects it to the real per-backend default.
+const SIDEBAR_WIDTH_PLACEHOLDER_LH: f32 = 30.0;
+
 /// Per-line diff status used by the two-way diff feature (`:diffthis` / `:diffsplit`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiffLine {
@@ -3497,21 +3504,37 @@ pub struct Engine {
     /// The clamped sidebar width restored from the current workspace's saved
     /// session (set by [`Engine::apply_saved_sidebar_width`]), if any.
     /// `None` when no workspace has been restored yet, or its saved
-    /// session never resized the sidebar.
+    /// session never resized the sidebar — in which case [`Engine::
+    /// apply_saved_sidebar_width`] resets [`Self::app_shell`]'s width to
+    /// [`Self::default_sidebar_width_lh`] instead of leaving whichever width
+    /// is already sitting there.
     ///
     /// `self.app_shell.sidebar_width()` already carries this same value
     /// once restored (that's what every resize path — mouse drag, Alt+Left/
-    /// Right — reads and mutates), but `self.app_shell`'s own construction-
-    /// time default (`quadraui::ShellView::new`'s hardcoded line-height
-    /// multiple) is a backend-agnostic placeholder, not any particular
-    /// backend's real default width — that real default
-    /// (`UnitProfile::sidebar_width_lh`) is only known once `App::units` is
-    /// built, after the engine already exists. `App::shell_config` reads
-    /// this field to tell "a session genuinely restored a width" apart
-    /// from "the shadow is still sitting at its generic placeholder",
-    /// so a workspace that was never resized still opens at the correct
-    /// per-backend default instead of that placeholder.
+    /// Right — reads and mutates). `App::shell_config` reads this field to
+    /// tell "a session genuinely restored a width" apart from "this
+    /// workspace never saved one", so a workspace that was never resized
+    /// still opens at the correct per-backend default
+    /// (`UnitProfile::sidebar_width_lh`) rather than whatever `self.
+    /// app_shell` happened to be constructed with.
     pub(crate) sidebar_width_restored_lh: Option<f32>,
+    /// The real per-backend sidebar-width default, once known.
+    ///
+    /// `self.app_shell`'s own construction-time default
+    /// (`quadraui::ShellView::new`'s hardcoded line-height multiple) is a
+    /// backend-agnostic placeholder, not any particular backend's real
+    /// default width — that real default (`UnitProfile::sidebar_width_lh`)
+    /// is only known once `App::units` is built, after the engine already
+    /// exists. `App::shell_config` writes the real value here the moment it
+    /// learns it, so every *later* call to [`Engine::apply_saved_sidebar_
+    /// width`] (an "Open Folder"/recent-workspace switch mid-session, not
+    /// just the one at startup) can reset to a workspace with no saved
+    /// width's correct default — not whichever width another workspace
+    /// happens to have left `self.app_shell` at. Still the
+    /// construction-time placeholder until `shell_config` runs once; that is
+    /// harmless because `shell_config`'s own startup-time default comes
+    /// straight from `self.units.sidebar_width_lh`, never from this field.
+    pub(crate) default_sidebar_width_lh: f32,
     /// Snapshot of user settings before any workspace/folder overlay was applied.
     /// Set when entering a workspace, restored when leaving. `None` if no overlay active.
     pub base_settings: Option<Box<Settings>>,
@@ -5721,6 +5744,7 @@ impl Engine {
             workspace_root: Some(cwd.clone()),
             file_argument_startup: false,
             sidebar_width_restored_lh: None,
+            default_sidebar_width_lh: SIDEBAR_WIDTH_PLACEHOLDER_LH,
             base_settings: None,
             explorer_has_focus: false,
             search_has_focus: false,
@@ -6242,7 +6266,7 @@ impl Engine {
             // truth must stay synchronized.
             app_shell: quadraui::ShellView::new(
                 sidebar::engine_app_shell_panel_definitions(),
-                30.0,
+                SIDEBAR_WIDTH_PLACEHOLDER_LH,
             )
             .with_status_bar_under_main_column(),
             file_watcher: None,
