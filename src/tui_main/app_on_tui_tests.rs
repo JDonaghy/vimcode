@@ -20516,6 +20516,231 @@ mod tests {
                  must run its registered Lua callback; screen:\n{screen}"
             );
         }
+
+        // ─────────────────────────────────────────────────────────────────
+        // `vimcode.ui.open` (v3) lifecycle, focus and keymap-layering —
+        // through the real `:`-command dispatch path and asserted on
+        // `TuiDriver::screen()` (painted output), not `Engine` fields
+        // directly. The sibling `src/core/engine/plugins.rs::
+        // v3_ui_open_lifecycle_tests` module covers the same scenarios at
+        // the white-box level (exact `plugin_views`/`windows` bookkeeping);
+        // this is the black-box half CLAUDE.md's testing rule requires for
+        // a behaviour-changing PR.
+        // ─────────────────────────────────────────────────────────────────
+
+        /// Reloading the plugin (`Engine::set_plugin_manager`) must close a
+        /// `vimcode.ui.open` tab the outgoing manager left open, and its
+        /// `handle:on` callback must never fire again — proven by driving
+        /// the real `:OpenTab` command through the driver, reading the
+        /// painted tab title before/after reload, and re-dispatching the
+        /// same `SwitchToggled` event afterwards to prove its message no
+        /// longer paints.
+        #[test]
+        fn reloading_the_plugin_closes_its_ui_open_tab_and_drops_the_callback_via_shell_app() {
+            let engine = engine_with_plugin(
+                "v3_lifecycle_shell_app",
+                r#"
+                vimcode.command("OpenTab", function()
+                    local h = ui.widget("switch", { id = "sw:lifecycle_shell_app", value = false })
+                    h:on("SwitchToggled", function(event)
+                        vimcode.message("ZQ_TOGGLED_2222:" .. tostring(event.value))
+                    end)
+                    vimcode.ui.open(h, { placement = "tab", title = "ZQ_LIFECYCLE_TAB_2222" })
+                end)
+                "#,
+            );
+            let mut h = harness_no_sidebar(engine);
+            let driver = &mut h.driver;
+
+            driver.type_char(':');
+            for c in "OpenTab".chars() {
+                driver.type_char(c);
+            }
+            driver.press_named(quadraui::NamedKey::Enter);
+            driver.render();
+
+            let screen = driver.screen();
+            assert!(
+                screen.contains("ZQ_LIFECYCLE_TAB_2222"),
+                "setup: opening the widget as a tab must paint its title; \
+                 screen:\n{screen}"
+            );
+
+            h.engine
+                .borrow_mut()
+                .dispatch_ui_event(&quadraui::UiEvent::SwitchToggled {
+                    widget: quadraui::WidgetId::new("sw:lifecycle_shell_app"),
+                    value: true,
+                });
+            driver.render();
+            let screen = driver.screen();
+            assert!(
+                screen.contains("ZQ_TOGGLED_2222:true"),
+                "setup: the handle:on callback must paint its message \
+                 before reload; screen:\n{screen}"
+            );
+
+            let fresh = crate::core::plugin::PluginManager::new().unwrap();
+            h.engine.borrow_mut().set_plugin_manager(fresh);
+            driver.render();
+
+            let screen = driver.screen();
+            assert!(
+                !screen.contains("ZQ_LIFECYCLE_TAB_2222"),
+                "reloading the plugin must close the tab the outgoing \
+                 manager opened — no stale widget may stay painted; \
+                 screen:\n{screen}"
+            );
+
+            h.engine.borrow_mut().message = "ZQ_SENTINEL_2222".to_string();
+            h.engine
+                .borrow_mut()
+                .dispatch_ui_event(&quadraui::UiEvent::SwitchToggled {
+                    widget: quadraui::WidgetId::new("sw:lifecycle_shell_app"),
+                    value: true,
+                });
+            driver.render();
+            let screen = driver.screen();
+            assert!(
+                !screen.contains("ZQ_TOGGLED_2222"),
+                "no handle:on callback belonging to the unloaded plugin \
+                 may fire (and paint its message) after reload; \
+                 screen:\n{screen}"
+            );
+        }
+
+        /// A `{placement = "panel"}` v3 view, like every built-in
+        /// non-Terminal bottom-panel content, never takes keyboard focus:
+        /// ordinary editor keys still reach the editor while the dock is
+        /// open, and `Escape` is the harmless Normal-mode no-op it would be
+        /// anyway — it does not dismiss the dock.
+        #[test]
+        fn v3_dock_does_not_steal_keyboard_focus_same_as_a_built_in_panel_via_shell_app() {
+            let engine = engine_with_plugin(
+                "v3_focus_dock_shell_app",
+                r#"
+                vimcode.command("OpenPanel", function()
+                    local h = ui.widget("switch", { id = "sw:focus_dock_shell_app", value = false })
+                    vimcode.ui.open(h, { placement = "panel" })
+                end)
+                "#,
+            );
+            let mut h = harness_no_sidebar(engine);
+            let driver = &mut h.driver;
+
+            driver.type_char(':');
+            for c in "OpenPanel".chars() {
+                driver.type_char(c);
+            }
+            driver.press_named(quadraui::NamedKey::Enter);
+            driver.render();
+
+            assert!(
+                h.engine.borrow().bottom_panel_open,
+                "setup: {{placement = \"panel\"}} must open the bottom \
+                 panel dock"
+            );
+
+            driver.type_char('i');
+            for c in "ZQ_DOCK_DOES_NOT_STEAL_FOCUS_2222".chars() {
+                driver.type_char(c);
+            }
+            let screen = driver.screen();
+            assert!(
+                screen.contains("ZQ_DOCK_DOES_NOT_STEAL_FOCUS_2222"),
+                "a v3 {{placement = \"panel\"}} dock must not steal \
+                 keyboard focus from the editor, matching every built-in \
+                 non-Terminal dock content; screen:\n{screen}"
+            );
+            assert!(
+                matches!(h.engine.borrow().mode, crate::core::Mode::Insert),
+                "the editor itself must have entered Insert mode — proof \
+                 the keys actually reached it rather than being silently \
+                 dropped; mode: {:?}",
+                h.engine.borrow().mode
+            );
+
+            driver.press_named(quadraui::NamedKey::Escape);
+            assert!(
+                h.engine.borrow().bottom_panel_open,
+                "Escape must behave the same way it does with a built-in \
+                 dock open: it must not close the v3 panel dock"
+            );
+        }
+
+        /// A `{placement = "float", focusable = true}` v3 view takes the
+        /// keyboard exactly like a `vimcode.ui.open_view(..., {location =
+        /// "float", focusable = true})` view does: typed keys are
+        /// swallowed rather than reaching the editor, and `Escape`
+        /// dismisses the topmost float regardless, after which keys reach
+        /// the editor again — the same contract
+        /// `escape_closes_the_topmost_open_plugin_view_float_via_shell_app`
+        /// proves for the v2 API, exercised here through the real
+        /// `:OpenFloat` command instead of pushing engine/`ModalStack`
+        /// state directly.
+        #[test]
+        fn focusable_v3_float_swallows_keys_until_escape_dismisses_it_via_shell_app() {
+            let engine = engine_with_plugin(
+                "v3_focus_float_shell_app",
+                r#"
+                vimcode.command("OpenFloat", function()
+                    local h = ui.widget("switch", { id = "sw:focus_float_shell_app", value = false })
+                    vimcode.ui.open(h, {
+                        placement = "float",
+                        anchor = { type = "cell", row = 2, col = 2 },
+                        focusable = true,
+                    })
+                end)
+                "#,
+            );
+            let mut h = harness_no_sidebar(engine);
+            let driver = &mut h.driver;
+
+            driver.type_char(':');
+            for c in "OpenFloat".chars() {
+                driver.type_char(c);
+            }
+            driver.press_named(quadraui::NamedKey::Enter);
+            driver.render();
+
+            assert_eq!(
+                h.engine.borrow().plugin_views_float.len(),
+                1,
+                "setup: opening the widget as a float must register one \
+                 open float"
+            );
+
+            driver.type_char('i');
+            for c in "ZQ_FOCUSABLE_FLOAT_2222".chars() {
+                driver.type_char(c);
+            }
+            let screen = driver.screen();
+            assert!(
+                !screen.contains("ZQ_FOCUSABLE_FLOAT_2222"),
+                "a focusable v3 float must swallow keys the same way a \
+                 `vimcode.ui.open_view` focusable float does, keeping them \
+                 from reaching the editor; screen:\n{screen}"
+            );
+
+            driver.press_named(quadraui::NamedKey::Escape);
+
+            assert!(
+                h.engine.borrow().plugin_views_float.is_empty(),
+                "Escape must dismiss the topmost v3 float exactly like a \
+                 `vimcode.ui.open_view` float"
+            );
+
+            driver.type_char('i');
+            for c in "ZQ_AFTER_ESCAPE_2222".chars() {
+                driver.type_char(c);
+            }
+            let screen = driver.screen();
+            assert!(
+                screen.contains("ZQ_AFTER_ESCAPE_2222"),
+                "once the v3 float is dismissed by Escape, keys must \
+                 reach the editor again; screen:\n{screen}"
+            );
+        }
     }
 
     // ─────────────────────────────────────────────────────────────────────────

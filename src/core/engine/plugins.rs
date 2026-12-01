@@ -393,7 +393,14 @@ impl Engine {
     /// current, so a same-named view a reloaded extension re-registers can
     /// still paint it.
     fn close_stale_plugin_ui_open_views(&mut self) {
-        let widget_views: Vec<String> = self
+        // Sorted, not `HashMap` iteration order: `close_plugin_ui_view` ->
+        // `close_plugin_view` restores whichever window was active before
+        // the view it's closing was opened, so when more than one widget
+        // view is open at once, the order these are closed in decides
+        // which restore target wins. Sorting by name makes that outcome
+        // the same on every run instead of varying with this `HashMap`'s
+        // internal layout.
+        let mut widget_views: Vec<String> = self
             .plugin_views
             .iter()
             .filter(|(_, view)| {
@@ -404,6 +411,7 @@ impl Engine {
             })
             .map(|(name, _)| name.clone())
             .collect();
+        widget_views.sort();
         for name in widget_views {
             self.close_plugin_ui_view(&name);
         }
@@ -5531,6 +5539,14 @@ mod v3_ui_open_lifecycle_tests {
     //! both funnel through `Engine::set_plugin_manager`), and the window
     //! it occupies must join ordinary window-management keys the same way
     //! any other tab does.
+    //!
+    //! This is the white-box half of that coverage — exact `plugin_views`/
+    //! `windows` bookkeeping, reached directly through `Engine` rather than
+    //! a `:`-command. The black-box half, which drives the same scenarios
+    //! (reload cleanup; `panel`/`float` focus and `Escape`) through a real
+    //! `:`-command dispatch and asserts on `TuiDriver::screen()` (painted
+    //! output), lives in `src/tui_main/app_on_tui_tests.rs`'s
+    //! `live_plugin_api` module.
     use super::*;
     use crate::core::plugin_ui::ViewBody;
 
@@ -5573,12 +5589,15 @@ mod v3_ui_open_lifecycle_tests {
     /// `vimcode.loop.spawn`/`vimcode.terminal.open`.
     ///
     /// RED-verified by hand: with `Self::close_stale_plugin_ui_open_views`
-    /// removed from `set_plugin_manager`, the window-count assertion after
-    /// reload fails (the tab survives) and the post-reload dispatch
-    /// overwrites the sentinel with "toggled:true" again (the callback, now
-    /// belonging to a dropped `Lua` state, is never reachable to prove it
-    /// fired — but the stale `plugin_views`/window entries alone already
-    /// fail the first two assertions).
+    /// removed from `set_plugin_manager`, the `widget_view_names(&engine).
+    /// is_empty()` assertion right after reload is the one actually
+    /// observed failing (`still tracked: ["__vimcode_ui_open_view_1"]`),
+    /// which short-circuits the test before the window-count assertion
+    /// below it ever runs. The final sentinel re-dispatch is a guard, not
+    /// independent evidence: the callback belongs to the dropped `Lua`
+    /// state by the time it runs, so it can never fire either way — it
+    /// exists only to show the reassigned `engine.message` isn't
+    /// coincidentally left at "toggled:true" by some other path.
     #[test]
     fn reloading_the_plugin_closes_its_ui_open_tab_and_drops_the_callback() {
         let dir = write_plugin_lua(
