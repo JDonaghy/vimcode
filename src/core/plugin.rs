@@ -70,6 +70,7 @@ use super::engine::{
     expand_leader_tokens, parse_key_sequence, Engine, PluginDialogKind, UserKeymap,
     UserKeymapAction,
 };
+use super::extensions::ExtensionManifest;
 use super::window::SplitDirection;
 
 /// A request from Lua to open a scratch buffer with content.
@@ -1421,6 +1422,61 @@ struct StoredView {
     title: String,
 }
 
+/// Resolved sandbox allow-list for one loaded plugin (file-stem) name —
+/// the `HashSet` form of an `ExtensionManifest`'s `[ui]` section
+/// (`crate::core::extensions::UiConfig`), built once by [`Self::from_manifest`] and
+/// consulted on every `ui.widget` / host-service call. Conservative by
+/// construction: both sets are empty unless the manifest declared
+/// otherwise, matching `UiConfig`'s own default.
+#[derive(Debug, Clone, Default)]
+struct UiSandbox {
+    kinds: std::collections::HashSet<String>,
+    services: std::collections::HashSet<String>,
+}
+
+impl UiSandbox {
+    fn from_manifest(manifest: &ExtensionManifest) -> Self {
+        Self {
+            kinds: manifest.ui.kinds.iter().cloned().collect(),
+            services: manifest.ui.services.iter().cloned().collect(),
+        }
+    }
+}
+
+/// `PluginManager::ui_sandboxes`'s map type: owning plugin (file-stem) name
+/// → its resolved [`UiSandbox`]. Shared (`Rc<RefCell<_>>`) because the Lua
+/// closures that consult it — installed once, inside [`PluginManager::new`],
+/// before any `PluginManager` value exists to borrow from — need their own
+/// handle onto the same map [`PluginManager::load_extension_dir`] populates
+/// later through `&mut self`.
+type UiSandboxes = Rc<RefCell<HashMap<String, UiSandbox>>>;
+
+/// The [`UiSandbox`] registered for whichever plugin is calling right now
+/// (via [`current_plugin_chunk_name`]), if any. `None` both when no plugin
+/// frame is on the stack and when one is but
+/// [`PluginManager::load_extension_dir`] never registered a sandbox for
+/// it — a plain [`PluginManager::load_plugins_dir`] call (the unrestricted
+/// `~/.config/vimcode/plugins/` path, and every existing test fixture that
+/// loads a directory without going through `load_extension_dir`) registers
+/// none, so every `ui.widget` / host-service call it loads stays exactly as
+/// unrestricted as this module's own doc promises.
+fn current_ui_sandbox(lua: &Lua, sandboxes: &UiSandboxes) -> Option<UiSandbox> {
+    let name = current_plugin_chunk_name(lua)?;
+    sandboxes.borrow().get(&name).cloned()
+}
+
+/// A clear, consistent Lua error for an undeclared `ui.widget` kind or host
+/// service: names the offending identifier and points at the manifest
+/// section that would declare it. `what` is `"widget kind"` or `"host
+/// service"`; `field` is `"kinds"` or `"services"` — the `[ui]` field that
+/// would need to list `value`.
+fn ui_sandbox_denied(what: &str, field: &str, value: &str) -> LuaError {
+    LuaError::RuntimeError(format!(
+        "{what} {value:?} is not declared in this extension's [ui] section \
+         (add it to [ui] {field} in manifest.toml)"
+    ))
+}
+
 /// What [`PluginUiHost`] (the `quadraui_lua::LuaUiHost` bridge) records,
 /// held behind its own `Rc` so it can be built — and handed into
 /// `quadraui_lua::LuaUi::with_lua` — inside [`PluginManager::new`], before
@@ -1595,6 +1651,12 @@ pub struct PluginManager {
     /// What `lua_ui`'s [`PluginUiHost`] bridge has recorded since the last
     /// drain — see that type's own doc.
     ui_state: Rc<PluginUiState>,
+    /// Owning plugin (file-stem) name → its [`UiSandbox`], for every
+    /// plugin loaded through [`Self::load_extension_dir`] — see that
+    /// method and [`current_ui_sandbox`] for how this is populated and
+    /// consulted. Plain `load_plugins_dir` never adds an entry here, so a
+    /// plugin loaded that way stays fully unrestricted.
+    ui_sandboxes: UiSandboxes,
 }
 
 /// A `vimcode.fs.walk`/`vimcode.fs.grep` handle's registered callbacks.
@@ -2410,7 +2472,8 @@ impl PluginManager {
     /// Create a new `PluginManager` and set up the `vimcode.*` Lua API.
     pub fn new() -> LuaResult<Self> {
         let lua = Lua::new();
-        Self::setup_vimcode_api(&lua)?;
+        let ui_sandboxes: UiSandboxes = Rc::new(RefCell::new(HashMap::new()));
+        Self::setup_vimcode_api(&lua, &ui_sandboxes)?;
         let ui_state = Rc::new(PluginUiState::default());
         // `LuaUi::with_lua` takes ownership of `lua` and installs `ui.widget`/
         // `ui.tree` onto it alongside the `vimcode` global `setup_vimcode_api`
@@ -2419,9 +2482,17 @@ impl PluginManager {
         // `Self::lua` below reads it back out through `lua_ui.lua()` rather
         // than this struct holding its own `Lua` field.
         let lua_ui = LuaUi::with_lua(lua, Rc::new(PluginUiHost(Rc::clone(&ui_state))))?;
+        // Wrap the `ui.widget` global `LuaUi::with_lua` just installed so
+        // every call is checked against the calling plugin's `UiSandbox`
+        // (if any) before reaching `quadraui_lua`'s own kind/schema
+        // validation — this can only happen *after* `with_lua` installs the
+        // original, which is why it isn't folded into `setup_vimcode_api`
+        // above (that runs before the `ui` global exists at all).
+        Self::wrap_ui_widget_with_sandbox(lua_ui.lua(), &ui_sandboxes)?;
         Ok(Self {
             lua_ui,
             ui_state,
+            ui_sandboxes,
             plugins: Vec::new(),
             commands: HashMap::new(),
             command_meta: HashMap::new(),
@@ -2458,23 +2529,96 @@ impl PluginManager {
         self.lua_ui.lua()
     }
 
+    /// Replaces the `ui.widget` global on `lua` (just installed by
+    /// `quadraui_lua::LuaUi::with_lua`) with a wrapper that checks the
+    /// calling plugin's [`UiSandbox`] — via [`current_ui_sandbox`] — before
+    /// delegating to the original. A kind not in that sandbox's `kinds`
+    /// never reaches `quadraui_lua`'s own schema validation at all; it
+    /// raises [`ui_sandbox_denied`] instead, naming the kind.
+    fn wrap_ui_widget_with_sandbox(lua: &Lua, sandboxes: &UiSandboxes) -> LuaResult<()> {
+        let ui_tbl: LuaTable = lua.globals().get("ui")?;
+        let inner_widget: LuaFunction = ui_tbl.get("widget")?;
+        // `inner_widget` is a `Function<'lua>` tied to this call's own `&Lua`
+        // borrow, which doesn't outlive this function body — too short-lived
+        // to move into the `'static` closure `create_function` below needs.
+        // Stashing it as a `LuaRegistryKey` (no lifetime) and pulling it back
+        // out fresh on every call, through *that* call's own `&Lua`, is the
+        // same pattern this module already uses to carry a callback across a
+        // call boundary (see `http_callbacks`/`timer_callbacks` etc.).
+        let inner_widget_key = lua.create_registry_value(inner_widget)?;
+        let sandboxes = Rc::clone(sandboxes);
+        let wrapped =
+            lua.create_function(move |lua, (kind, props): (String, Option<LuaTable>)| {
+                if let Some(sandbox) = current_ui_sandbox(lua, &sandboxes) {
+                    if !sandbox.kinds.contains(&kind) {
+                        return Err(ui_sandbox_denied("widget kind", "kinds", &kind));
+                    }
+                }
+                let inner_widget: LuaFunction = lua.registry_value(&inner_widget_key)?;
+                inner_widget.call::<_, LuaValue>((kind, props))
+            })?;
+        ui_tbl.set("widget", wrapped)?;
+        Ok(())
+    }
+
     /// Scan `dir` for `.lua` files and `*/init.lua` directories, load each one.
     /// Files whose stem appears in `disabled` are recorded but not executed.
     pub fn load_plugins_dir(&mut self, dir: &Path, disabled: &[String]) {
+        for (path, name) in Self::scan_plugin_dir(dir) {
+            let enabled = !disabled.iter().any(|d| d == &name);
+            self.load_one_plugin(&path, &name, enabled);
+        }
+    }
+
+    /// Like [`Self::load_plugins_dir`], but for one installed extension's
+    /// directory: registers `manifest`'s `[ui]` allow-list
+    /// ([`UiSandbox::from_manifest`]) for every plugin name this scan is
+    /// about to load *before* loading any of them, so a `ui.widget` /
+    /// host-service call made at a script's own top level (not just from a
+    /// callback fired later) is already gated the instant it runs.
+    ///
+    /// The scan in [`Self::scan_plugin_dir`] is run twice — once here to
+    /// register names, once inside the `load_plugins_dir` call below to
+    /// actually load them — rather than threading the manifest through
+    /// `load_plugins_dir`/`load_one_plugin` themselves, so every other
+    /// caller of those two (the unrestricted `~/.config/vimcode/plugins/`
+    /// path, and the many existing test fixtures that load a directory
+    /// with no manifest at all) needs no signature change.
+    pub fn load_extension_dir(
+        &mut self,
+        dir: &Path,
+        disabled: &[String],
+        manifest: &ExtensionManifest,
+    ) {
+        let sandbox = UiSandbox::from_manifest(manifest);
+        for (_, name) in Self::scan_plugin_dir(dir) {
+            self.ui_sandboxes.borrow_mut().insert(name, sandbox.clone());
+        }
+        self.load_plugins_dir(dir, disabled);
+    }
+
+    /// The `(path to load, plugin/chunk name it will load as)` pairs
+    /// [`Self::load_plugins_dir`] would load from `dir`, in the same sorted
+    /// order — one `.lua` file per top-level entry, or a directory whose
+    /// `init.lua` exists (named after the directory, not `"init"`).
+    /// Doesn't look at `disabled`: a disabled plugin still gets a name here
+    /// (and, via [`Self::load_extension_dir`], a registered sandbox) even
+    /// though [`Self::load_one_plugin`] won't execute it.
+    fn scan_plugin_dir(dir: &Path) -> Vec<(PathBuf, String)> {
         let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
+            return Vec::new();
         };
         let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
         paths.sort();
 
+        let mut out = Vec::new();
         for path in paths {
             if path.extension().map(|e| e == "lua").unwrap_or(false) {
                 let name = path
                     .file_stem()
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                let enabled = !disabled.iter().any(|d| d == &name);
-                self.load_one_plugin(&path, &name, enabled);
+                out.push((path, name));
             } else if path.is_dir() {
                 let init = path.join("init.lua");
                 if init.exists() {
@@ -2482,11 +2626,11 @@ impl PluginManager {
                         .file_name()
                         .map(|s| s.to_string_lossy().into_owned())
                         .unwrap_or_default();
-                    let enabled = !disabled.iter().any(|d| d == &name);
-                    self.load_one_plugin(&init, &name, enabled);
+                    out.push((init, name));
                 }
             }
         }
+        out
     }
 
     /// Execute a single plugin file and harvest its registrations.
@@ -3927,7 +4071,7 @@ impl PluginManager {
     ///
     /// Runtime callbacks (`vimcode.message`, `vimcode.buf.*`, etc.) read/write
     /// `PluginCallContext` stored in app_data during dispatch.
-    fn setup_vimcode_api(lua: &Lua) -> LuaResult<()> {
+    fn setup_vimcode_api(lua: &Lua, ui_sandboxes: &UiSandboxes) -> LuaResult<()> {
         let vimcode = lua.create_table()?;
 
         // ── Harden the global `load` ─────────────────────────────────────────
@@ -4509,8 +4653,14 @@ impl PluginManager {
         // once with `(code, signal)` — see `PluginManager::call_spawn_exit`.
         loop_tbl.set(
             "spawn",
-            lua.create_function(
-                |lua, (cmd, args, opts): (String, Option<Vec<String>>, Option<LuaTable>)| {
+            lua.create_function({
+                let ui_sandboxes = Rc::clone(ui_sandboxes);
+                move |lua, (cmd, args, opts): (String, Option<Vec<String>>, Option<LuaTable>)| {
+                    if let Some(sandbox) = current_ui_sandbox(lua, &ui_sandboxes) {
+                        if !sandbox.services.contains("process") {
+                            return Err(ui_sandbox_denied("host service", "services", "process"));
+                        }
+                    }
                     let args = args.unwrap_or_default();
                     let mut cwd = None;
                     let mut env: Vec<(String, String)> = Vec::new();
@@ -4573,8 +4723,8 @@ impl PluginManager {
                         })?,
                     )?;
                     Ok(handle)
-                },
-            )?,
+                }
+            })?,
         )?;
 
         vimcode.set("loop", loop_tbl)?;
@@ -4595,80 +4745,88 @@ impl PluginManager {
         // called once with the command's exit code.
         terminal_tbl.set(
             "open",
-            lua.create_function(|lua, opts: LuaTable| {
-                let cmd: Vec<String> = opts.get::<_, Vec<String>>("cmd").unwrap_or_default();
-                let Some((program, args)) = cmd.split_first() else {
-                    return Err(LuaError::RuntimeError(
-                        "vimcode.terminal.open: 'cmd' must be a non-empty table".to_string(),
-                    ));
-                };
-                let program = program.clone();
-                let args = args.to_vec();
-                let mut cwd = None;
-                let mut env: Vec<(String, String)> = Vec::new();
-                let mut title = None;
-                let mut placement = "panel".to_string();
-                let mut on_output = None;
-                let mut on_exit = None;
-                if let Ok(c) = opts.get::<_, String>("cwd") {
-                    if !c.is_empty() {
-                        cwd = Some(PathBuf::from(c));
+            lua.create_function({
+                let ui_sandboxes = Rc::clone(ui_sandboxes);
+                move |lua, opts: LuaTable| {
+                    if let Some(sandbox) = current_ui_sandbox(lua, &ui_sandboxes) {
+                        if !sandbox.services.contains("terminal") {
+                            return Err(ui_sandbox_denied("host service", "services", "terminal"));
+                        }
                     }
-                }
-                if let Ok(e) = opts.get::<_, LuaTable>("env") {
-                    for pair in e.pairs::<String, String>().flatten() {
-                        env.push(pair);
+                    let cmd: Vec<String> = opts.get::<_, Vec<String>>("cmd").unwrap_or_default();
+                    let Some((program, args)) = cmd.split_first() else {
+                        return Err(LuaError::RuntimeError(
+                            "vimcode.terminal.open: 'cmd' must be a non-empty table".to_string(),
+                        ));
+                    };
+                    let program = program.clone();
+                    let args = args.to_vec();
+                    let mut cwd = None;
+                    let mut env: Vec<(String, String)> = Vec::new();
+                    let mut title = None;
+                    let mut placement = "panel".to_string();
+                    let mut on_output = None;
+                    let mut on_exit = None;
+                    if let Ok(c) = opts.get::<_, String>("cwd") {
+                        if !c.is_empty() {
+                            cwd = Some(PathBuf::from(c));
+                        }
                     }
-                }
-                if let Ok(t) = opts.get::<_, String>("title") {
-                    if !t.is_empty() {
-                        title = Some(t);
+                    if let Ok(e) = opts.get::<_, LuaTable>("env") {
+                        for pair in e.pairs::<String, String>().flatten() {
+                            env.push(pair);
+                        }
                     }
-                }
-                if let Ok(p) = opts.get::<_, String>("placement") {
-                    if !p.is_empty() {
-                        placement = p;
+                    if let Ok(t) = opts.get::<_, String>("title") {
+                        if !t.is_empty() {
+                            title = Some(t);
+                        }
                     }
+                    if let Ok(p) = opts.get::<_, String>("placement") {
+                        if !p.is_empty() {
+                            placement = p;
+                        }
+                    }
+                    if let Ok(f) = opts.get::<_, LuaFunction>("on_output") {
+                        on_output = Some(lua.create_registry_value(f)?);
+                    }
+                    if let Ok(f) = opts.get::<_, LuaFunction>("on_exit") {
+                        on_exit = Some(lua.create_registry_value(f)?);
+                    }
+                    let result = live_engine("vimcode.terminal.open", move |e| {
+                        e.plugin_api_terminal_open(
+                            program, args, cwd, env, title, placement, on_output, on_exit,
+                        )
+                    })?;
+                    let id = result.map_err(LuaError::RuntimeError)?;
+                    let handle = lua.create_table()?;
+                    handle.set("id", id)?;
+                    handle.set(
+                        "send",
+                        lua.create_function(move |_, (_self, text): (LuaValue, String)| {
+                            live_engine("vimcode.terminal.open:send", move |e| {
+                                e.plugin_api_terminal_send(id, &text)
+                            })
+                        })?,
+                    )?;
+                    handle.set(
+                        "close",
+                        lua.create_function(move |_, _self: LuaValue| {
+                            live_engine("vimcode.terminal.open:close", move |e| {
+                                e.plugin_api_terminal_close(id)
+                            })
+                        })?,
+                    )?;
+                    handle.set(
+                        "focus",
+                        lua.create_function(move |_, _self: LuaValue| {
+                            live_engine("vimcode.terminal.open:focus", move |e| {
+                                e.plugin_api_terminal_focus(id)
+                            })
+                        })?,
+                    )?;
+                    Ok(handle)
                 }
-                if let Ok(f) = opts.get::<_, LuaFunction>("on_output") {
-                    on_output = Some(lua.create_registry_value(f)?);
-                }
-                if let Ok(f) = opts.get::<_, LuaFunction>("on_exit") {
-                    on_exit = Some(lua.create_registry_value(f)?);
-                }
-                let result = live_engine("vimcode.terminal.open", move |e| {
-                    e.plugin_api_terminal_open(
-                        program, args, cwd, env, title, placement, on_output, on_exit,
-                    )
-                })?;
-                let id = result.map_err(LuaError::RuntimeError)?;
-                let handle = lua.create_table()?;
-                handle.set("id", id)?;
-                handle.set(
-                    "send",
-                    lua.create_function(move |_, (_self, text): (LuaValue, String)| {
-                        live_engine("vimcode.terminal.open:send", move |e| {
-                            e.plugin_api_terminal_send(id, &text)
-                        })
-                    })?,
-                )?;
-                handle.set(
-                    "close",
-                    lua.create_function(move |_, _self: LuaValue| {
-                        live_engine("vimcode.terminal.open:close", move |e| {
-                            e.plugin_api_terminal_close(id)
-                        })
-                    })?,
-                )?;
-                handle.set(
-                    "focus",
-                    lua.create_function(move |_, _self: LuaValue| {
-                        live_engine("vimcode.terminal.open:focus", move |e| {
-                            e.plugin_api_terminal_focus(id)
-                        })
-                    })?,
-                )?;
-                Ok(handle)
             })?,
         )?;
 
@@ -4686,63 +4844,71 @@ impl PluginManager {
         // refresh` just like a timer or spawn callback can.
         http_tbl.set(
             "request",
-            lua.create_function(|lua, (opts, cb): (LuaTable, LuaFunction)| {
-                let method: String = opts
-                    .get::<_, String>("method")
-                    .ok()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "GET".to_string());
-                let url: String = opts.get::<_, String>("url").unwrap_or_default();
-                if url.is_empty() {
-                    return Err(LuaError::RuntimeError(
-                        "vimcode.http.request: 'url' is required".to_string(),
-                    ));
-                }
-                let mut headers = Vec::new();
-                if let Ok(h) = opts.get::<_, LuaTable>("headers") {
-                    for (k, v) in h.pairs::<String, String>().flatten() {
-                        // Reject CR/LF in header names/values here, at the
-                        // Lua boundary, so a plugin gets an immediate, clear
-                        // error instead of a generic "failed to start" later.
-                        if k.contains('\r')
-                            || k.contains('\n')
-                            || v.contains('\r')
-                            || v.contains('\n')
-                        {
-                            return Err(LuaError::RuntimeError(format!(
-                                "vimcode.http.request: header {k:?} must not contain CR or LF"
-                            )));
+            lua.create_function({
+                let ui_sandboxes = Rc::clone(ui_sandboxes);
+                move |lua, (opts, cb): (LuaTable, LuaFunction)| {
+                    if let Some(sandbox) = current_ui_sandbox(lua, &ui_sandboxes) {
+                        if !sandbox.services.contains("http") {
+                            return Err(ui_sandbox_denied("host service", "services", "http"));
                         }
-                        headers.push((k, v));
                     }
+                    let method: String = opts
+                        .get::<_, String>("method")
+                        .ok()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "GET".to_string());
+                    let url: String = opts.get::<_, String>("url").unwrap_or_default();
+                    if url.is_empty() {
+                        return Err(LuaError::RuntimeError(
+                            "vimcode.http.request: 'url' is required".to_string(),
+                        ));
+                    }
+                    let mut headers = Vec::new();
+                    if let Ok(h) = opts.get::<_, LuaTable>("headers") {
+                        for (k, v) in h.pairs::<String, String>().flatten() {
+                            // Reject CR/LF in header names/values here, at the
+                            // Lua boundary, so a plugin gets an immediate, clear
+                            // error instead of a generic "failed to start" later.
+                            if k.contains('\r')
+                                || k.contains('\n')
+                                || v.contains('\r')
+                                || v.contains('\n')
+                            {
+                                return Err(LuaError::RuntimeError(format!(
+                                    "vimcode.http.request: header {k:?} must not contain CR or LF"
+                                )));
+                            }
+                            headers.push((k, v));
+                        }
+                    }
+                    let body: Option<String> = opts.get::<_, String>("body").ok();
+                    let timeout_ms: u64 = opts
+                        .get::<_, i64>("timeout_ms")
+                        .ok()
+                        .filter(|ms| *ms > 0)
+                        .map(|ms| ms as u64)
+                        .unwrap_or(30_000);
+                    let key = lua.create_registry_value(cb)?;
+                    let id = live_engine("vimcode.http.request", move |e| {
+                        e.plugin_api_http_request(method, url, headers, body, timeout_ms, key)
+                    })?;
+                    let Some(id) = id else {
+                        return Err(LuaError::RuntimeError(
+                            "vimcode.http.request: failed to start request".to_string(),
+                        ));
+                    };
+                    let handle = lua.create_table()?;
+                    handle.set("id", id)?;
+                    handle.set(
+                        "cancel",
+                        lua.create_function(move |_, _self: LuaValue| {
+                            live_engine("vimcode.http.request:cancel", move |e| {
+                                e.plugin_api_http_cancel(id)
+                            })
+                        })?,
+                    )?;
+                    Ok(handle)
                 }
-                let body: Option<String> = opts.get::<_, String>("body").ok();
-                let timeout_ms: u64 = opts
-                    .get::<_, i64>("timeout_ms")
-                    .ok()
-                    .filter(|ms| *ms > 0)
-                    .map(|ms| ms as u64)
-                    .unwrap_or(30_000);
-                let key = lua.create_registry_value(cb)?;
-                let id = live_engine("vimcode.http.request", move |e| {
-                    e.plugin_api_http_request(method, url, headers, body, timeout_ms, key)
-                })?;
-                let Some(id) = id else {
-                    return Err(LuaError::RuntimeError(
-                        "vimcode.http.request: failed to start request".to_string(),
-                    ));
-                };
-                let handle = lua.create_table()?;
-                handle.set("id", id)?;
-                handle.set(
-                    "cancel",
-                    lua.create_function(move |_, _self: LuaValue| {
-                        live_engine("vimcode.http.request:cancel", move |e| {
-                            e.plugin_api_http_cancel(id)
-                        })
-                    })?,
-                )?;
-                Ok(handle)
             })?,
         )?;
 
@@ -7722,6 +7888,181 @@ mod tests {
             .expect("ui.widget's descriptor should be retained by id");
         assert_eq!(kind, "switch");
         assert_eq!(value["value"], serde_json::json!(false));
+    }
+
+    /// Builds a manifest declaring `[ui] kinds = [...]` / `services =
+    /// [...]`, for the sandbox tests below.
+    fn manifest_with_ui(name: &str, kinds: &[&str], services: &[&str]) -> ExtensionManifest {
+        ExtensionManifest {
+            name: name.to_string(),
+            ui: crate::core::extensions::UiConfig {
+                kinds: kinds.iter().map(|s| s.to_string()).collect(),
+                services: services.iter().map(|s| s.to_string()).collect(),
+            },
+            ..Default::default()
+        }
+    }
+
+    /// An extension loaded through [`PluginManager::load_extension_dir`]
+    /// whose manifest declares no `[ui]` kinds gets a Lua error naming the
+    /// kind the moment its script calls `ui.widget` with it — the sandbox
+    /// check runs before `quadraui_lua`'s own schema validation, so the
+    /// error names the kind rather than some unrelated validation failure.
+    #[test]
+    fn test_ui_widget_undeclared_kind_is_denied_with_clear_error() {
+        let dir = std::env::temp_dir().join("vc_plugin_test_ui_sandbox_kind_denied");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_temp_plugin(
+            &dir,
+            "uiwidget",
+            r#"ui.widget("switch", { id = "sw:1", value = false })"#,
+        );
+
+        let manifest = manifest_with_ui("no-kinds", &[], &[]);
+        let mut pm = PluginManager::new().unwrap();
+        pm.load_extension_dir(&dir, &[], &manifest);
+
+        assert_eq!(pm.plugins.len(), 1);
+        let error = pm.plugins[0]
+            .error
+            .as_deref()
+            .expect("undeclared kind must raise a Lua error, not load cleanly");
+        assert!(
+            error.contains("switch"),
+            "error must name the undeclared kind, got: {error}"
+        );
+        assert!(
+            error.contains("[ui]"),
+            "error must point at the manifest section that would declare it, got: {error}"
+        );
+    }
+
+    /// The same extension, with `"switch"` declared in `[ui] kinds`, loads
+    /// cleanly and its `ui.widget` call takes effect exactly as the
+    /// unsandboxed [`test_ui_widget_and_tree_build_and_retain_a_descriptor`]
+    /// above does.
+    #[test]
+    fn test_ui_widget_declared_kind_works() {
+        let dir = std::env::temp_dir().join("vc_plugin_test_ui_sandbox_kind_allowed");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_temp_plugin(
+            &dir,
+            "uiwidget",
+            r#"ui.widget("switch", { id = "sw:1", value = false })"#,
+        );
+
+        let manifest = manifest_with_ui("has-switch", &["switch"], &[]);
+        let mut pm = PluginManager::new().unwrap();
+        pm.load_extension_dir(&dir, &[], &manifest);
+
+        assert_eq!(pm.plugins.len(), 1);
+        assert!(pm.plugins[0].error.is_none(), "{:?}", pm.plugins[0].error);
+        let (kind, _) = pm
+            .ui_widget("sw:1")
+            .expect("declared kind's ui.widget call should build and retain a descriptor");
+        assert_eq!(kind, "switch");
+    }
+
+    /// A host-service call (`vimcode.loop.spawn`, the `"process"` service)
+    /// an extension's manifest hasn't declared raises a Lua error naming
+    /// the service — the same sandbox denial `ui.widget` gets, just for
+    /// `[ui] services` instead of `kinds`.
+    #[test]
+    fn test_host_service_undeclared_is_denied_with_clear_error() {
+        let dir = std::env::temp_dir().join("vc_plugin_test_ui_sandbox_service_denied");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_temp_plugin(&dir, "spawner", r#"vimcode.loop.spawn("sleep")"#);
+
+        let manifest = manifest_with_ui("no-services", &[], &[]);
+        let mut pm = PluginManager::new().unwrap();
+        pm.load_extension_dir(&dir, &[], &manifest);
+
+        assert_eq!(pm.plugins.len(), 1);
+        let error = pm.plugins[0]
+            .error
+            .as_deref()
+            .expect("undeclared service must raise a Lua error, not reach the live engine");
+        assert!(
+            error.contains("process"),
+            "error must name the undeclared service, got: {error}"
+        );
+        assert!(
+            error.contains("[ui]"),
+            "error must point at the manifest section that would declare it, got: {error}"
+        );
+    }
+
+    /// The same call, with `"process"` declared in `[ui] services`, clears
+    /// the sandbox check and reaches the real `vimcode.loop.spawn`
+    /// implementation — which, with no live engine loaned (no test here
+    /// installs one), fails with the *different*, pre-existing "no live
+    /// editor" error instead. That different failure mode is exactly what
+    /// proves the sandbox check itself passed.
+    #[test]
+    fn test_host_service_declared_passes_sandbox_and_reaches_real_api() {
+        let dir = std::env::temp_dir().join("vc_plugin_test_ui_sandbox_service_allowed");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_temp_plugin(&dir, "spawner", r#"vimcode.loop.spawn("sleep")"#);
+
+        let manifest = manifest_with_ui("has-process", &[], &["process"]);
+        let mut pm = PluginManager::new().unwrap();
+        pm.load_extension_dir(&dir, &[], &manifest);
+
+        assert_eq!(pm.plugins.len(), 1);
+        let error = pm.plugins[0]
+            .error
+            .as_deref()
+            .expect("no live engine is loaned in this test, so the call must still fail");
+        assert!(
+            !error.contains("[ui]"),
+            "a declared service must not be denied by the sandbox, got: {error}"
+        );
+        assert!(
+            error.contains("no live editor"),
+            "must reach the real vimcode.loop.spawn implementation, got: {error}"
+        );
+    }
+
+    /// An extension manifest with no `[ui]` section at all — the common
+    /// case for every extension that doesn't touch v3 UI/host services —
+    /// still loads cleanly through `load_extension_dir`: the conservative
+    /// default only gates calls the script actually makes, and this one
+    /// makes none.
+    #[test]
+    fn test_extension_without_ui_section_keeps_working_under_default() {
+        let dir = std::env::temp_dir().join("vc_plugin_test_ui_sandbox_no_section");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_temp_plugin(
+            &dir,
+            "plain",
+            r#"
+            vimcode.command("Hello", function(args)
+                vimcode.message("Hello: " .. args)
+            end)
+            "#,
+        );
+
+        // No `[ui]` section declared at all — `ExtensionManifest::default()`
+        // resolves `ui` to `UiConfig::default()` (empty allow-lists).
+        let manifest = ExtensionManifest {
+            name: "plain-extension".to_string(),
+            ..Default::default()
+        };
+        let mut pm = PluginManager::new().unwrap();
+        pm.load_extension_dir(&dir, &[], &manifest);
+
+        assert_eq!(pm.plugins.len(), 1);
+        assert!(pm.plugins[0].error.is_none(), "{:?}", pm.plugins[0].error);
+
+        let ctx = PluginCallContext::default();
+        let (found, ctx) = pm.call_command("Hello", "world", ctx);
+        assert!(found);
+        assert_eq!(ctx.message.as_deref(), Some("Hello: world"));
     }
 
     /// A `quadraui::UiEvent` dispatched through `PluginManager::
