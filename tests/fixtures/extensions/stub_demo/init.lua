@@ -2,24 +2,23 @@
 -- `kubectl`-shaped CLI the way the real k8s/sql-tool extensions do, so a
 -- spec can prove the wrapping logic without the real tool installed —
 -- `t.stub_command("kubectl", ...)` puts a fake one on `PATH` first.
+-- Displays the stubbed output through the v3 `ui.widget`/`vimcode.ui.
+-- open` placement API rather than a registered View.
 
 local output = ""
+local view = nil
 
-vimcode.ui.register_view("stub_demo", {
-    title = "Stub Demo",
-    icon = "S",
-    fallback_icon = "S",
-    render = function(ctx)
-        return {
-            id = "main",
-            schema_version = 1,
-            fields = {
-                { type = "label", id = "hdr", label = "kubectl get pods" },
-                { type = "read_only", id = "out", label = "Output", value = output },
-            },
-        }
-    end,
-})
+local function tree()
+    local lines = {}
+    for line in (output .. "\n"):gmatch("(.-)\n") do
+        lines[#lines + 1] = { spans = { { text = line } } }
+    end
+    return ui.widget("text_display", {
+        id = "stub_demo:output",
+        lines = lines,
+        title = { spans = { { text = "kubectl get pods" } } },
+    })
+end
 
 vimcode.command("StubDemoFetch", function()
     vimcode.loop.spawn("kubectl", { "get", "pods" }, {
@@ -27,8 +26,11 @@ vimcode.command("StubDemoFetch", function()
             output = output .. chunk
         end,
         on_exit = function(code, signal)
-            vimcode.ui.refresh("stub_demo")
-            vimcode.ui.open_view("stub_demo", { location = "tab" })
+            if view == nil then
+                view = vimcode.ui.open(tree(), { placement = "tab" })
+            else
+                view:update(tree())
+            end
         end,
     })
 end)
