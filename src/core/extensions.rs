@@ -106,10 +106,10 @@ pub struct ExtensionManifest {
     #[serde(default)]
     pub requires_vimcode: Option<String>,
     /// Sandbox allow-list for this extension's v3 UI usage: which
-    /// `ui.widget` kinds its scripts may build, and which host services
-    /// (`vimcode.http`, `vimcode.loop.spawn`, `vimcode.terminal`) they may
-    /// call. See [`UiConfig`] for the conservative default this takes when
-    /// the manifest has no `[ui]` section at all.
+    /// `ui.widget`/`ui.tree` kinds its scripts may build, and which host
+    /// services (`vimcode.http`, `vimcode.loop.spawn`, `vimcode.terminal`)
+    /// they may call. See [`UiConfig`] for the default this takes when the
+    /// manifest has no `[ui]` section at all.
     #[serde(default)]
     pub ui: UiConfig,
 }
@@ -123,26 +123,31 @@ pub struct ExtensionManifest {
 /// services = ["http", "process", "terminal"]
 /// ```
 ///
-/// Both lists are **conservative by default**: omitting the whole `[ui]`
-/// section, or a field within it, means "declares none" — the opposite of
-/// how most other optional manifest sections default to "no restriction".
-/// An extension must opt in to every `ui.widget` kind and host service
-/// (`"http"` for `vimcode.http`, `"process"` for `vimcode.loop.spawn`,
-/// `"terminal"` for `vimcode.terminal`) its scripts use; calling one that
-/// isn't declared raises a Lua error naming it rather than silently
-/// running or silently no-op'ing. See
+/// `kinds` is **conservative by default**: omitting the whole `[ui]`
+/// section, or `kinds` within it, means "declares none" — an extension
+/// must opt in to every `ui.widget`/`ui.tree` kind its scripts build.
+/// `services` defaults the other way, to **every known host service**:
+/// `vimcode.http`, `vimcode.loop.spawn` and `vimcode.terminal` predate
+/// this sandbox, and every extension installed before it existed calls
+/// them with no `[ui]` section at all, so an empty/omitted `services`
+/// keeps that working rather than breaking it. Declaring `services`
+/// explicitly switches to an allow-list of just the names listed — the
+/// same opt-in `kinds` already uses. Calling an undeclared kind or
+/// service raises a Lua error naming it rather than silently running or
+/// silently no-op'ing. See
 /// `crate::core::plugin::PluginManager::load_extension_dir`, which is where
 /// this is enforced.
 #[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
 pub struct UiConfig {
-    /// `ui.widget` kind names (e.g. `"switch"`, `"tree"`) this extension's
-    /// scripts may build. Empty — the default — means none.
+    /// `ui.widget`/`ui.tree` kind names (e.g. `"switch"`, `"tree"`) this
+    /// extension's scripts may build. Empty — the default — means none.
     #[serde(default)]
     pub kinds: Vec<String>,
     /// Host service names this extension's scripts may call through:
     /// `"http"` (`vimcode.http.*`), `"process"` (`vimcode.loop.spawn`),
-    /// `"terminal"` (`vimcode.terminal.*`). Empty — the default — means
-    /// none.
+    /// `"terminal"` (`vimcode.terminal.*`). Empty/omitted — the default —
+    /// means *every* host service is allowed; see this struct's own doc
+    /// for why that default differs from `kinds`'s.
     #[serde(default)]
     pub services: Vec<String>,
 }

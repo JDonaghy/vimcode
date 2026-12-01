@@ -1,0 +1,9 @@
+name = "ui-sandbox-declared"
+display_name = "UI Sandbox Declared"
+description = "Fixture extension with an explicit [ui] section, exercising the v3 UI sandbox's declared allow-list through the real Engine::plugin_init load path, for tests/test_extension_harness.rs."
+version = "0.1.0"
+scripts = ["init.lua"]
+
+[ui]
+kinds = ["switch"]
+services = ["http"]
