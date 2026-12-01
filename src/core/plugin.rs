@@ -1422,12 +1422,25 @@ struct StoredView {
     title: String,
 }
 
+/// Every host service name an extension can declare in `[ui] services`:
+/// `"http"` (`vimcode.http.*`), `"process"` (`vimcode.loop.spawn`),
+/// `"terminal"` (`vimcode.terminal.*`). What an empty/omitted `[ui]
+/// services` ([`UiConfig::services`]) resolves to in [`UiSandbox`] — see
+/// that type's doc for why, unlike `kinds`, an omitted `services` means
+/// "all of these" rather than "none".
+const ALL_HOST_SERVICES: [&str; 3] = ["http", "process", "terminal"];
+
 /// Resolved sandbox allow-list for one loaded plugin (file-stem) name —
 /// the `HashSet` form of an `ExtensionManifest`'s `[ui]` section
-/// (`crate::core::extensions::UiConfig`), built once by [`Self::from_manifest`] and
-/// consulted on every `ui.widget` / host-service call. Conservative by
-/// construction: both sets are empty unless the manifest declared
-/// otherwise, matching `UiConfig`'s own default.
+/// (`crate::core::extensions::UiConfig`), built once by
+/// [`Self::from_manifest`] and consulted on every `ui.widget`/`ui.tree` /
+/// host-service call. `kinds` is conservative by construction: empty
+/// unless the manifest declared otherwise, matching `UiConfig::kinds`'s
+/// own default. `services` is not: `UiConfig::services` defaults to
+/// "every known service" (see its doc) to keep extensions that predate
+/// this sandbox working with no manifest change, so `from_manifest`
+/// resolves an empty `manifest.ui.services` to [`ALL_HOST_SERVICES`]
+/// rather than to an empty set.
 #[derive(Debug, Clone, Default)]
 struct UiSandbox {
     kinds: std::collections::HashSet<String>,
@@ -1436,9 +1449,14 @@ struct UiSandbox {
 
 impl UiSandbox {
     fn from_manifest(manifest: &ExtensionManifest) -> Self {
+        let services = if manifest.ui.services.is_empty() {
+            ALL_HOST_SERVICES.iter().map(|s| s.to_string()).collect()
+        } else {
+            manifest.ui.services.iter().cloned().collect()
+        };
         Self {
             kinds: manifest.ui.kinds.iter().cloned().collect(),
-            services: manifest.ui.services.iter().cloned().collect(),
+            services,
         }
     }
 }
@@ -1460,6 +1478,16 @@ type UiSandboxes = Rc<RefCell<HashMap<String, UiSandbox>>>;
 /// loads a directory without going through `load_extension_dir`) registers
 /// none, so every `ui.widget` / host-service call it loads stays exactly as
 /// unrestricted as this module's own doc promises.
+///
+/// Limitation: `current_plugin_chunk_name` identifies the *innermost* Lua
+/// frame, i.e. whichever chunk's code is running right now — not which
+/// chunk originally called `ui.widget`/the host service. A sandboxed
+/// script that calls into a global function defined by a different,
+/// unsandboxed chunk (one loaded via plain `load_plugins_dir`) has that
+/// callee's sandbox applied instead of its own, which can be more
+/// permissive. This is a call-stack-identity gap, not a bypass available
+/// to every sandboxed extension unprompted — it requires an unsandboxed
+/// chunk's function to already be reachable and willing to make the call.
 fn current_ui_sandbox(lua: &Lua, sandboxes: &UiSandboxes) -> Option<UiSandbox> {
     let name = current_plugin_chunk_name(lua)?;
     sandboxes.borrow().get(&name).cloned()
@@ -1467,7 +1495,7 @@ fn current_ui_sandbox(lua: &Lua, sandboxes: &UiSandboxes) -> Option<UiSandbox> {
 
 /// A clear, consistent Lua error for an undeclared `ui.widget` kind or host
 /// service: names the offending identifier and points at the manifest
-/// section that would declare it. `what` is `"widget kind"` or `"host
+/// section that would declare it. `what` is `"ui kind"` or `"host
 /// service"`; `field` is `"kinds"` or `"services"` — the `[ui]` field that
 /// would need to list `value`.
 fn ui_sandbox_denied(what: &str, field: &str, value: &str) -> LuaError {
@@ -2482,13 +2510,15 @@ impl PluginManager {
         // `Self::lua` below reads it back out through `lua_ui.lua()` rather
         // than this struct holding its own `Lua` field.
         let lua_ui = LuaUi::with_lua(lua, Rc::new(PluginUiHost(Rc::clone(&ui_state))))?;
-        // Wrap the `ui.widget` global `LuaUi::with_lua` just installed so
-        // every call is checked against the calling plugin's `UiSandbox`
-        // (if any) before reaching `quadraui_lua`'s own kind/schema
-        // validation — this can only happen *after* `with_lua` installs the
-        // original, which is why it isn't folded into `setup_vimcode_api`
-        // above (that runs before the `ui` global exists at all).
+        // Wrap the `ui.widget`/`ui.tree` globals `LuaUi::with_lua` just
+        // installed so every call is checked against the calling plugin's
+        // `UiSandbox` (if any) before reaching `quadraui_lua`'s own
+        // kind/schema validation — this can only happen *after* `with_lua`
+        // installs the originals, which is why it isn't folded into
+        // `setup_vimcode_api` above (that runs before the `ui` global
+        // exists at all).
         Self::wrap_ui_widget_with_sandbox(lua_ui.lua(), &ui_sandboxes)?;
+        Self::wrap_ui_tree_with_sandbox(lua_ui.lua(), &ui_sandboxes)?;
         Ok(Self {
             lua_ui,
             ui_state,
@@ -2551,7 +2581,7 @@ impl PluginManager {
             lua.create_function(move |lua, (kind, props): (String, Option<LuaTable>)| {
                 if let Some(sandbox) = current_ui_sandbox(lua, &sandboxes) {
                     if !sandbox.kinds.contains(&kind) {
-                        return Err(ui_sandbox_denied("widget kind", "kinds", &kind));
+                        return Err(ui_sandbox_denied("ui kind", "kinds", &kind));
                     }
                 }
                 let inner_widget: LuaFunction = lua.registry_value(&inner_widget_key)?;
@@ -2561,13 +2591,37 @@ impl PluginManager {
         Ok(())
     }
 
+    /// Like [`Self::wrap_ui_widget_with_sandbox`], but for the `ui.tree`
+    /// global: a kind not in the calling plugin's sandbox `kinds` (by the
+    /// same `"tree"` convention [`UiConfig`](crate::core::extensions::UiConfig)'s
+    /// own doc example uses) is denied before reaching `quadraui_lua`'s own
+    /// `LayoutNode` schema validation. `ui.tree` takes one `LuaTable`
+    /// argument (a node, not a `(kind, props)` pair), so the sandbox check
+    /// here is keyed on the literal string `"tree"` rather than on anything
+    /// read out of the call.
+    fn wrap_ui_tree_with_sandbox(lua: &Lua, sandboxes: &UiSandboxes) -> LuaResult<()> {
+        let ui_tbl: LuaTable = lua.globals().get("ui")?;
+        let inner_tree: LuaFunction = ui_tbl.get("tree")?;
+        let inner_tree_key = lua.create_registry_value(inner_tree)?;
+        let sandboxes = Rc::clone(sandboxes);
+        let wrapped = lua.create_function(move |lua, node: LuaTable| {
+            if let Some(sandbox) = current_ui_sandbox(lua, &sandboxes) {
+                if !sandbox.kinds.contains("tree") {
+                    return Err(ui_sandbox_denied("ui kind", "kinds", "tree"));
+                }
+            }
+            let inner_tree: LuaFunction = lua.registry_value(&inner_tree_key)?;
+            inner_tree.call::<_, LuaValue>(node)
+        })?;
+        ui_tbl.set("tree", wrapped)?;
+        Ok(())
+    }
+
     /// Scan `dir` for `.lua` files and `*/init.lua` directories, load each one.
     /// Files whose stem appears in `disabled` are recorded but not executed.
     pub fn load_plugins_dir(&mut self, dir: &Path, disabled: &[String]) {
-        for (path, name) in Self::scan_plugin_dir(dir) {
-            let enabled = !disabled.iter().any(|d| d == &name);
-            self.load_one_plugin(&path, &name, enabled);
-        }
+        let scanned = Self::scan_plugin_dir(dir);
+        self.load_scanned_plugins(scanned, disabled);
     }
 
     /// Like [`Self::load_plugins_dir`], but for one installed extension's
@@ -2577,13 +2631,11 @@ impl PluginManager {
     /// host-service call made at a script's own top level (not just from a
     /// callback fired later) is already gated the instant it runs.
     ///
-    /// The scan in [`Self::scan_plugin_dir`] is run twice — once here to
-    /// register names, once inside the `load_plugins_dir` call below to
-    /// actually load them — rather than threading the manifest through
-    /// `load_plugins_dir`/`load_one_plugin` themselves, so every other
-    /// caller of those two (the unrestricted `~/.config/vimcode/plugins/`
-    /// path, and the many existing test fixtures that load a directory
-    /// with no manifest at all) needs no signature change.
+    /// Scans `dir` once (via [`Self::scan_plugin_dir`]) and shares that
+    /// result with [`Self::load_scanned_plugins`], rather than calling
+    /// `load_plugins_dir` (which would scan `dir` again) — the extra scan
+    /// is harmless, but sharing one result rules out the two ever
+    /// disagreeing about what's in `dir`.
     pub fn load_extension_dir(
         &mut self,
         dir: &Path,
@@ -2591,10 +2643,25 @@ impl PluginManager {
         manifest: &ExtensionManifest,
     ) {
         let sandbox = UiSandbox::from_manifest(manifest);
-        for (_, name) in Self::scan_plugin_dir(dir) {
-            self.ui_sandboxes.borrow_mut().insert(name, sandbox.clone());
+        let scanned = Self::scan_plugin_dir(dir);
+        for (_, name) in &scanned {
+            self.ui_sandboxes
+                .borrow_mut()
+                .insert(name.clone(), sandbox.clone());
         }
-        self.load_plugins_dir(dir, disabled);
+        self.load_scanned_plugins(scanned, disabled);
+    }
+
+    /// Loads every `(path, name)` pair [`Self::scan_plugin_dir`] produced —
+    /// the shared tail of [`Self::load_plugins_dir`] and
+    /// [`Self::load_extension_dir`], so scanning a directory and loading
+    /// what was scanned stay one call each instead of two call sites each
+    /// re-deriving "what's in this directory" independently.
+    fn load_scanned_plugins(&mut self, scanned: Vec<(PathBuf, String)>, disabled: &[String]) {
+        for (path, name) in scanned {
+            let enabled = !disabled.iter().any(|d| d == &name);
+            self.load_one_plugin(&path, &name, enabled);
+        }
     }
 
     /// The `(path to load, plugin/chunk name it will load as)` pairs
@@ -7965,10 +8032,72 @@ mod tests {
         assert_eq!(kind, "switch");
     }
 
+    /// `ui.tree` is gated by the same sandbox `ui.widget` is, under the
+    /// literal `"tree"` kind name — the convention [`UiConfig`]'s own doc
+    /// example (`kinds = ["switch", "tree"]`) already uses, even though
+    /// `ui.tree` is a separate `quadraui_lua` global, not a kind passed to
+    /// `ui.widget`.
+    #[test]
+    fn test_ui_tree_undeclared_is_denied_with_clear_error() {
+        let dir = std::env::temp_dir().join("vc_plugin_test_ui_sandbox_tree_denied");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_temp_plugin(
+            &dir,
+            "uitree",
+            r#"ui.tree({ id = "sw:tree", switch = { id = "sw:tree", value = false } })"#,
+        );
+
+        let manifest = manifest_with_ui("no-kinds", &[], &[]);
+        let mut pm = PluginManager::new().unwrap();
+        pm.load_extension_dir(&dir, &[], &manifest);
+
+        assert_eq!(pm.plugins.len(), 1);
+        let error = pm.plugins[0]
+            .error
+            .as_deref()
+            .expect("undeclared tree kind must raise a Lua error, not load cleanly");
+        assert!(
+            error.contains("tree"),
+            "error must name the undeclared kind, got: {error}"
+        );
+        assert!(
+            error.contains("[ui]"),
+            "error must point at the manifest section that would declare it, got: {error}"
+        );
+    }
+
+    /// The same `ui.tree` call, with `"tree"` declared in `[ui] kinds`,
+    /// clears the sandbox check and reaches `quadraui_lua`'s own
+    /// `LayoutNode` validation.
+    #[test]
+    fn test_ui_tree_declared_works() {
+        let dir = std::env::temp_dir().join("vc_plugin_test_ui_sandbox_tree_allowed");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_temp_plugin(
+            &dir,
+            "uitree",
+            r#"ui.tree({ id = "sw:tree", switch = { id = "sw:tree", value = false } })"#,
+        );
+
+        let manifest = manifest_with_ui("has-tree", &["tree"], &[]);
+        let mut pm = PluginManager::new().unwrap();
+        pm.load_extension_dir(&dir, &[], &manifest);
+
+        assert_eq!(pm.plugins.len(), 1);
+        assert!(pm.plugins[0].error.is_none(), "{:?}", pm.plugins[0].error);
+    }
+
     /// A host-service call (`vimcode.loop.spawn`, the `"process"` service)
-    /// an extension's manifest hasn't declared raises a Lua error naming
-    /// the service — the same sandbox denial `ui.widget` gets, just for
-    /// `[ui] services` instead of `kinds`.
+    /// outside an *explicitly* declared `[ui] services` list raises a Lua
+    /// error naming the service — the same sandbox denial `ui.widget`
+    /// gets, just for `services` instead of `kinds`. The manifest declares
+    /// `services = ["http"]` (not empty/omitted) so this exercises the
+    /// opt-out from [`UiSandbox::from_manifest`]'s "every known service
+    /// allowed" default — see
+    /// [`test_host_service_default_without_ui_section_is_allowed`] for the
+    /// default itself.
     #[test]
     fn test_host_service_undeclared_is_denied_with_clear_error() {
         let dir = std::env::temp_dir().join("vc_plugin_test_ui_sandbox_service_denied");
@@ -7976,7 +8105,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         write_temp_plugin(&dir, "spawner", r#"vimcode.loop.spawn("sleep")"#);
 
-        let manifest = manifest_with_ui("no-services", &[], &[]);
+        let manifest = manifest_with_ui("no-services", &[], &["http"]);
         let mut pm = PluginManager::new().unwrap();
         pm.load_extension_dir(&dir, &[], &manifest);
 
@@ -8020,6 +8149,44 @@ mod tests {
         assert!(
             !error.contains("[ui]"),
             "a declared service must not be denied by the sandbox, got: {error}"
+        );
+        assert!(
+            error.contains("no live editor"),
+            "must reach the real vimcode.loop.spawn implementation, got: {error}"
+        );
+    }
+
+    /// A host-service call in an extension whose manifest has **no `[ui]`
+    /// section at all** clears the sandbox check and reaches the real
+    /// `vimcode.loop.spawn` implementation, exactly like
+    /// [`test_host_service_declared_passes_sandbox_and_reaches_real_api`]'s
+    /// explicit `services = ["process"]` does — proving
+    /// [`UiSandbox::from_manifest`]'s default (every known service
+    /// allowed when `services` is empty/omitted) keeps extensions that
+    /// predate this sandbox, and never declare `[ui]` at all, working
+    /// with no manifest change.
+    #[test]
+    fn test_host_service_default_without_ui_section_is_allowed() {
+        let dir = std::env::temp_dir().join("vc_plugin_test_ui_sandbox_service_default_allowed");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_temp_plugin(&dir, "spawner", r#"vimcode.loop.spawn("sleep")"#);
+
+        let manifest = ExtensionManifest {
+            name: "no-ui-section-at-all".to_string(),
+            ..Default::default()
+        };
+        let mut pm = PluginManager::new().unwrap();
+        pm.load_extension_dir(&dir, &[], &manifest);
+
+        assert_eq!(pm.plugins.len(), 1);
+        let error = pm.plugins[0]
+            .error
+            .as_deref()
+            .expect("no live engine is loaned in this test, so the call must still fail");
+        assert!(
+            !error.contains("[ui]"),
+            "a host service must not be denied by the sandbox when [ui] is absent, got: {error}"
         );
         assert!(
             error.contains("no live editor"),

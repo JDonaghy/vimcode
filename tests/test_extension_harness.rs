@@ -3,14 +3,16 @@
 //! mirroring `tests/ext_install_cli.rs`'s real-binary-spawn pattern, since
 //! the harness itself is a CLI entry point, not an in-process API.
 //!
-//! Covers both fixture extensions under `tests/fixtures/extensions/`:
+//! Covers the fixture extensions under `tests/fixtures/extensions/`:
 //! `view_demo` (the current `vimcode.ui.register_view` View API, driven
-//! and asserted via rendered output, not just structural state) and
-//! `stub_demo` (`t.stub_command` wrapping a fake `kubectl`). Also pins the
-//! two acceptance requirements that aren't covered by either fixture
-//! passing: a failing assertion exits non-zero and prints the screen
-//! dump, and a spec with no extension/spec at all fails cleanly instead
-//! of hanging or panicking.
+//! and asserted via rendered output, not just structural state),
+//! `stub_demo` (`t.stub_command` wrapping a fake `kubectl`), and
+//! `ui_sandbox_default`/`ui_sandbox_declared` (the v3 UI sandbox
+//! allow-list, proved through the real `Engine::plugin_init` load path).
+//! Also pins the two acceptance requirements that aren't covered by
+//! either fixture passing: a failing assertion exits non-zero and prints
+//! the screen dump, and a spec with no extension/spec at all fails
+//! cleanly instead of hanging or panicking.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -80,6 +82,59 @@ fn stub_demo_fixture_passes() {
     assert!(
         output.status.success(),
         "stub_demo spec must pass; status: {:?}\nstdout: {stdout}\nstderr: {stderr}",
+        output.status.code()
+    );
+    assert!(
+        stdout.contains("PASS:"),
+        "expected a PASS line; got stdout: {stdout}\nstderr: {stderr}"
+    );
+}
+
+/// The `ui_sandbox_default` fixture (no `[ui]` manifest section) must
+/// pass — proving, through the real `Engine::plugin_init` load path,
+/// that a host service predating the v3 UI sandbox (`vimcode.loop.spawn`)
+/// stays allowed by the default while an undeclared `ui.widget` kind is
+/// denied with a Lua error naming it.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "t.stub_command only spawns on Unix: vimcode.loop.spawn cannot run its .cmd or #!/bin/sh shim on Windows (src/test_extension.rs::stub_command)"
+)]
+fn ui_sandbox_default_fixture_passes() {
+    let ext_dir = fixture_ext("ui_sandbox_default");
+    let spec = ext_dir.join("tests/basic_spec.lua");
+    let output = run_test_extension(&ext_dir, &spec);
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "ui_sandbox_default spec must pass; status: {:?}\nstdout: {stdout}\nstderr: {stderr}",
+        output.status.code()
+    );
+    assert!(
+        stdout.contains("PASS:"),
+        "expected a PASS line; got stdout: {stdout}\nstderr: {stderr}"
+    );
+}
+
+/// The `ui_sandbox_declared` fixture (explicit `[ui] kinds = ["switch"]`,
+/// `services = ["http"]`) must pass — proving, through the real
+/// `Engine::plugin_init` load path, that a declared `ui.widget` kind
+/// works and that declaring `services` explicitly opts out of the
+/// "every host service allowed" default, denying a service outside that
+/// explicit list with a Lua error naming it.
+#[test]
+fn ui_sandbox_declared_fixture_passes() {
+    let ext_dir = fixture_ext("ui_sandbox_declared");
+    let spec = ext_dir.join("tests/basic_spec.lua");
+    let output = run_test_extension(&ext_dir, &spec);
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "ui_sandbox_declared spec must pass; status: {:?}\nstdout: {stdout}\nstderr: {stderr}",
         output.status.code()
     );
     assert!(

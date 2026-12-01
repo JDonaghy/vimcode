@@ -2907,10 +2907,14 @@ impl Engine {
                             // constraint is no longer met by the running
                             // vimcode, instead of letting a script error out
                             // at load time on a missing `vimcode.*` API.
-                            if let Some(manifest) = manifests
+                            // Held onto past this check (not just matched and
+                            // dropped) so the `load_extension_dir` call below
+                            // can register this extension's `[ui]` sandbox
+                            // allow-list from the same manifest lookup.
+                            let manifest = manifests
                                 .iter()
-                                .find(|m| m.name.eq_ignore_ascii_case(&ext_name))
-                            {
+                                .find(|m| m.name.eq_ignore_ascii_case(&ext_name));
+                            if let Some(manifest) = manifest {
                                 if let Some(reason) =
                                     manifest.incompatibility_reason_for_running_vimcode()
                                 {
@@ -2925,7 +2929,28 @@ impl Engine {
                             // which only names what the registry *declared*
                             // and can drift from what is actually on disk.
                             let before = mgr.plugins.len();
-                            mgr.load_plugins_dir(&ext_dir, &self.settings.disabled_plugins);
+                            // `load_extension_dir` registers `manifest`'s
+                            // `[ui]` sandbox allow-list before loading this
+                            // directory's scripts, so an undeclared
+                            // `ui.widget`/`ui.tree` kind or host service they
+                            // call raises a Lua error instead of running
+                            // unrestricted. `manifest` is only absent when an
+                            // installed extension's directory has no matching
+                            // entry in `ext_available_manifests()` at all — a
+                            // state `requires_vimcode` above already treats
+                            // as "can't evaluate, so don't block"; falling
+                            // back to the unrestricted `load_plugins_dir`
+                            // here keeps that same behavior for the sandbox.
+                            match manifest {
+                                Some(manifest) => mgr.load_extension_dir(
+                                    &ext_dir,
+                                    &self.settings.disabled_plugins,
+                                    manifest,
+                                ),
+                                None => {
+                                    mgr.load_plugins_dir(&ext_dir, &self.settings.disabled_plugins)
+                                }
+                            }
                             let loaded: Vec<String> = mgr.plugins[before..]
                                 .iter()
                                 .map(|p| p.name.clone())
