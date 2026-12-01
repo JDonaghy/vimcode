@@ -1419,6 +1419,44 @@ pub(crate) fn handle_plugin_view_text_key(
     }
 }
 
+// ── Widget (v3 `vimcode.ui.open`) ──────────────────────────────────────────
+//
+// A `ViewBody::Widget` carries no content of its own — only the
+// `quadraui::WidgetId` string a `ui.widget`/`ui.tree` call gave it — so
+// unlike every body kind above, there is no `plugin_view_to_*` translation
+// here at all. The widget's current retained descriptor is decoded fresh
+// out of the plugin manager's `quadraui_lua` store on every paint and
+// handed straight to the widget contract, so a Lua `handle:set(...)`
+// mutation is visible the very next frame with no round trip through this
+// module.
+
+/// Paint a `ViewBody::Widget`-kind view (a `vimcode.ui.open(tree, {
+/// placement = ...})` v3 placement) into `rect`. Returns `false` when
+/// `name` isn't a `Widget`-kind view, no plugin manager is installed, the
+/// widget's id has no retained descriptor (closed, or never built), or
+/// decoding its kind fails.
+pub(crate) fn paint_plugin_view_widget(
+    engine: &Engine,
+    name: &str,
+    rect: quadraui::Rect,
+    backend: &mut dyn quadraui::Backend,
+) -> bool {
+    let Some(ViewBody::Widget { id }) = plugin_view_body(engine, name) else {
+        return false;
+    };
+    let Some(pm) = engine.plugin_manager.as_ref() else {
+        return false;
+    };
+    let Some((kind, value)) = pm.ui_widget(id) else {
+        return false;
+    };
+    let Ok(widget) = quadraui::decode_widget(&kind, value) else {
+        return false;
+    };
+    let _ = quadraui::DrawsPrimitives::draw_dyn(backend, rect, widget.as_ref(), &());
+    true
+}
+
 // ── Chart ────────────────────────────────────────────────────────────────
 //
 // `Chart` has no scroll or selection state of its own — a data point can be

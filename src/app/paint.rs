@@ -447,6 +447,9 @@ impl App {
                     Some("image") => {
                         render::paint_plugin_view_image(&engine, view_name, rect, backend);
                     }
+                    Some("widget") => {
+                        render::paint_plugin_view_widget(&engine, view_name, rect, backend);
+                    }
                     _ => {
                         if render::populate_plugin_view_tab_form_controller(
                             &engine,

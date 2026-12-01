@@ -6,13 +6,14 @@
 //! Covers the fixture extensions under `tests/fixtures/extensions/`:
 //! `view_demo` (the current `vimcode.ui.register_view` View API, driven
 //! and asserted via rendered output, not just structural state),
-//! `stub_demo` (`t.stub_command` wrapping a fake `kubectl`), and
+//! `stub_demo` (`t.stub_command` wrapping a fake `kubectl`),
 //! `ui_sandbox_default`/`ui_sandbox_declared` (the v3 UI sandbox
-//! allow-list, proved through the real `Engine::plugin_init` load path).
-//! Also pins the two acceptance requirements that aren't covered by
-//! either fixture passing: a failing assertion exits non-zero and prints
-//! the screen dump, and a spec with no extension/spec at all fails
-//! cleanly instead of hanging or panicking.
+//! allow-list, proved through the real `Engine::plugin_init` load path),
+//! and `ui_open_demo` (the v3 `vimcode.ui.open` placement API — panel,
+//! tab, split, float). Also pins the two acceptance requirements that
+//! aren't covered by either fixture passing: a failing assertion exits
+//! non-zero and prints the screen dump, and a spec with no extension/spec
+//! at all fails cleanly instead of hanging or panicking.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -135,6 +136,29 @@ fn ui_sandbox_declared_fixture_passes() {
     assert!(
         output.status.success(),
         "ui_sandbox_declared spec must pass; status: {:?}\nstdout: {stdout}\nstderr: {stderr}",
+        output.status.code()
+    );
+    assert!(
+        stdout.contains("PASS:"),
+        "expected a PASS line; got stdout: {stdout}\nstderr: {stderr}"
+    );
+}
+
+/// The `ui_open_demo` fixture (`vimcode.ui.open`'s four placements —
+/// panel, tab, split and float) must pass — proving each one paints its
+/// widget's real content, and that the returned view handle's `update`/
+/// `close` methods repaint and remove it.
+#[test]
+fn ui_open_demo_fixture_passes() {
+    let ext_dir = fixture_ext("ui_open_demo");
+    let spec = ext_dir.join("tests/basic_spec.lua");
+    let output = run_test_extension(&ext_dir, &spec);
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "ui_open_demo spec must pass; status: {:?}\nstdout: {stdout}\nstderr: {stderr}",
         output.status.code()
     );
     assert!(
