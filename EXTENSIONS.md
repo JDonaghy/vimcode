@@ -1055,15 +1055,16 @@ chosen item's `id`.
 | `"dim"` | Muted/grey text |
 | `"accent"` | Accent colour |
 
-### View API (`vimcode.ui.*`) — placing quadraui widgets (#2233)
+### View API (`vimcode.ui.*`) — placing quadraui widgets (v3)
 
 Build a widget with `ui.widget(kind, props)` (or a laid-out tree of several
 with `ui.tree(node)`) — both come from the embedded `quadraui_lua` binding,
-not vimcode itself, so the available `kind`s and each returned handle's own
-methods (`handle:on(event_kind, fn)`, `handle:set(...)`) are quadraui's API,
-not documented again here; see the `quadraui` version pinned in `Cargo.lock`.
-Then place it with `vimcode.ui.open(tree, opts)`, which puts the widget on
-screen in one of four host surfaces named by the required `opts.placement`:
+not vimcode itself, so the available `kind`s, each field's own event shape,
+and the returned handle's own methods (`handle:on(event_kind, fn)`,
+`handle:set(...)`) are quadraui's API, not documented again here; see the
+`quadraui` version pinned in `Cargo.lock`. Then place it with
+`vimcode.ui.open(tree, opts)`, which puts the widget on screen in one of
+four host surfaces named by the required `opts.placement`:
 
 ```lua
 vimcode.command("ZqOpenConnectForm", function()
@@ -1082,6 +1083,9 @@ vimcode.command("ZqCloseConnectForm", function()
     _G.my_view:close()
 end)
 ```
+
+A manifest declaring `[ui]` must also allow `"switch"` for this script to
+load at all — see "The `[ui]` sandbox allow-list" below.
 
 - `"panel"`: the bottom-panel dock. There is one dock slot; opening a second
   widget into it replaces whatever was there.
@@ -1109,14 +1113,79 @@ naming the problem rather than a silent no-op. `ui.open` always places a
 *fresh* view, even for an already-placed widget — there is no "reuse by
 name" the way `"panel"`/`"tab"` host slots themselves dedupe internally.
 
-**The returned handle.** `view:close()` removes the view from whichever host
-surface placed it and returns `true`, or `false` if it was already closed —
-each closed window goes through the same path `:q`/`<C-w>c` use, so it can
-never close the editor's very last window. `view:update(tree)` re-points an
-already-open view at a different widget (or widget id), e.g. after a
-`handle:set(...)` mutation some hosts may not auto-repaint without one.
-`vimcode.ui.close_view(name)` is the same close, addressed by `view.name`
-instead of the handle itself, for a callback that only kept the name around.
+#### The `[ui]` sandbox allow-list
+
+Every `ui.widget`/`ui.tree` kind an extension's scripts build, and every
+host service (`vimcode.http`, `vimcode.loop.spawn`, `vimcode.terminal`)
+they call through, is checked against a manifest `[ui]` section:
+
+```toml
+[ui]
+kinds = ["form", "data_table", "text_display"]
+services = ["http"]
+```
+
+`kinds` is **conservative by default**: no `[ui]` section at all, or an
+empty `kinds` within one, means *none* — every kind a script builds must be
+listed. `services` defaults the other way, to *every* host service, so an
+extension written before this sandbox existed (no `[ui]` section, calling
+`vimcode.http`/`vimcode.loop.spawn`/`vimcode.terminal.open` freely) keeps
+working unchanged; declaring `services` explicitly switches to the same
+opt-in allow-list `kinds` always uses. Building an undeclared kind or
+calling an undeclared service is a Lua error naming both the offending
+identifier and the manifest field that would allow it — never a silent
+no-op and never a silent allow:
+
+```
+ui kind "switch" is not declared in this extension's [ui] section (add it
+to [ui] kinds in manifest.toml)
+```
+
+This is enforced only for an extension loaded through the real installed-
+extension path (`Engine::plugin_init`, and `vimcode --test-extension`,
+which installs into a scratch config dir the same way) — a `~/.config/
+vimcode/plugins/` script loaded the old, unrestricted way has no `[ui]`
+section to check against and runs with no sandbox at all.
+
+#### Lifecycle: open, update, close
+
+The handle `vimcode.ui.open` returns owns one placed view:
+
+- `view:close()` removes it from whichever host surface placed it and
+  returns `true`, or `false` if it was already closed — each closed window
+  goes through the same path `:q`/`<C-w>c` use, so it can never close the
+  editor's very last window.
+- `view:update(tree)` re-points an already-open view at a different widget
+  (or widget id) and repaints it immediately. Needed after a mutation a
+  host doesn't auto-repaint on its own; **also needed after every event a
+  widget's own callback reacts to if that callback's new state feeds back
+  into the widget's `props`** (see the worked example below) — otherwise
+  the next keystroke's widget state is rebuilt from the stale `props` the
+  previous `ui.widget(...)` call passed, silently discarding what was
+  already typed.
+- `vimcode.ui.close_view(name)` is the same close as `view:close()`,
+  addressed by `view.name` instead of the handle itself, for a callback or
+  a different command that only kept the name around.
+
+A `:Plugin reload` (or disable/uninstall) closes every `vimcode.ui.open`
+view the outgoing `PluginManager` placed and drops its callbacks, the same
+"unload stops it calling back" contract `vimcode.loop.timer`/`loop.spawn`/
+`terminal.open` already have — a script does not need to track and close
+its own views on reload itself.
+
+#### Event callbacks
+
+`handle:on(event_kind, fn)` is how a placed widget talks back: `event_kind`
+is one of quadraui's own event enum names for that widget (`"Form"` for a
+`form`, `"List"` for a `list`, `"Tree"` for a `tree`, `"SwitchToggled"` for
+a bare `switch`, …), and `fn` receives the raw event payload — for a
+multi-field widget like `form` that payload is a two-element array whose
+second element (`payload[2]` in Lua) is a single-key table naming which
+variant fired (`event.TextInputChanged`, `event.ButtonClicked`, …) and
+carrying its own fields (`.id`, `.value`, …). Register the callback once,
+right after building the widget, before the first `vimcode.ui.open` (or
+`view:update`) call that places it — see the worked example below for a
+complete `handle:on("Form", ...)` dispatching on several field ids.
 
 **Keys (when a float has focus):** `Escape` dismisses the topmost open float
 regardless of what else is focused — checked before any keyboard-focus-steal
@@ -1124,6 +1193,56 @@ gate, so it can dismiss even a non-focusable overlay that would otherwise
 never see a key at all. A click outside every open float's painted bounds
 closes all of them; a click inside one does not fall through to whatever is
 underneath.
+
+#### Worked example: `contrib/extensions/ui-v3-demo`
+
+[`contrib/extensions/ui-v3-demo`](contrib/extensions/ui-v3-demo) is a
+complete, checked-in extension exercising every piece above in one place —
+placement, the `[ui]` allow-list, lifecycle and an event callback — and is
+run through `vimcode --test-extension` by its own
+[`tests/basic_spec.lua`](contrib/extensions/ui-v3-demo/tests/basic_spec.lua)
+(also wired into `tests/test_extension_harness.rs`, so a change to this doc's
+description of it and a change to what actually ships can't silently drift
+apart). Its manifest declares only `[ui] kinds = ["form"]`; a "Try Denied
+Kind" button in the placed form deliberately builds an undeclared `"switch"`
+kind to prove that allow-list is enforced, not just documented. A "Say
+Hello" button reads the form's own `name` text field and calls
+`view:update(render())` to repaint the greeting in place; a "Close This
+View" button closes its own view via `view:close()`, and a separate
+`:UiV3DemoClose` command closes the same view addressed by name via
+`vimcode.ui.close_view`. One `handle:on("Form", ...)` callback drives all
+three:
+
+```lua
+-- contrib/extensions/ui-v3-demo/ui_v3_demo.lua (trimmed)
+handle_form_event = function(payload)
+    local event = payload[2]
+    if event == nil then
+        return
+    end
+    if event.TextInputChanged ~= nil and event.TextInputChanged.id == "name" then
+        name = event.TextInputChanged.value
+    elseif event.ButtonClicked ~= nil and event.ButtonClicked.id == "greet" then
+        greeting = (name ~= "" and ("Hello, " .. name .. "!") or "Hello, stranger!")
+    elseif event.ButtonClicked ~= nil and event.ButtonClicked.id == "try_denied" then
+        denied_result = try_denied_kind()
+    elseif event.ButtonClicked ~= nil and event.ButtonClicked.id == "close" then
+        if view ~= nil then
+            view:close()
+        end
+        return
+    else
+        return
+    end
+    if view ~= nil then
+        view:update(render())
+    end
+end
+```
+
+Read the full file for `render()`, `try_denied_kind()` and the three
+registered commands (`UiV3DemoOpen`/`UiV3DemoClose`/
+`UiV3DemoTryDeniedKind`).
 
 ### Toasts (`vimcode.ui.toast`)
 
@@ -1739,9 +1858,13 @@ io.write("pod-a   Running\n")
 os.exit(0)
 ```
 
-Two worked examples (one using the View API, one stubbing a command) live under
-`tests/fixtures/extensions/view_demo` and `tests/fixtures/extensions/stub_demo` in the
-vimcode repo itself — `tests/test_extension_harness.rs` runs both in CI.
+Two minimal worked examples (one using the View API, one stubbing a command) live
+under `tests/fixtures/extensions/view_demo` and `tests/fixtures/extensions/stub_demo`
+in the vimcode repo itself — `tests/test_extension_harness.rs` runs both in CI. A
+fuller, real (not test-only) extension exercising the whole View API —
+placement, the `[ui]` allow-list, lifecycle and an event callback — lives under
+`contrib/extensions/ui-v3-demo`; see that section's own worked-example walkthrough
+above.
 
 ---
 
