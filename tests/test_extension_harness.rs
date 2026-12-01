@@ -4,9 +4,10 @@
 //! the harness itself is a CLI entry point, not an in-process API.
 //!
 //! Covers the fixture extensions under `tests/fixtures/extensions/`:
-//! `view_demo` (the current `vimcode.ui.register_view` View API, driven
-//! and asserted via rendered output, not just structural state),
-//! `stub_demo` (`t.stub_command` wrapping a fake `kubectl`),
+//! `view_demo` (the v3 `ui.widget`/`vimcode.ui.open` placement API,
+//! driven and asserted entirely via rendered output), `stub_demo`
+//! (`t.stub_command` wrapping a fake `kubectl`, displayed the same v3
+//! way),
 //! `ui_sandbox_default`/`ui_sandbox_declared` (the v3 UI sandbox
 //! allow-list, proved through the real `Engine::plugin_init` load path),
 //! and `ui_open_demo` (the v3 `vimcode.ui.open` placement API — panel,
@@ -42,9 +43,8 @@ fn run_test_extension(ext_dir: &Path, spec_path: &Path) -> Output {
         .expect("failed to run vimcode --test-extension")
 }
 
-/// The `view_demo` fixture (current View API: register, open, click
-/// through `t.click_text`, assert both the structural widget tree via
-/// `t.view` and the re-rendered screen) must pass.
+/// The `view_demo` fixture (v3 `ui.widget`/`vimcode.ui.open` placement:
+/// open, update, assert the re-rendered screen) must pass.
 #[test]
 fn view_demo_fixture_passes() {
     let ext_dir = fixture_ext("view_demo");
