@@ -1126,6 +1126,15 @@ impl App {
         render::sync_runner_sidebar_visibility(&self.engine.borrow(), ctx);
     }
 
+    /// Thin wrapper around [`render::sync_runner_sidebar_width`] — see its own
+    /// doc. Called everywhere [`Self::sync_runner_sidebar_visibility`] is, so
+    /// a workspace switch's width change (`Engine::apply_saved_sidebar_width`)
+    /// reaches the live runner `ShellView` the same way a visibility change
+    /// does.
+    pub(crate) fn sync_runner_sidebar_width(&self, ctx: &quadraui::ShellContext<'_>) {
+        render::sync_runner_sidebar_width(&self.engine.borrow(), ctx);
+    }
+
     /// GTK's half of the shared after-every-editor-keypress epilogue.
     /// [`render::post_key_epilogue`] applies everything `Engine` owns; this
     /// applies the residues that need GTK: macro playback (whose
@@ -1181,6 +1190,13 @@ impl App {
         // to report through — so this just reconciles the two copies
         // unconditionally, the same way TUI's `on_shell_event` tail does.
         self.sync_runner_sidebar_visibility(ctx);
+        // ── Runner ↔ shadow sidebar-*width* sync ────────────────────────
+        // A `:cd <dir>`/`:e <dir>` ex-command (any key-driven path that
+        // reaches `Engine::open_folder`) can change the shadow's width via
+        // `Engine::apply_saved_sidebar_width` without this epilogue's caller
+        // ever routing through a dedicated `ShellEvent` — unconditional for
+        // the same reason the visibility sync just above is.
+        self.sync_runner_sidebar_width(ctx);
         // Same reasoning, for the activity-bar keyboard-cursor highlight:
         // every `j`/`k`/Ctrl-W hop above mutates `engine.activity_bar_focused`/
         // `activity_bar_selected` (the shadow), never the runner's own
