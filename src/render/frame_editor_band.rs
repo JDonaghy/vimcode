@@ -1087,6 +1087,13 @@ pub fn paint_bottom_panel_rung(
                                 scrollbar: None,
                             });
                     }
+                    // A `vimcode.ui.open(tree, {placement = "panel"})` v3
+                    // widget: decode its current retained descriptor and
+                    // paint it full-bleed into the dock body, same as
+                    // every other dock-hosted single-widget kind.
+                    "widget" => {
+                        paint_plugin_view_widget(engine, name, body, b);
+                    }
                     _ => {}
                 },
             }

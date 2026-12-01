@@ -1496,6 +1496,9 @@ fn paint_plugin_view_float_content(
                 backend,
             );
         }
+        Some("widget") => {
+            paint_plugin_view_widget(engine, name, content_bounds, backend);
+        }
         Some(_) => {}
     }
 }

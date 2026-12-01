@@ -761,6 +761,125 @@ impl Engine {
         true
     }
 
+    // ── `vimcode.ui.open` (v3 widget-tree placement) ────────────────────────
+    //
+    // `vimcode.ui.open(tree, {placement = ...})` places one quadraui widget
+    // (`crate::core::plugin::setup_vimcode_api`'s `ui.open` closure) into
+    // one of the same four host surfaces `open_plugin_view_*` above wires a
+    // named `register_view` into — under a synthetic name this crate mints
+    // (never a plugin-chosen one), so `self.plugin_views`/`is_plugin_view`/
+    // `close_plugin_view` already treat it exactly like a v2 view. Unlike
+    // every `open_plugin_view_*` method above, there is no Lua `render()`
+    // callback to invoke: the `ViewBody::Widget` inserted here already *is*
+    // the view's content (its retained descriptor lives in the plugin
+    // manager's `quadraui_lua` store, decoded fresh on every paint — see
+    // `render::plugin_view_body::paint_plugin_view_widget`), so these never
+    // call `refresh_plugin_view`.
+
+    /// Place `widget_id` as a new editor-area tab named `name` — the
+    /// `{placement = "tab"}` counterpart of [`Self::open_plugin_view_tab`].
+    pub fn open_plugin_ui_tab(&mut self, name: &str, title: String, widget_id: String) {
+        self.plugin_views.insert(
+            name.to_string(),
+            crate::core::plugin_ui::PluginView {
+                body: Some(crate::core::plugin_ui::ViewBody::Widget { id: widget_id }),
+                ..Default::default()
+            },
+        );
+        self.new_tab(None);
+        let buf_id = self.active_buffer_id();
+        if let Some(state) = self.buffer_manager.get_mut(buf_id) {
+            state.read_only = true;
+            state.dirty = false;
+            state.scratch_name = Some(title);
+            state.plugin_view = Some(name.to_string());
+        }
+    }
+
+    /// Place `widget_id` as a new window split alongside the active
+    /// window — the `{placement = "split"}` counterpart of
+    /// [`Self::open_plugin_view_split`].
+    pub fn open_plugin_ui_split(
+        &mut self,
+        name: &str,
+        title: String,
+        widget_id: String,
+        direction: SplitDirection,
+        new_first: bool,
+    ) {
+        self.plugin_views.insert(
+            name.to_string(),
+            crate::core::plugin_ui::PluginView {
+                body: Some(crate::core::plugin_ui::ViewBody::Widget { id: widget_id }),
+                ..Default::default()
+            },
+        );
+        let buf_id = self.buffer_manager.create();
+        self.split_active_window_for_buffer(buf_id, direction, new_first);
+        if let Some(state) = self.buffer_manager.get_mut(buf_id) {
+            state.read_only = true;
+            state.dirty = false;
+            state.scratch_name = Some(title);
+            state.plugin_view = Some(name.to_string());
+        }
+    }
+
+    /// Place `widget_id` as the bottom panel's docked content — the
+    /// `{placement = "panel"}` counterpart of [`Self::open_plugin_view_dock`].
+    pub fn open_plugin_ui_dock(&mut self, name: &str, widget_id: String) {
+        self.plugin_views.insert(
+            name.to_string(),
+            crate::core::plugin_ui::PluginView {
+                body: Some(crate::core::plugin_ui::ViewBody::Widget { id: widget_id }),
+                ..Default::default()
+            },
+        );
+        self.bottom_panel_kind = BottomPanelKind::Plugin(name.to_string());
+        self.bottom_panel_open = true;
+        self.terminal_has_focus = false;
+    }
+
+    /// Place `widget_id` as a floating overlay — the `{placement =
+    /// "float"}` counterpart of [`Self::open_plugin_view_float`].
+    pub fn open_plugin_ui_float(
+        &mut self,
+        name: &str,
+        widget_id: String,
+        spec: crate::core::plugin_ui::PluginViewFloatSpec,
+    ) {
+        self.plugin_views.insert(
+            name.to_string(),
+            crate::core::plugin_ui::PluginView {
+                body: Some(crate::core::plugin_ui::ViewBody::Widget { id: widget_id }),
+                ..Default::default()
+            },
+        );
+        self.plugin_views_float.insert(name.to_string(), spec);
+    }
+
+    /// Re-point an already-open `vimcode.ui.open` view at a different
+    /// widget id — `view:update(tree)`'s Engine half. Returns `false` when
+    /// `name` isn't a currently-open view (closed, or never opened).
+    pub fn update_plugin_ui_view(&mut self, name: &str, widget_id: String) -> bool {
+        let Some(view) = self.plugin_views.get_mut(name) else {
+            return false;
+        };
+        view.body = Some(crate::core::plugin_ui::ViewBody::Widget { id: widget_id });
+        true
+    }
+
+    /// Close a `vimcode.ui.open` view — `view:close()`'s Engine half.
+    /// Unlike [`Self::close_plugin_view`] (which a `register_view` name
+    /// stays registered through, so it can be reopened), this also drops
+    /// `name`'s `PluginView` entry: a `vimcode.ui.open` name is minted
+    /// fresh per call and never reused, so nothing will ever look it up
+    /// again once closed.
+    pub fn close_plugin_ui_view(&mut self, name: &str) -> bool {
+        let closed = self.close_plugin_view(name).unwrap_or(false);
+        self.plugin_views.remove(name);
+        closed
+    }
+
     /// Close the float named `name`, the way `vimcode.ui.close_view(name)`
     /// is wired for a `location = "float"` view. Returns whether a float by
     /// that name was open.

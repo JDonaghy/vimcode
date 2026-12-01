@@ -459,6 +459,79 @@ fn lua_float_spec(
     Ok(spec)
 }
 
+/// Resolve `vimcode.ui.open(tree, opts)`'s `tree` argument to the
+/// `quadraui::WidgetId` string it names: a plain string is taken as the
+/// id directly, and a `ui.widget(kind, props)`-returned handle is asked
+/// for its own id via its `id()` method (that type is private to
+/// `quadraui_lua`, so this crate can only reach it the same way Lua
+/// itself would — `tree:id()` — rather than downcasting). Anything else
+/// (including a `ui.tree(...)`-built container table, which has no
+/// `id()` method at all) is a loud Lua error naming what was actually
+/// passed, not a silent `nil`.
+fn widget_tree_id_from_lua(value: &LuaValue, context: &str) -> LuaResult<String> {
+    match value {
+        LuaValue::String(s) => Ok(s.to_str()?.to_string()),
+        LuaValue::UserData(ud) => ud.call_method::<_, String>("id", ()),
+        other => Err(LuaError::RuntimeError(format!(
+            "{context}: expected the widget handle `ui.widget(...)` returned (or its id \
+             string), got a {}",
+            other.type_name()
+        ))),
+    }
+}
+
+/// Process-wide id source for a `vimcode.ui.open` view's synthetic
+/// `Engine::plugin_views` name — see [`next_completion_source_id`]'s doc
+/// for why this is a free-standing atomic rather than a `PluginManager`
+/// counter: `vimcode.ui.open` is immediate-API-only (`live_engine`), so
+/// in practice a `&PluginManager` always exists by the time this runs,
+/// but there is no harm in the same simple, load-time-safe pattern.
+static NEXT_UI_VIEW_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A `vimcode.ui.open` view's synthetic `Engine::plugin_views` name.
+/// Prefixed so it can never collide with a `vimcode.ui.register_view`
+/// name a plugin author would actually choose (a short, readable
+/// identifier) — `Engine::is_plugin_view`/`close_plugin_view` treat
+/// either kind of name identically, so the two must never be mistaken
+/// for one another.
+fn next_ui_view_name() -> String {
+    let n = NEXT_UI_VIEW_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("__vimcode_ui_open_view_{n}")
+}
+
+/// Build the handle `vimcode.ui.open` returns: `name` plus the two
+/// methods a v3 placed view supports — mirrors [`make_picker_handle`]'s
+/// "a plain table, not a `UserData`" shape.
+fn make_ui_view_handle(lua: &Lua, name: String) -> LuaResult<LuaTable<'_>> {
+    let handle = lua.create_table()?;
+    handle.set("name", name.clone())?;
+    handle.set(
+        "update",
+        lua.create_function({
+            let name = name.clone();
+            move |_, (_self, tree): (LuaValue, LuaValue)| {
+                let context = "vimcode.ui.open(view):update";
+                let widget_id = widget_tree_id_from_lua(&tree, context)?;
+                let name = name.clone();
+                live_engine(context, move |e| e.update_plugin_ui_view(&name, widget_id))
+            }
+        })?,
+    )?;
+    handle.set(
+        "close",
+        lua.create_function({
+            let name = name.clone();
+            move |_, _self: LuaValue| {
+                let name = name.clone();
+                live_engine("vimcode.ui.open(view):close", move |e| {
+                    e.close_plugin_ui_view(&name)
+                })
+            }
+        })?,
+    )?;
+    Ok(handle)
+}
+
 /// Parse the table a view's `render()` returned into a
 /// [`crate::core::plugin_ui::PluginView`].
 ///
@@ -6422,6 +6495,121 @@ impl PluginManager {
                     ));
                 }
                 Ok(())
+            })?,
+        )?;
+
+        // vimcode.ui.open(tree, opts) -> view. The v3 placement API: places
+        // one `ui.widget(kind, props)`-built widget into one of four host
+        // surfaces, named by the required `opts.placement`:
+        //   - "panel": the bottom-panel dock, like `vimcode.ui.open_view`'s
+        //     `location = "dock"`.
+        //   - "tab": a new editor-area tab.
+        //   - "split": a new window split alongside the active window.
+        //     Horizontal (top-bottom, vim's `:split`) by default; `opts.
+        //     vertical = true` for a vertical left-right split instead
+        //     (vim's `:vsplit`). An optional `opts.side` (`"above"`/
+        //     `"below"` for horizontal, `"left"`/`"right"` for vertical)
+        //     pins which sibling the new window lands on, overriding
+        //     `splitbelow`/`splitright`, exactly like `vimcode.ui.
+        //     open_view`'s own `side`.
+        //   - "float": a floating overlay — `opts.anchor` is required,
+        //     same vocabulary as `vimcode.ui.open_view`'s `location =
+        //     "float"` (see `lua_float_anchor`'s doc).
+        // `opts.title` names the tab/split window's title (`tab`/`split`
+        // only); omitted, it falls back to the widget's own id.
+        //
+        // `tree` is a widget handle `ui.widget(kind, props)` returned, or
+        // its `WidgetId` string directly — not yet a `ui.tree(...)`-built
+        // container of several widgets laid out together: decoding that
+        // shape needs `quadraui-binding-core`'s layout-tree decoder, which
+        // isn't exposed through `quadraui-lua`'s public API yet.
+        //
+        // Unlike `vimcode.ui.open_view`, the view's name is minted here
+        // (never a plugin-chosen string), so there is no "reuse by name" —
+        // every call opens a fresh view, even for the same widget. The
+        // returned handle's `view:update(tree)` re-points it at a
+        // different widget (or the same one, after a `handle:set(...)`
+        // mutation some hosts may not auto-repaint without one); `view:
+        // close()` removes it from whichever host surface placed it.
+        //
+        // Immediate ("live engine") API like `vimcode.ui.open_view`:
+        // placing a widget is a structural engine mutation, not queued
+        // output data.
+        ui_tbl.set(
+            "open",
+            lua.create_function(|lua, (tree, opts): (LuaValue, LuaTable)| {
+                let context = "vimcode.ui.open";
+                let widget_id = widget_tree_id_from_lua(&tree, context)?;
+                let placement: String = opts.get("placement").map_err(|_| {
+                    LuaError::RuntimeError(format!(
+                        "{context}: `placement` is required (\"panel\", \"tab\", \"split\" \
+                         or \"float\")"
+                    ))
+                })?;
+                let title: String = opts
+                    .get::<_, Option<String>>("title")?
+                    .unwrap_or_else(|| widget_id.clone());
+                let name = next_ui_view_name();
+                match placement.as_str() {
+                    "panel" => {
+                        let name = name.clone();
+                        live_engine(context, move |e| e.open_plugin_ui_dock(&name, widget_id))?;
+                    }
+                    "tab" => {
+                        let view_name = name.clone();
+                        live_engine(context, move |e| {
+                            e.open_plugin_ui_tab(&view_name, title, widget_id)
+                        })?;
+                    }
+                    "split" => {
+                        let vertical: bool =
+                            opts.get::<_, Option<bool>>("vertical")?.unwrap_or(false);
+                        let side: Option<String> = opts.get::<_, Option<String>>("side")?;
+                        let direction = if vertical {
+                            SplitDirection::Vertical
+                        } else {
+                            SplitDirection::Horizontal
+                        };
+                        let new_first = match (direction, side.as_deref()) {
+                            (_, None) => None,
+                            (SplitDirection::Horizontal, Some("above")) => Some(true),
+                            (SplitDirection::Horizontal, Some("below")) => Some(false),
+                            (SplitDirection::Vertical, Some("left")) => Some(true),
+                            (SplitDirection::Vertical, Some("right")) => Some(false),
+                            (_, Some(other)) => {
+                                return Err(LuaError::RuntimeError(format!(
+                                    "{context}: unsupported `side` {other:?} for this \
+                                     `vertical` setting (expected \"above\"/\"below\" when \
+                                     `vertical` is false, \"left\"/\"right\" when true)"
+                                )));
+                            }
+                        };
+                        let view_name = name.clone();
+                        live_engine(context, move |e| {
+                            let new_first = new_first.unwrap_or(match direction {
+                                SplitDirection::Horizontal => !e.settings.splitbelow,
+                                SplitDirection::Vertical => !e.settings.splitright,
+                            });
+                            e.open_plugin_ui_split(
+                                &view_name, title, widget_id, direction, new_first,
+                            )
+                        })?;
+                    }
+                    "float" => {
+                        let spec = lua_float_spec(&opts, context)?;
+                        let view_name = name.clone();
+                        live_engine(context, move |e| {
+                            e.open_plugin_ui_float(&view_name, widget_id, spec)
+                        })?;
+                    }
+                    other => {
+                        return Err(LuaError::RuntimeError(format!(
+                            "{context}: unsupported `placement` {other:?} (expected \
+                             \"panel\", \"tab\", \"split\" or \"float\")"
+                        )));
+                    }
+                }
+                make_ui_view_handle(lua, name)
             })?,
         )?;
 

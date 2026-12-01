@@ -466,6 +466,23 @@ pub enum ViewBody {
         #[serde(default)]
         fallback_text: String,
     },
+    /// One quadraui widget placed by `vimcode.ui.open(tree, {placement =
+    /// ...})` (the v3 `ui.widget`/`ui.tree` API,
+    /// `crate::core::plugin::setup_vimcode_api`'s `ui.open` closure) —
+    /// unlike every other variant, this one is never produced by a
+    /// `register_view` `render()` callback, so it carries no content of
+    /// its own, only `id`: the current retained descriptor is decoded
+    /// fresh out of `PluginManager::ui_widget(id)` on every paint
+    /// (`crate::render::plugin_view_body::paint_plugin_view_widget`) via
+    /// `quadraui::decode_widget`/`DrawsPrimitives::draw_dyn` directly,
+    /// rather than through any translation this module owns — a `handle:
+    /// set(...)` mutation in Lua is visible the very next frame with no
+    /// round trip through here at all.
+    Widget {
+        /// The `quadraui::WidgetId` string a `ui.widget(kind, {id = ...,
+        /// ...})` call gave this widget.
+        id: String,
+    },
 }
 
 impl ViewBody {
@@ -477,6 +494,7 @@ impl ViewBody {
             ViewBody::Table { .. } => "table",
             ViewBody::TextView { .. } => "text_view",
             ViewBody::Chart { .. } => "chart",
+            ViewBody::Widget { .. } => "widget",
             ViewBody::MessageList { .. } => "message_list",
             ViewBody::Image { .. } => "image",
         }
