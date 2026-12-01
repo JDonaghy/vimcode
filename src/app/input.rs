@@ -913,6 +913,19 @@ impl App {
                 let current = ctx.shell().sidebar_width().round().max(0.0) as u16;
                 let next = render::alt_resized_sidebar_width(current, delta);
                 ctx.shell_mut().set_sidebar_width(next as f32);
+                // Mirror onto the shadow `engine.app_shell`, same as
+                // `sync_shell_event_shadow`'s `SidebarResized` arm does for a
+                // mouse drag — a mouse drag reports a real `ShellEvent` the
+                // runner dispatches through that function, but this
+                // keyboard-driven resize sets the real, live `ctx.shell_mut()`
+                // directly and never raises one. Without this, the shadow
+                // (which `Engine::save_session_for_workspace` reads to
+                // persist the width) would still hold whatever width the
+                // sidebar opened at, not the one Alt+Left/Right just set.
+                self.engine
+                    .borrow_mut()
+                    .app_shell
+                    .set_sidebar_width(next as f32);
                 self.draw_needed.set(true);
                 return;
             }

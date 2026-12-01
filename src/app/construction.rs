@@ -691,6 +691,19 @@ impl App {
         // construction rather than in a `cfg!`/`if gtk` branch here
         // (Platform-Neutrality Rule).
         cfg.default_sidebar_width = self.units.sidebar_width_lh;
+        // A per-workspace session can save a resized sidebar width
+        // (`Engine::apply_saved_sidebar_width`, run during startup before
+        // this method is ever reached). When one was actually restored,
+        // open at that width instead of the generic per-unit default above
+        // — `sidebar_width_restored_lh` is `None` whenever no workspace
+        // session saved a width (a fresh workspace, or a session that
+        // never resized the sidebar), in which case the per-unit default
+        // above is left untouched. Already clamped to
+        // `ALT_SIDEBAR_WIDTH_MIN`/`MAX` by that method, the same range
+        // `min_sidebar_width`/`max_sidebar_width` below pin the runner to.
+        if let Some(restored) = self.engine.borrow().sidebar_width_restored_lh {
+            cfg.default_sidebar_width = restored;
+        }
         // The shared Alt rung clamps sidebar width, so Alt+Left/Right
         // resolve identically on every backend. #1798 requires
         // `default_sidebar_width >= min_sidebar_width`: `compute_layout`
