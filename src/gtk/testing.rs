@@ -18518,6 +18518,113 @@ mod editor_mouse_rungs {
         );
     }
 
+    /// A blame-style annotation hover whose body is a `command:` link to a
+    /// plugin command (what a Git Insights-style extension uses to open the
+    /// matching commit) — a single left click on the painted link must reach
+    /// the plugin command, not just dismiss the popup. Regression guard for
+    /// #2245: the shared `route_editor_hover_popup_click` +
+    /// `apply_editor_hover_popup_route` rung (`src/render/editor_hover_rung.
+    /// rs`) already dispatches `command:` links identically on GTK and TUI —
+    /// this closes the gap where neither backend had black-box coverage for
+    /// a *single* click (only a double-click regression test, #490, existed).
+    /// The plugin command is a real, loaded Lua command (not a stub), so the
+    /// assertion reads a message the command itself set — proof the click
+    /// actually reached the extension, not just that the popup closed.
+    #[test]
+    fn single_click_on_blame_hover_command_link_opens_the_commit_on_gtk() {
+        let dir = std::env::temp_dir().join(format!(
+            "vimcode_test_2245_gtk_blame_hover_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("git_insights.lua"),
+            r#"
+            vimcode.command("git_insights_show_commit", function(args)
+                vimcode.message("INSIGHTS_OPENED:" .. args)
+            end)
+            "#,
+        )
+        .unwrap();
+        let mut pm = crate::core::plugin::PluginManager::new().unwrap();
+        pm.load_plugins_dir(&dir, &[]);
+        assert!(
+            pm.plugins.iter().all(|p| p.error.is_none()),
+            "fixture plugin must load cleanly: {:?}",
+            pm.plugins.iter().map(|p| &p.error).collect::<Vec<_>>()
+        );
+
+        let mut engine = Engine::new_for_test();
+        engine.buffer_mut().insert(0, "fn main() {}\n");
+        engine.set_plugin_manager(pm);
+        engine.show_editor_hover(
+            0,
+            3,
+            "`sha2245ab — Alice, 2 days ago`\n\n\
+             [Open in Git Insights](command:git_insights_show_commit?sha2245ab)",
+            crate::core::engine::EditorHoverSource::Annotation,
+            false,
+            false,
+        );
+        let mut h = harness(engine, 900, 600);
+        h.driver.render();
+        assert!(
+            h.driver.screen_contains("sha2245ab"),
+            "precondition: the blame annotation hover body must paint; \
+             screen was {:?}",
+            h.driver.painted_texts()
+        );
+
+        let (rect, uri) = h
+            .editor_hover_link_rects
+            .borrow()
+            .first()
+            .cloned()
+            .expect("the popup's command link must have painted a hit rect");
+        assert_eq!(uri, "command:git_insights_show_commit?sha2245ab");
+
+        // The real user gesture: move onto the link before clicking it —
+        // this must not be the dwell-dismiss that closes the popup out from
+        // under a pointer travelling towards its own link (suspect #1).
+        h.driver.dispatch(quadraui::UiEvent::MouseMoved {
+            position: quadraui::Point::new(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0),
+            buttons: quadraui::ButtonMask::default(),
+        });
+        h.driver.render();
+        assert!(
+            h.driver.screen_contains("sha2245ab"),
+            "moving the pointer onto the popup's own link must not dismiss \
+             it before the click lands; screen was {:?}",
+            h.driver.painted_texts()
+        );
+
+        h.driver.dispatch(quadraui::UiEvent::MouseDown {
+            widget: None,
+            button: quadraui::MouseButton::Left,
+            position: quadraui::Point::new(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0),
+            modifiers: quadraui::Modifiers::default(),
+        });
+        h.driver.render();
+
+        assert!(
+            h.driver.screen_contains("INSIGHTS_OPENED:sha2245ab"),
+            "a single left click on the blame hover's `command:` link must \
+             reach the Git Insights plugin command — opening the matching \
+             commit — not be a no-op (#2245); screen was {:?}",
+            h.driver.painted_texts()
+        );
+        assert!(
+            !h.driver.screen_contains("sha2245ab — Alice"),
+            "the hover popup itself must be dismissed once its link has \
+             navigated; screen was {:?}",
+            h.driver.painted_texts()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Grabbing the hover popup's scrollbar thumb must preserve the cursor's
     /// offset *within* the thumb. GTK's bespoke arm hardcoded `grab_offset: 0.0`,
     /// so the content teleported on the first drag frame even when the pointer

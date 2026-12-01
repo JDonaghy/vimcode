@@ -1511,6 +1511,44 @@ pub(crate) mod tests {
         );
     }
 
+    /// #2245: `editor_hover_popup_paint`'s `unit_w`/`unit_h` scale the link's
+    /// hit region to GTK's real pixel font metrics, not TUI's 1.0-per-cell
+    /// grid — a click must still land on it at those realistic magnitudes.
+    /// Regresses a router that only worked by coincidence at 1.0-sized
+    /// coordinates (e.g. an off-by-a-few-pixels rounding step that a
+    /// cell-sized rect is too small to expose).
+    #[test]
+    fn hover_popup_link_hit_at_its_painted_centre_in_gtk_pixel_units() {
+        // A realistic GTK popup: ~8px/char, ~18px/line, link rect sized and
+        // positioned the way a real paint would place it inside the popup.
+        let links = vec![(
+            quadraui::Rect::new(140.0, 86.0, 96.0, 18.0),
+            "command:git_insights_show_commit?abc123".to_string(),
+        )];
+        let st = EditorHoverPopupState {
+            popup: Some(quadraui::Rect::new(100.0, 60.0, 400.0, 160.0)),
+            links: &links,
+            scrollbar: None,
+            has_focus: false,
+            content: PopupContentMetrics {
+                pad_x: 8.0,
+                pad_y: 4.0,
+                col_width: 8.0,
+                line_height: 18.0,
+            },
+        };
+        let (rect, _) = links[0];
+        let (cx, cy) = (
+            (rect.x + rect.width / 2.0) as f64,
+            (rect.y + rect.height / 2.0) as f64,
+        );
+        assert_eq!(
+            route_editor_hover_popup_click(true, &st, cx, cy),
+            EditorHoverPopupRoute::Command("command:git_insights_show_commit?abc123".into()),
+            "a click at the centre of the link's own painted pixel rect must hit it"
+        );
+    }
+
     /// The scrollbar is painted on top of the content, so it wins a point
     /// that a link rect also claims. TUI tested links first; GTK tested the
     /// scrollbar first. GTK's order is the one that matches the paint.
