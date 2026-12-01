@@ -761,6 +761,7 @@ impl quadraui::ShellApp for App {
                             y as f32,
                             lh,
                         );
+                        let fixed_height = engine.picker_source.has_fixed_height_popup();
                         let rect = render::paint_picker_rung(
                             backend,
                             picker,
@@ -768,6 +769,7 @@ impl quadraui::ShellApp for App {
                             scrim_rect,
                             &(self.units.picker)(lh as f32),
                             &theme,
+                            fixed_height,
                         );
                         // Hand the *painted* rect to the click/drag handlers.
                         self.picker_popup_rect.set(Some(rect));
