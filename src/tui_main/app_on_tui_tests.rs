@@ -687,6 +687,87 @@ mod tests {
         );
     }
 
+    /// TUI twin of `gtk::testing::editor_mouse_rungs::
+    /// single_click_on_blame_hover_command_link_opens_the_commit_on_gtk`
+    /// (#2245): a blame-style annotation hover whose body is a `command:`
+    /// link to a real, loaded Lua plugin command — the shape a Git
+    /// Insights-style extension uses to open the matching commit. A single
+    /// left click on the painted link must reach the plugin command, proven
+    /// by a message the command itself sets, not merely by the popup
+    /// closing. Both backends dispatch through the one shared
+    /// `route_editor_hover_popup_click` / `apply_editor_hover_popup_route`
+    /// rung (`src/render/editor_hover_rung.rs`), so this is a regression
+    /// guard pinning the behaviour on this backend too.
+    #[test]
+    fn single_click_on_blame_hover_command_link_opens_the_commit_via_shell_app() {
+        let dir = std::env::temp_dir().join(format!(
+            "vimcode_test_2245_tui_blame_hover_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("git_insights.lua"),
+            r#"
+            vimcode.command("git_insights_show_commit", function(args)
+                vimcode.message("INSIGHTS_OPENED:" .. args)
+            end)
+            "#,
+        )
+        .unwrap();
+        let mut mgr =
+            crate::core::plugin::PluginManager::new().expect("PluginManager::new must succeed");
+        mgr.load_plugins_dir(&dir, &[]);
+        assert!(
+            mgr.plugins[0].error.is_none(),
+            "fixture plugin must load cleanly: {:?}",
+            mgr.plugins[0].error
+        );
+
+        let mut engine = plain_engine();
+        engine.set_plugin_manager(mgr);
+        engine.buffer_mut().insert(0, "fn main() {}\n");
+        engine.show_editor_hover(
+            0,
+            3,
+            "sha2245ab — Alice, 2 days ago\n\n\
+             [Open in Git Insights](command:git_insights_show_commit?sha2245ab)",
+            crate::core::engine::EditorHoverSource::Annotation,
+            false,
+            false,
+        );
+        let mut h = harness_no_sidebar(engine);
+        let driver = &mut h.driver;
+
+        assert!(
+            driver.screen_has("sha2245ab"),
+            "precondition: the blame annotation hover body must paint; \
+             screen:\n{}",
+            driver.screen()
+        );
+
+        let (x, y) = driver
+            .find("Open in Git Insights")
+            .expect("the hover popup's command link must be painted");
+        driver.click(x, y);
+
+        assert!(
+            driver.screen_has("INSIGHTS_OPENED:sha2245ab"),
+            "a single left click on the blame hover's `command:` link must \
+             reach the Git Insights plugin command — opening the matching \
+             commit — not be a no-op; screen:\n{}",
+            driver.screen()
+        );
+        assert!(
+            !driver.screen_has("Alice, 2 days ago"),
+            "the hover popup itself must be dismissed once its link has \
+             navigated; screen:\n{}",
+            driver.screen()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// TUI twin of `gtk::testing::editor_popups::editor_hover_popup_
     /// registers_every_bare_url_as_its_own_click_region_on_gtk`. That GTK
     /// test needs a pixel-colour scan to locate each link independently
