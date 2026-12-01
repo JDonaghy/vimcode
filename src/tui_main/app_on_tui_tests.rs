@@ -687,17 +687,19 @@ mod tests {
         );
     }
 
+    /// General regression guard — not #2245-specific (see
+    /// `blame_hover_dwell_single_click_on_scrolled_command_link_opens_the_insights_panel_via_shell_app`
+    /// below for that issue's real-shape twin of the GTK acceptance test).
     /// TUI twin of `gtk::testing::editor_mouse_rungs::
-    /// single_click_on_blame_hover_command_link_opens_the_commit_on_gtk`
-    /// (#2245): a blame-style annotation hover whose body is a `command:`
-    /// link to a real, loaded Lua plugin command — the shape a Git
-    /// Insights-style extension uses to open the matching commit. A single
-    /// left click on the painted link must reach the plugin command, proven
-    /// by a message the command itself sets, not merely by the popup
-    /// closing. Both backends dispatch through the one shared
-    /// `route_editor_hover_popup_click` / `apply_editor_hover_popup_route`
-    /// rung (`src/render/editor_hover_rung.rs`), so this is a regression
-    /// guard pinning the behaviour on this backend too.
+    /// single_click_on_blame_hover_command_link_opens_the_commit_on_gtk`: a
+    /// simple annotation hover whose body is a single `command:` link to a
+    /// real, loaded Lua plugin command. A single left click on the painted
+    /// link must reach the plugin command, proven by a message the command
+    /// itself sets, not merely by the popup closing. Both backends dispatch
+    /// through the one shared `route_editor_hover_popup_click` /
+    /// `apply_editor_hover_popup_route` rung (`src/render/editor_hover_rung.
+    /// rs`), so this is a regression guard pinning the behaviour on this
+    /// backend too.
     #[test]
     fn single_click_on_blame_hover_command_link_opens_the_commit_via_shell_app() {
         let dir = std::env::temp_dir().join(format!(
@@ -760,6 +762,235 @@ mod tests {
         );
         assert!(
             !driver.screen_has("Alice, 2 days ago"),
+            "the hover popup itself must be dismissed once its link has \
+             navigated; screen:\n{}",
+            driver.screen()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TUI twin of `gtk::testing::editor_mouse_rungs::
+    /// blame_hover_dwell_single_click_on_scrolled_command_link_opens_the_insights_panel_2245`
+    /// — see that test's doc for the full #2245 real-shape rationale (two
+    /// `command:` links on one action line, a 12-line code block pushing
+    /// the popup past its visible-row cap, shown through the real dwell
+    /// path rather than a direct `Engine::show_editor_hover` call, `GitShow`
+    /// a real loaded plugin command rather than a message-setting stub).
+    /// Pure regression parity, not a TUI-side fix: `editor_hover_popup_paint`'s
+    /// row-pitch correction in `src/render/window_and_popups.rs` is a no-op
+    /// on TUI (`TuiBackend::measure_text` ignores `role` and always returns
+    /// `1.0`, exactly what TUI already passed), so this cannot have been
+    /// broken here — it exists so the two backends keep one shared
+    /// real-shape scenario instead of the GTK-only one risking silent
+    /// TUI drift later.
+    #[test]
+    fn blame_hover_dwell_single_click_on_scrolled_command_link_opens_the_insights_panel_via_shell_app(
+    ) {
+        let dir = std::env::temp_dir().join(format!(
+            "vimcode_test_2245_tui_real_shape_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("git_insights.lua"),
+            r#"
+            vimcode.on("panel_focus", function(name)
+                if name ~= "git_log" then return end
+                vimcode.panel.set_items("git_log", "Log", {
+                    {
+                        text = "ZQXW2245 fix the blame hover",
+                        hint = "sha2245ab",
+                        id = "sha2245ab",
+                    },
+                })
+            end)
+
+            vimcode.command("GitShow", function(hash)
+                vimcode.panel.reveal("git_log", "Log", hash)
+            end)
+
+            vimcode.command("GitCopyHash", function(hash)
+                vimcode.message("Copied " .. hash)
+            end)
+
+            local function actions_md()
+                return "[Open Commit](command:GitShow?sha2245ab)   |   " ..
+                    "[Copy Hash](command:GitCopyHash?sha2245ab)"
+            end
+
+            vimcode.on("cursor_move", function(_)
+                vimcode.editor.set_hover(1,
+                    "`sha2245ab` \u{2022} Alice \u{2022} 2 days ago\n\n" ..
+                    "Fix the blame hover\n\n---\n\n" .. actions_md())
+            end)
+
+            vimcode.on("blame_diff_result", function(_)
+                local changed = {}
+                for i = 1, 12 do
+                    table.insert(changed, "+ changed line " .. i)
+                end
+                vimcode.editor.set_hover(1,
+                    "`sha2245ab` \u{2022} Alice \u{2022} 2 days ago\n\n" ..
+                    "Fix the blame hover\n\n---\n\n**Changes**\n\n```\n" ..
+                    table.concat(changed, "\n") .. "\n```\n\n---\n\n" ..
+                    actions_md() ..
+                    "\n\n[`sha2245ab`](https://example.com/commit/sha2245ab)")
+            end)
+            "#,
+        )
+        .unwrap();
+        let mut mgr =
+            crate::core::plugin::PluginManager::new().expect("PluginManager::new must succeed");
+        mgr.load_plugins_dir(&dir, &[]);
+        assert!(
+            mgr.plugins[0].error.is_none(),
+            "fixture plugin must load cleanly: {:?}",
+            mgr.plugins[0].error
+        );
+
+        let mut engine = plain_engine();
+        engine.set_plugin_manager(mgr);
+        // See the GTK twin's identical comment: the real top-level
+        // `vimcode.panel.register` call only harvests into `Engine::
+        // ext_panels` through the higher-level extension-loading path,
+        // which a bare `set_plugin_manager` here doesn't reach.
+        engine.ext_panels.insert(
+            "git_log".to_string(),
+            crate::core::plugin::PanelRegistration {
+                name: "git_log".to_string(),
+                title: "GIT LOG".to_string(),
+                icon: '\u{f1d3}',
+                fallback_icon: Some('L'),
+                sections: vec!["Log".to_string()],
+                toolbar: Vec::new(),
+            },
+        );
+        engine
+            .ext_panel_sections_expanded
+            .insert("git_log".to_string(), vec![true]);
+        if !engine.app_shell.sidebar_visible() {
+            engine.app_shell.toggle_sidebar();
+        }
+
+        let mut h = crate::tui_main::testing::conformance_harness(engine, 120, 50);
+        let driver = &mut h.driver;
+
+        // A fresh `Engine`'s first idle tick reloads settings from disk,
+        // clobbering `hover_delay` below if set beforehand — see the
+        // `editor_hover_dwell_1750` module's identical comment.
+        driver.tick();
+        {
+            let mut engine = h.engine.borrow_mut();
+            engine.settings.hover_delay = 1;
+            // The real plugin's own event order: `cursor_move` sets the
+            // basic hover first, the async diff result replaces it with
+            // the fuller one — both complete well before the user's mouse
+            // ever reaches the annotation.
+            engine.fire_cursor_move_hook_now();
+            engine.plugin_event("blame_diff_result", "");
+            assert!(
+                engine
+                    .editor_hover_content
+                    .get(&0)
+                    .is_some_and(|md| md.contains("**Changes**")),
+                "precondition: the async blame_diff_result hook must have \
+                 replaced the basic hover with the fuller one, {:?}",
+                engine.editor_hover_content.get(&0)
+            );
+        }
+        driver.render();
+        assert!(
+            !driver.screen_has("Fix the blame hover"),
+            "precondition: no hover is visible before the mouse dwells \
+             over the annotation; screen:\n{}",
+            driver.screen()
+        );
+
+        // The buffer's single line is empty, so hovering anywhere on its
+        // row is "past the end of the real text" — the annotation/
+        // ghost-text condition `Engine::editor_hover_mouse_move` requires
+        // for plugin hover content — with no real word to `find` instead.
+        // The sidebar is open in this fixture (to show the Insights panel
+        // later), so the editor window does not start at column 0 — read
+        // its real painted origin rather than guessing a fixed cell.
+        let (text_x, row_y) = {
+            let layout = h.screen_layout.borrow();
+            let win = h.engine.borrow().active_window_id();
+            let rw = layout
+                .as_ref()
+                .expect("a frame must have painted")
+                .windows
+                .iter()
+                .find(|w| w.window_id == win)
+                .expect("the active pane must be in the layout");
+            (
+                (rw.rect.x + rw.gutter_char_width as f64 + 1.0) as f32,
+                rw.rect.y as f32,
+            )
+        };
+        hover_move(driver, text_x, row_y);
+        assert!(
+            !driver.screen_has("Fix the blame hover"),
+            "precondition: the popup must not appear before the dwell \
+             delay elapses and a tick polls it; screen:\n{}",
+            driver.screen()
+        );
+
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        driver.tick();
+        assert!(
+            driver.screen_has("Fix the blame hover"),
+            "dwelling over the blame annotation with no intervening key \
+             press or click must paint the hover popup once the dwell \
+             timer elapses (#2245); screen:\n{}",
+            driver.screen()
+        );
+
+        // The code block pushes the popup past its visible-row cap —
+        // scroll to the bottom so the action links are actually painted,
+        // exactly like a user would have to scroll to reach them.
+        h.engine.borrow_mut().editor_hover_set_scroll(usize::MAX);
+        driver.render();
+
+        let (link_x, link_y) = driver.find("Open Commit").expect(
+            "the painted \"Open Commit\" link must be visible once the \
+             popup is scrolled to its bottom",
+        );
+
+        // The real user gesture: move onto the link from elsewhere before
+        // clicking it — must not be the dwell-dismiss that closes the
+        // popup out from under a pointer travelling towards its own link.
+        hover_move(driver, link_x, link_y);
+        assert!(
+            driver.screen_has("Open Commit"),
+            "moving the pointer onto the popup's own link must not \
+             dismiss it before the click lands; screen:\n{}",
+            driver.screen()
+        );
+
+        driver.click(link_x, link_y);
+
+        assert_eq!(
+            h.engine.borrow().ext_panel_active.as_deref(),
+            Some("git_log"),
+            "a single left click on the blame hover's \"Open Commit\" link \
+             must reach the real `GitShow` plugin command and switch the \
+             sidebar to the Git Insights panel (#2245)"
+        );
+        assert!(
+            // The sidebar's narrow cell width truncates the row's `text`
+            // field (`ZQXW2245 fix the blame hover` → `ZQXW2…`) — its
+            // `hint` (the full hash) survives, so check that instead of
+            // the GTK twin's untruncated label.
+            driver.screen_has("sha2245ab"),
+            "the Insights panel must paint the commit the hover's link \
+             pointed at, not just some panel; screen:\n{}",
+            driver.screen()
+        );
+        assert!(
+            !driver.screen_has("Open Commit"),
             "the hover popup itself must be dismissed once its link has \
              navigated; screen:\n{}",
             driver.screen()
