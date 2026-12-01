@@ -1074,8 +1074,8 @@ impl Engine {
     }
 
     /// Build a markdown "## Provides" section listing `ext_name`'s
-    /// commands (with palette titles), keymaps, panels and views,
-    /// for prefixing onto its README. `None` when there is nothing to
+    /// commands (with palette titles), keymaps and panels, for prefixing
+    /// onto its README. `None` when there is nothing to
     /// show — the extension isn't installed/loaded, or loaded with no
     /// registrations — so an available-but-not-installed extension's
     /// README is shown unmodified.
@@ -1098,13 +1098,11 @@ impl Engine {
         let mut commands: Vec<crate::core::plugin::PluginCommandEntry> = Vec::new();
         let mut keymaps: Vec<(String, String, Option<String>)> = Vec::new();
         let mut panels: Vec<String> = Vec::new();
-        let mut views: Vec<String> = Vec::new();
         for plugin_name in plugin_names {
             let c = pm.contributions_for_plugin(plugin_name);
             commands.extend(c.commands);
             keymaps.extend(c.keymaps);
             panels.extend(c.panels);
-            views.extend(c.views);
         }
         // `vimcode.keymap.set` keymaps are leader-expanded and merged into
         // `user_keymaps` at load time (`Engine::set_plugin_manager`), so the
@@ -1121,7 +1119,7 @@ impl Engine {
             }
         }
 
-        if commands.is_empty() && keymaps.is_empty() && panels.is_empty() && views.is_empty() {
+        if commands.is_empty() && keymaps.is_empty() && panels.is_empty() {
             return None;
         }
 
@@ -1135,8 +1133,6 @@ impl Engine {
         keymaps.dedup();
         panels.sort();
         panels.dedup();
-        views.sort();
-        views.dedup();
 
         let mut md = String::from("## Provides\n\n");
         if !commands.is_empty() {
@@ -1165,13 +1161,6 @@ impl Engine {
             md.push_str("**Panels**\n\n");
             for p in &panels {
                 md.push_str(&format!("- {p}\n"));
-            }
-            md.push('\n');
-        }
-        if !views.is_empty() {
-            md.push_str("**Views**\n\n");
-            for v in &views {
-                md.push_str(&format!("- {v}\n"));
             }
             md.push('\n');
         }

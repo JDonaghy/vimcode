@@ -268,7 +268,7 @@ impl Engine {
     /// authors should pick menu item ids that can't collide with a key name
     /// or action label they also bind (e.g. a multi-word id like
     /// `"copy_link"` rather than a bare `"d"`).
-    pub fn handle_ext_panel_key(&mut self, key: &str, ctrl: bool, unicode: Option<char>) -> bool {
+    pub fn handle_ext_panel_key(&mut self, key: &str, _ctrl: bool, _unicode: Option<char>) -> bool {
         let panel_name = match &self.ext_panel_active {
             Some(n) => n.clone(),
             None => {
@@ -280,18 +280,6 @@ impl Engine {
         // Any key closes help popup
         if self.ext_panel_help_open {
             self.ext_panel_help_open = false;
-            return true;
-        }
-
-        // A `vimcode.ui.register_view` panel paints a
-        // `quadraui::Form`, so navigation/activation/text-entry resolve
-        // against its fields, not the tree rows below. Keys the view doesn't
-        // own (`q`, `h`, `?`, …) fall through. `ctrl`/`unicode` are threaded
-        // through so that a focused `Text`/`Password`/`TextArea` field
-        // can actually edit — navigation/activation only need the key name.
-        if self.is_plugin_view(&panel_name)
-            && self.handle_plugin_view_key(&panel_name, key, ctrl, unicode, PluginViewHost::Sidebar)
-        {
             return true;
         }
 
@@ -642,50 +630,6 @@ impl Engine {
             },
             items,
             selected,
-            screen_x: x,
-            screen_y: y,
-            trigger_height: 0.0,
-        });
-    }
-
-    /// Open the native context menu for a right-clicked row in a
-    /// `vimcode.ui.register_view` view's body, offering every command the
-    /// view's plugin registered with `vimcode.command(name, fn, {
-    /// context_menu = view_name, ... })`. Unlike `open_ext_panel_context_menu`,
-    /// this doesn't fire a plugin event — the menu contents are declared
-    /// statically on the command itself, so confirming an item just runs
-    /// that command through `Engine::execute_command`, the same dispatch
-    /// path `:name` and the command palette use. `x`/`y` are cell
-    /// coordinates, the same convention `open_board_context_menu` and
-    /// `open_ext_panel_context_menu` use.
-    ///
-    /// A no-op — no menu opened — when there's no plugin manager or no
-    /// command declares `context_menu = view_name`.
-    pub fn open_plugin_view_context_menu(&mut self, view_name: &str, x: u16, y: u16) {
-        let Some(pm) = self.plugin_manager.as_ref() else {
-            return;
-        };
-        let items: Vec<ContextMenuItem> = pm
-            .command_entries()
-            .into_iter()
-            .filter(|entry| entry.context_menu.as_deref() == Some(view_name))
-            .map(|entry| ContextMenuItem {
-                label: entry.title.unwrap_or(entry.name.clone()),
-                action: entry.name,
-                shortcut: String::new(),
-                separator_after: false,
-                enabled: true,
-            })
-            .collect();
-        if items.is_empty() {
-            return;
-        }
-        self.context_menu = Some(ContextMenuState {
-            target: ContextMenuTarget::PluginView {
-                view_name: view_name.to_string(),
-            },
-            items,
-            selected: 0,
             screen_x: x,
             screen_y: y,
             trigger_height: 0.0,

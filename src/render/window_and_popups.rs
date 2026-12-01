@@ -116,12 +116,12 @@ pub struct RenderedWindow {
     pub cursorline: bool,
     /// Per-window status line (Vim-style), or `None` when the setting is off.
     pub status_line: Option<WindowStatusLine>,
-    /// Set when this window's buffer hosts a `vimcode.ui.register_view` view
-    /// as an editor-area tab, naming the view. `lines`/`cursor`/every other
+    /// Set when this window's buffer hosts a `vimcode.ui.open` view as an
+    /// editor-area tab, naming the view. `lines`/`cursor`/every other
     /// buffer-content field is left at its `build_rendered_window`-`empty()`
-    /// default when this is `Some` — the window's content is a `Form`,
-    /// painted by `App::paint_editor_windows_rung` instead of the editor widget,
-    /// not buffer text.
+    /// default when this is `Some` — the window's content is the view's
+    /// placed widget, painted by `App::paint_editor_windows_rung` instead
+    /// of the editor widget, not buffer text.
     pub plugin_view: Option<String>,
 }
 

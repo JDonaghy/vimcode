@@ -1115,26 +1115,14 @@ pub enum BottomPanelRoute {
     /// A plain (unsplit) terminal pane press, already translated into
     /// pane-local cells.
     Pane { col: u16, row_offset: u16 },
-    /// A press over a `BottomPanelKind::Plugin` dock's `Form` body — a
-    /// `vimcode.ui.open_view(name, { location = "dock" })` view whose body is
-    /// the field-stack default (not one of the deferred `List`/`Tree`/`Table`
-    /// primitives, nor `TextView`, which has no click behaviour of its own
-    /// beyond the mouse-wheel scroll `Engine::handle_plugin_view_dock_scroll`
-    /// already wires). `position` is the absolute point the backend
-    /// hit-tested, forwarded verbatim into the `quadraui::UiEvent::MouseDown`
-    /// `apply_bottom_panel_route` builds for `handle_plugin_view_dock_ui_event`.
-    Plugin {
-        name: String,
-        position: quadraui::Point,
-    },
-    /// A press inside a `BottomPanelKind::Plugin` dock whose body has no
-    /// click behaviour of its own (`List`/`Tree`/`Table`, deferred for the
-    /// dock host, or `TextView`, whose only interaction is the mouse-wheel
-    /// scroll `Engine::handle_plugin_view_dock_scroll` already wires).
-    /// `apply_bottom_panel_route` consumes this as a no-op (beyond dropping
-    /// terminal focus) so the caller stops here instead of falling through
-    /// to the generic buffer-click path with coordinates that land outside
-    /// any editor window.
+    /// A press inside a `BottomPanelKind::Plugin` dock — a
+    /// `vimcode.ui.open(tree, {placement = "panel"})` widget has no click
+    /// behaviour of its own (only the keyboard path,
+    /// `render::handle_plugin_view_widget_key`, reaches it). Consumed by
+    /// `apply_bottom_panel_route` as a no-op beyond dropping terminal focus,
+    /// so the caller stops here instead of falling through to the generic
+    /// buffer-click path with coordinates that land outside any editor
+    /// window.
     PluginInert,
 }
 
@@ -1158,7 +1146,7 @@ pub fn route_bottom_panel_click(
     let zone = engine.resolve_bottom_panel_zone(y)?;
     let geom = (*engine.bottom_panel_geometry.borrow())?;
 
-    if let crate::core::engine::BottomPanelKind::Plugin(name) = &engine.bottom_panel_kind {
+    if let crate::core::engine::BottomPanelKind::Plugin(_) = &engine.bottom_panel_kind {
         // `BottomPanelGeometry`'s `toolbar_y`/`content_y` split
         // (`frame_editor_band.rs`'s `paint_bottom_panel_rung`) is the
         // *terminal's* geometry: one toolbar row, then content two lines
@@ -1174,25 +1162,11 @@ pub fn route_bottom_panel_click(
         if matches!(zone, BottomPanelZone::TabBar) {
             return Some(BottomPanelRoute::TabBar);
         }
-        // Only a `Form`-bodied view has click behaviour here (`List`/
-        // `Tree`/`Table` are deferred for the dock host, and `TextView`'s
-        // only interaction is the mouse-wheel scroll already wired via
-        // `Engine::handle_plugin_view_dock_scroll`), so a `Form`-bodied view
-        // routes to its own arm and anything else routes to `PluginInert`
-        // instead of falling through to `Split`/`Pane`, which would
-        // misinterpret the click as a terminal-pane press.
-        let is_form = engine
-            .plugin_views
-            .get(name.as_str())
-            .is_some_and(|v| v.is_form());
-        return Some(if is_form {
-            BottomPanelRoute::Plugin {
-                name: name.clone(),
-                position: quadraui::Point::new(x as f32, y as f32),
-            }
-        } else {
-            BottomPanelRoute::PluginInert
-        });
+        // A `vimcode.ui.open` dock widget has no click behaviour of its own
+        // — route to `PluginInert` instead of falling through to
+        // `Split`/`Pane`, which would misinterpret the click as a
+        // terminal-pane press.
+        return Some(BottomPanelRoute::PluginInert);
     }
 
     Some(match zone {
@@ -1303,26 +1277,15 @@ pub fn apply_bottom_panel_route(
                 quadraui::Modifiers::default(),
             );
         }
-        BottomPanelRoute::Plugin { name, position } => {
+        BottomPanelRoute::PluginInert => {
             // The dock never holds keyboard focus (see `paint_bottom_panel_rung`'s
             // `Plugin` arm), so a click into it must drop any terminal focus a
             // prior click left set — otherwise keystrokes after this click
             // would keep going to the terminal instead of the clicked field.
-            engine.terminal_has_focus = false;
-            let rect = engine.plugin_view_dock_form_rect.get();
-            let event = quadraui::UiEvent::MouseDown {
-                widget: None,
-                button: quadraui::MouseButton::Left,
-                position,
-                modifiers: quadraui::Modifiers::default(),
-            };
-            handle_plugin_view_dock_ui_event(engine, &name, &event, rect);
-        }
-        BottomPanelRoute::PluginInert => {
-            // Same focus bookkeeping as the `Plugin` arm above, but there is
-            // no view event to dispatch — the click still has to stop here
-            // rather than fall through to the caller's generic buffer-click
-            // path, which has no window registered at these coordinates.
+            // There is no view event to dispatch — the click still has to
+            // stop here rather than fall through to the caller's generic
+            // buffer-click path, which has no window registered at these
+            // coordinates.
             engine.terminal_has_focus = false;
         }
     }

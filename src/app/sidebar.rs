@@ -609,58 +609,7 @@ impl App {
                 if is_press {
                     engine.ext_panel_has_focus = true;
                 }
-                // A view-backed panel painted a `quadraui::Form`, so its
-                // clicks resolve through `ScrolledForm` (and dispatch to the
-                // plugin's `on_event`), not through the tree-row router.
-                let is_view = engine
-                    .ext_panel_active
-                    .as_deref()
-                    .is_some_and(|n| engine.is_plugin_view(n));
-                // `handle_plugin_view_ui_event`'s own `bool` return is ignored
-                // for the same reason the Settings arm ignores it: the position
-                // is already known to be inside the sidebar, so even a click on
-                // empty panel padding belongs here rather than leaking to the
-                // editor underneath.
                 match event {
-                    // Right-click on a view's row offers the native context
-                    // menu built from whatever commands the view's plugin
-                    // declared with `vimcode.command(name, fn, { context_menu
-                    // = view_name, ... })` — this arm must come before the
-                    // generic `is_view` one below, which would otherwise
-                    // swallow every event (including this one) by routing it
-                    // to `ScrolledForm` first.
-                    UiEvent::MouseDown {
-                        button: quadraui::MouseButton::Right,
-                        ..
-                    } if is_view => {
-                        let name = engine.ext_panel_active.clone().unwrap_or_default();
-                        let (cx, cy) = self.context_menu_anchor_cell(pos.x as f64, pos.y as f64);
-                        engine.open_plugin_view_context_menu(&name, cx, cy);
-                    }
-                    // A `ViewBody`-kind view routes through its own
-                    // matching primitive's click/scroll resolution instead
-                    // of `ScrolledForm` — `render::route_plugin_view_body_
-                    // event`, shared with the tab-hosted arm below. See the
-                    // paint arm (`paint_sidebar_panel_rung`'s `ext:` case)
-                    // for the matching kind branch.
-                    _ if is_view => {
-                        let name = engine.ext_panel_active.clone().unwrap_or_default();
-                        let rect = engine.plugin_view_form_rect.get();
-                        let backend_rc = self.backend.clone();
-                        let mut b = backend_rc.borrow_mut();
-                        let consumed = render::route_plugin_view_body_event(
-                            &mut engine,
-                            &name,
-                            PluginViewHost::Sidebar,
-                            event,
-                            rect,
-                            &mut **b,
-                        );
-                        drop(b);
-                        if consumed.is_none() {
-                            render::handle_plugin_view_ui_event(&mut engine, event, rect);
-                        }
-                    }
                     UiEvent::Scroll { delta, .. } => {
                         let flat_len = engine.ext_panel_flat_len();
                         let step = (delta.y.abs() * 3.0).round().max(1.0) as usize;

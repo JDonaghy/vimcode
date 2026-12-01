@@ -42,7 +42,6 @@ use crate::core;
 use crate::render;
 
 use core::engine::EngineAction;
-use core::engine::PluginViewHost;
 use core::{Engine, WindowRect};
 use render::Theme;
 

@@ -1130,15 +1130,15 @@ pub fn apply_picker_row_click(engine: &mut Engine, idx: usize) {
 
 // ─── Plugin-view float click rung ───────────────────────────────────────────
 //
-// `vimcode.ui.open_view(name, {location = "float"})` overlays are, unlike
-// every other rung in this file, keyed by name rather than a single
-// engine-state flag: any number of distinctly named floats may be open at
-// once (`Engine::plugin_views_float`), each registered as its own
+// `vimcode.ui.open(tree, {placement = "float"})` overlays are, unlike every
+// other rung in this file, keyed by name rather than a single engine-state
+// flag: any number of distinctly named floats may be open at once
+// (`Engine::plugin_views_float`), each registered as its own
 // `quadraui::ModalStack` entry. Arbitration below walks the stack itself
 // instead of comparing against one painted rect.
 
 /// Widget-id prefix a plugin-view float's `quadraui::ModalStack` entry is
-/// registered under, keyed by its `vimcode.ui.register_view` name.
+/// registered under, keyed by the view's own minted name.
 pub(crate) const PLUGIN_VIEW_FLOAT_ID_PREFIX: &str = "plugin_view_float:";
 
 /// Recover the view name a plugin-view float's widget id was built from, or
