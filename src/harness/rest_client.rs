@@ -81,13 +81,11 @@ fn extension_dir() -> PathBuf {
 /// Load the real on-disk extension into `engine`, mirroring the harvest
 /// `Engine::plugin_init` performs for a real installed extension (panel
 /// registrations into `ext_panels`, then the manager itself). Shared by
-/// every fixture builder in this module, same rationale as
-/// `crate::harness::plugin_view::load_fixture_plugin`.
+/// every fixture builder in this module.
 ///
-/// No `vimcode.ui.open` view exists yet at this point — unlike the old
-/// `vimcode.ui.register_view` API, a v3 view is minted only once a
-/// `:RestClient*` command actually opens one, so there is nothing to
-/// sanity-check here beyond a clean load.
+/// No `vimcode.ui.open` view exists yet at this point — a view is minted
+/// only once a `:RestClient*` command actually opens one, so there is
+/// nothing to sanity-check here beyond a clean load.
 fn load_extension(engine: &mut Engine) {
     engine.settings.use_nerd_fonts = Some(false);
     crate::icons::set_nerd_fonts(false);
@@ -385,9 +383,8 @@ pub fn open_response_docks_after_send<D: ConformanceDriver + DrivesIdle>(
     {
         let e = engine.borrow();
         // The docked view's name is minted fresh by `vimcode.ui.open` (see
-        // this module's own doc) rather than being the plugin-chosen
-        // `"rest_client_response"` string a v2 `vimcode.ui.open_view` would
-        // have used, so only the `Plugin` variant itself is checked here.
+        // this module's own doc), never a plugin-chosen string, so only
+        // the `Plugin` variant itself is checked here.
         assert!(
             matches!(
                 e.bottom_panel_kind,

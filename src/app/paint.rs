@@ -256,11 +256,11 @@ impl App {
     /// under it, if any.
     ///
     /// Shared by every mouse route that needs to know whether a pixel
-    /// belongs to a `vimcode.ui.register_view` view opened as an editor-area
-    /// tab (`Engine::open_plugin_view_tab`) — press, double-click and wheel
-    /// alike — so the three routes can't disagree about which window a
-    /// pixel landed in. Walks the same `screen.windows` rects `click.rs`
-    /// itself resolves clicks against.
+    /// belongs to a `vimcode.ui.open` view opened as an editor-area tab
+    /// (`Engine::open_plugin_ui_tab`) — press, double-click and wheel alike
+    /// — so the routes can't disagree about which window a pixel landed
+    /// in. Walks the same `screen.windows` rects `click.rs` itself
+    /// resolves clicks against.
     pub(crate) fn plugin_view_tab_hit(&self, x: f64, y: f64) -> Option<(String, quadraui::Rect)> {
         self.cached_screen_layout.borrow().as_ref().and_then(|l| {
             l.windows.iter().find_map(|w| {
@@ -269,24 +269,6 @@ impl App {
                 rect.contains(quadraui::Point::new(x as f32, y as f32))
                     .then_some((name, rect))
             })
-        })
-    }
-
-    /// Resolve `name`'s editor-tab-hosted window rect from the currently
-    /// painted `screen.windows`, by identity rather than position.
-    ///
-    /// A header-divider drag continuation/cancellation (`MouseMoved`/
-    /// `MouseUp`) is not geometry-bound — the pointer can stray outside the
-    /// view's rect mid-drag without the drag ending — so it needs the
-    /// window's own rect (stable for the frame) rather than
-    /// [`Self::plugin_view_tab_hit`]'s position-based lookup, which would
-    /// return `None` the moment the pointer left the rect.
-    pub(crate) fn plugin_view_tab_window_rect(&self, name: &str) -> Option<quadraui::Rect> {
-        self.cached_screen_layout.borrow().as_ref().and_then(|l| {
-            l.windows
-                .iter()
-                .find(|w| w.plugin_view.as_deref() == Some(name))
-                .map(|w| w.rect.into())
         })
     }
 
@@ -357,118 +339,23 @@ impl App {
             let editor = render::to_q_editor(rw);
             let rect = editor.rect;
 
-            // An editor-tab-hosted `vimcode.ui.register_view` view
-            // paints a `Form`, not buffer text — the same shared
-            // `quadraui::Form` primitive + adapter
-            // (`render::plugin_view_to_form`) the sidebar body already paints
-            // through, just routed through its own `ScrolledForm`/rect pair
-            // (`Engine::plugin_view_tab_form_controller`/`_tab_form_rect`) so
-            // a simultaneously-visible sidebar view can't clobber this one's
-            // cached click geometry. `window_editors` still gets `editor`
-            // (an empty placeholder — `rw.lines` is `vec![]` for a
-            // plugin-view window, see `render::build_rendered_window`'s
-            // short-circuit) so its indices stay 1:1 with `screen.windows`
-            // for `compose_editor_band_rungs`' later click-surface record.
+            // An editor-tab-hosted `vimcode.ui.open` view paints its
+            // retained quadraui widget, not buffer text. `window_editors`
+            // still gets `editor` (an empty placeholder — `rw.lines` is
+            // `vec![]` for a plugin-view window, see
+            // `render::build_rendered_window`'s short-circuit) so its
+            // indices stay 1:1 with `screen.windows` for
+            // `compose_editor_band_rungs`' later click-surface record.
             if let Some(view_name) = &rw.plugin_view {
                 let engine = self.engine.borrow();
-                engine.plugin_view_tab_form_rect.set(rect);
-                // Same body-kind branch as the sidebar arm
-                // (`paint_sidebar_panel_rung`'s `ext:` case) — see that
-                // arm's comment for why `plugin_view_tab_form_rect` is
-                // reused as "the rect the active body last painted into"
-                // for every body kind, not just the field-stack `Form`.
-                let kind = engine
-                    .plugin_views
-                    .get(view_name)
-                    .and_then(|v| v.body.as_ref())
-                    .map(|b| b.kind_name());
-                match kind {
-                    Some("list") => {
-                        render::paint_plugin_view_list(
-                            &engine,
-                            view_name,
-                            PluginViewHost::Tab,
-                            rw.is_active,
-                            rect,
-                            backend,
-                        );
-                    }
-                    Some("tree") => {
-                        if render::populate_plugin_view_tree_controller(
-                            &engine,
-                            view_name,
-                            PluginViewHost::Tab,
-                            rw.is_active,
-                        ) {
-                            engine
-                                .plugin_view_tab_tree_controller
-                                .borrow()
-                                .paint(backend, rect);
-                        }
-                    }
-                    Some("table") => {
-                        render::paint_plugin_view_table(
-                            &engine,
-                            view_name,
-                            PluginViewHost::Tab,
-                            rw.is_active,
-                            rect,
-                            backend,
-                        );
-                    }
-                    Some("text_view") => {
-                        render::paint_plugin_view_text(
-                            &engine,
-                            view_name,
-                            PluginViewHost::Tab,
-                            rw.is_active,
-                            rect,
-                            backend,
-                        );
-                    }
-                    Some("chart") => {
-                        render::paint_plugin_view_chart(
-                            &engine,
-                            view_name,
-                            PluginViewHost::Tab,
-                            rect,
-                            backend,
-                        );
-                    }
-                    Some("message_list") => {
-                        render::paint_plugin_view_message_list(
-                            &engine,
-                            view_name,
-                            PluginViewHost::Tab,
-                            rect,
-                            backend,
-                        );
-                    }
-                    Some("image") => {
-                        render::paint_plugin_view_image(&engine, view_name, rect, backend);
-                    }
-                    Some("widget") => {
-                        render::paint_plugin_view_widget(&engine, view_name, rect, backend);
-                    }
-                    _ => {
-                        if render::populate_plugin_view_tab_form_controller(
-                            &engine,
-                            view_name,
-                            rw.is_active,
-                        ) {
-                            engine
-                                .plugin_view_tab_form_controller
-                                .borrow_mut()
-                                .paint(backend, rect);
-                            render::paint_plugin_view_combo_box_dropdown(
-                                &engine,
-                                view_name,
-                                &engine.plugin_view_tab_form_controller.borrow(),
-                                rect,
-                                backend,
-                            );
-                        }
-                    }
+                if matches!(
+                    engine
+                        .plugin_views
+                        .get(view_name)
+                        .and_then(|v| v.body.as_ref()),
+                    Some(crate::core::plugin_ui::ViewBody::Widget { .. })
+                ) {
+                    render::paint_plugin_view_widget(&engine, view_name, rect, backend);
                 }
                 drop(engine);
                 window_editors.push(editor);
@@ -857,133 +744,6 @@ impl App {
                 // blank — just background fill.
                 render::fill_solid(backend, q_sb, theme.tab_bar_bg);
             }
-            id if id
-                .strip_prefix("ext:")
-                .is_some_and(|name| engine.is_plugin_view(name)) =>
-            {
-                // A `vimcode.ui.register_view` panel — the plugin declared
-                // a widget tree, so paint it as a `quadraui::Form` through the
-                // *same* shared `ScrolledForm` the `PANEL_SETTINGS` arm above
-                // uses, rather than as `ExtPanelItem` tree rows. This is the
-                // whole per-surface cost of plugin UI: one arm in the shared
-                // shell, zero lines in `src/gtk/` or `src/tui_main/`.
-                //
-                // A view whose `render()` returned a `kind = "..."`
-                // table instead of `fields` paints through the matching
-                // `ListView`/`TreeView`/`DataTable`/`TextDisplay` primitive
-                // instead — still one arm here, still zero lines in
-                // `src/gtk/`/`src/tui_main/`. `plugin_view_form_rect` is
-                // reused as "the rect the active body last painted into"
-                // regardless of which body kind is active (mutually
-                // exclusive per view, so there is no collision).
-                let name = id.strip_prefix("ext:").unwrap_or(id).to_string();
-                let panel = render::SidebarPanelBody {
-                    background: Some(theme.tab_bar_bg),
-                    chrome: render::SidebarPanelChrome::Header(format!(
-                        " {}",
-                        screen
-                            .ext_panel
-                            .as_ref()
-                            .map(|p| p.title.clone())
-                            .unwrap_or_default()
-                    )),
-                    scrollbar_gutter: None,
-                };
-                panel.render_with(backend, q_sb, |backend, body_rect| {
-                    // Same contract as the Settings arm: cache the exact rect
-                    // painted, because the click routers re-derive row
-                    // geometry from it.
-                    engine.plugin_view_form_rect.set(body_rect);
-                    engine.ext_panel_content_rect.set(q_sb);
-                    let has_focus = engine.ext_panel_has_focus;
-                    let kind = engine
-                        .plugin_views
-                        .get(&name)
-                        .and_then(|v| v.body.as_ref())
-                        .map(|b| b.kind_name());
-                    match kind {
-                        Some("list") => {
-                            render::paint_plugin_view_list(
-                                engine,
-                                &name,
-                                PluginViewHost::Sidebar,
-                                has_focus,
-                                body_rect,
-                                backend,
-                            );
-                        }
-                        Some("tree") => {
-                            if render::populate_plugin_view_tree_controller(
-                                engine,
-                                &name,
-                                PluginViewHost::Sidebar,
-                                has_focus,
-                            ) {
-                                engine
-                                    .plugin_view_tree_controller
-                                    .borrow()
-                                    .paint(backend, body_rect);
-                            }
-                        }
-                        Some("table") => {
-                            render::paint_plugin_view_table(
-                                engine,
-                                &name,
-                                PluginViewHost::Sidebar,
-                                has_focus,
-                                body_rect,
-                                backend,
-                            );
-                        }
-                        Some("text_view") => {
-                            render::paint_plugin_view_text(
-                                engine,
-                                &name,
-                                PluginViewHost::Sidebar,
-                                has_focus,
-                                body_rect,
-                                backend,
-                            );
-                        }
-                        Some("chart") => {
-                            render::paint_plugin_view_chart(
-                                engine,
-                                &name,
-                                PluginViewHost::Sidebar,
-                                body_rect,
-                                backend,
-                            );
-                        }
-                        Some("message_list") => {
-                            render::paint_plugin_view_message_list(
-                                engine,
-                                &name,
-                                PluginViewHost::Sidebar,
-                                body_rect,
-                                backend,
-                            );
-                        }
-                        Some("image") => {
-                            render::paint_plugin_view_image(engine, &name, body_rect, backend);
-                        }
-                        _ => {
-                            if render::populate_plugin_view_form_controller(engine) {
-                                engine
-                                    .plugin_view_form_controller
-                                    .borrow_mut()
-                                    .paint(backend, body_rect);
-                                render::paint_plugin_view_combo_box_dropdown(
-                                    engine,
-                                    &name,
-                                    &engine.plugin_view_form_controller.borrow(),
-                                    body_rect,
-                                    backend,
-                                );
-                            }
-                        }
-                    }
-                });
-            }
             id if id.starts_with("ext:") => {
                 // A plugin-provided panel — paint its own sections + items via
                 // `render::ext_panel_to_tree_view` + `DrawsPrimitives::draw_primitive`, the same
@@ -1276,7 +1036,7 @@ impl App {
         self.editor_hover_popup_rect.set(editor_hover_popup_rect);
         self.editor_hover_scrollbar.set(editor_hover_scrollbar);
 
-        // `vimcode.ui.open_view(name, {location = "float"})` overlays —
+        // `vimcode.ui.open(tree, {placement = "float"})` overlays —
         // unconditional (not gated behind "is any float open"), same
         // reason `render::paint_plugin_view_floats`'s own doc gives: a
         // float that closed this frame still needs its stale `ModalStack`

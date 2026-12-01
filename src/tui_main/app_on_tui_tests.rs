@@ -6121,7 +6121,7 @@ mod tests {
             );
         }
 
-        /// A `vimcode.ui.open_view(name, {location = "float"})` overlay is
+        /// A `vimcode.ui.open(tree, {placement = "float"})` overlay is
         /// closed by a left-click outside every open float — the
         /// dismiss-and-fall-through half of `render::
         /// route_plugin_view_float_click`'s contract
@@ -6136,12 +6136,9 @@ mod tests {
         #[test]
         fn click_outside_an_open_plugin_view_float_closes_it_via_shell_app() {
             let mut engine = plain_engine();
-            engine.plugin_views.insert(
-                "hint".to_string(),
-                crate::core::plugin_ui::PluginView::default(),
-            );
-            engine.open_plugin_view_float(
+            engine.open_plugin_ui_float(
                 "hint",
+                "w1".to_string(),
                 crate::core::plugin_ui::PluginViewFloatSpec::new(
                     crate::core::plugin_ui::PluginViewFloatAnchor::Cell { row: 0, col: 0 },
                 ),
@@ -6167,12 +6164,9 @@ mod tests {
         #[test]
         fn escape_closes_the_topmost_open_plugin_view_float_via_shell_app() {
             let mut engine = plain_engine();
-            engine.plugin_views.insert(
-                "hint".to_string(),
-                crate::core::plugin_ui::PluginView::default(),
-            );
-            engine.open_plugin_view_float(
+            engine.open_plugin_ui_float(
                 "hint",
+                "w1".to_string(),
                 crate::core::plugin_ui::PluginViewFloatSpec::new(
                     crate::core::plugin_ui::PluginViewFloatAnchor::Cell { row: 0, col: 0 },
                 ),
@@ -6220,12 +6214,9 @@ mod tests {
         #[test]
         fn non_focusable_float_does_not_steal_keys_from_the_editor_underneath() {
             let mut engine = plain_engine();
-            engine.plugin_views.insert(
-                "hint".to_string(),
-                crate::core::plugin_ui::PluginView::default(),
-            );
-            engine.open_plugin_view_float(
+            engine.open_plugin_ui_float(
                 "hint",
+                "w1".to_string(),
                 crate::core::plugin_ui::PluginViewFloatSpec::new(
                     crate::core::plugin_ui::PluginViewFloatAnchor::Cell { row: 15, col: 40 },
                 ),
@@ -6262,12 +6253,9 @@ mod tests {
         #[test]
         fn focusable_float_swallows_keys_meant_for_the_editor_underneath() {
             let mut engine = plain_engine();
-            engine.plugin_views.insert(
-                "hint".to_string(),
-                crate::core::plugin_ui::PluginView::default(),
-            );
-            engine.open_plugin_view_float(
+            engine.open_plugin_ui_float(
                 "hint",
+                "w1".to_string(),
                 crate::core::plugin_ui::PluginViewFloatSpec::new(
                     crate::core::plugin_ui::PluginViewFloatAnchor::Cell { row: 0, col: 0 },
                 ),
@@ -19305,498 +19293,83 @@ mod tests {
             );
         }
 
-        // ─────────────────────────────────────────────────────────────────
-        // Async requests via `vimcode.http`, delivered via the callback
-        // registry, driving a plugin view's painted output.
-        // ─────────────────────────────────────────────────────────────────
-
-        /// A minimal one-shot loopback HTTP fixture: binds an ephemeral port,
-        /// answers exactly one request with a fixed 200 response and `body`,
-        /// then exits. Mirrors `tests/extensions.rs`'s
-        /// `spawn_http_fixture_server` — this file compiles into the library
-        /// crate, not the `tests/` integration binary, so it can't reuse that
-        /// helper directly — trimmed to what this single scenario needs: no
-        /// method/path/header/body echoing, since the plugin here only ever
-        /// issues one GET.
-        fn spawn_one_shot_http_fixture(body: &'static str) -> String {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0")
-                .expect("bind an ephemeral loopback port");
-            let addr = listener.local_addr().expect("resolve bound local_addr");
-            let base_url = format!("http://{addr}");
-            std::thread::spawn(move || {
-                use std::io::{Read as _, Write as _};
-                let Ok((mut stream, _)) = listener.accept() else {
-                    return;
-                };
-                // Drain the request up to the blank line ending its headers
-                // before responding — curl doesn't start reading a response
-                // until it has finished writing the request.
-                let mut chunk = [0u8; 4096];
-                let mut seen = Vec::new();
-                loop {
-                    let Ok(n) = stream.read(&mut chunk) else {
-                        return;
-                    };
-                    if n == 0 {
-                        return;
-                    }
-                    seen.extend_from_slice(&chunk[..n]);
-                    if seen.windows(4).any(|w| w == b"\r\n\r\n") {
-                        break;
-                    }
-                    if seen.len() > 65_536 {
-                        return;
-                    }
-                }
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = stream.write_all(resp.as_bytes());
-                let _ = stream.flush();
-            });
-            base_url
-        }
-
-        /// Acceptance scenario: a plugin view with a button that performs an
-        /// HTTP GET against a local test server and paints the response body
-        /// into the view. Driven through the real event loop end to end: a
-        /// `:`-command opens the view as an editor tab (`vimcode.ui.open_view`),
-        /// `Enter` on the (only, already-focused) button field fires
-        /// `vimcode.http.request` against the fixture server on a background
-        /// thread, and the response callback's `vimcode.ui.refresh()` re-renders
-        /// the view once `Engine::poll_plugin_http` (drained by `driver.tick()`).
-        /// delivers the result.
+        /// `Engine::split_window(SplitDirection::Horizontal, ...)` must place
+        /// the new window as a horizontal (stacked) sibling split of the
+        /// active window, with both windows' own buffer content fully
+        /// visible — neither replaced by a new tab, nor clipped by the
+        /// divider painted between them.
         #[test]
-        fn plugin_view_button_http_get_paints_response_body_via_shell_app() {
-            use std::time::{Duration, Instant};
+        fn horizontal_split_paints_both_windows_content_without_an_overwritten_row() {
+            let dir = std::env::temp_dir().join(format!(
+                "vimcode_test_2009_stacked_split_{}_{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            std::fs::create_dir_all(&dir).expect("create fixture dir");
+            let path_a = dir.join("top_2009.rs");
+            let path_b = dir.join("bottom_2009.rs");
+            std::fs::write(&path_a, "ZQ_TOP_WINDOW_TEXT\n").expect("write top fixture");
+            std::fs::write(&path_b, "ZQ_BOTTOM_WINDOW_TEXT\n").expect("write bottom fixture");
 
-            let base_url = spawn_one_shot_http_fixture("ZQ_HTTP_1632_PROOF_BODY");
-
-            let engine = engine_with_plugin(
-                "http_view_1632",
-                &format!(
-                    r#"
-                    _G.status_text = "idle"
-                    vimcode.ui.register_view("http_demo_1632", {{
-                        title = "HTTP Demo",
-                        render = function()
-                            return {{
-                                fields = {{
-                                    {{ type = "label", id = "status", label = _G.status_text }},
-                                    {{ type = "button", id = "go", label = "Go" }},
-                                }},
-                            }}
-                        end,
-                        on_event = function(_ctx, ev)
-                            if ev.widget_id == "go" then
-                                vimcode.http.request(
-                                    {{ method = "GET", url = "{base_url}/proof" }},
-                                    function(resp)
-                                        _G.status_text = resp.body
-                                            or ("ERR:" .. tostring(resp.error))
-                                        vimcode.ui.refresh("http_demo_1632")
-                                    end
-                                )
-                            end
-                        end,
-                    }})
-                    vimcode.command("ZqOpenHttpView", function(_)
-                        vimcode.ui.open_view("http_demo_1632")
-                    end)
-                    "#
-                ),
-            );
-            let mut h = harness_no_sidebar(engine);
-            let driver = &mut h.driver;
-
-            driver.type_char(':');
-            for c in "ZqOpenHttpView".chars() {
-                driver.type_char(c);
-            }
-            driver.press_named(quadraui::NamedKey::Enter);
-            driver.render();
-
-            let before = driver.screen();
-            assert!(
-                before.contains("Go") && before.contains("idle"),
-                "the view must paint its button and initial label before \
-                 the request fires; screen:\n{before}"
-            );
-
-            // The button is the only focusable field — Enter activates it,
-            // dispatching `ButtonClicked` to the Lua `on_event` handler,
-            // which fires the real HTTP request.
-            driver.press_named(quadraui::NamedKey::Enter);
-            driver.render();
-
-            let deadline = Instant::now() + Duration::from_secs(10);
-            let mut screen = driver.screen();
-            while !screen.contains("ZQ_HTTP_1632_PROOF_BODY") && Instant::now() < deadline {
-                driver.tick();
-                std::thread::sleep(Duration::from_millis(10));
-                screen = driver.screen();
-            }
-            assert!(
-                screen.contains("ZQ_HTTP_1632_PROOF_BODY"),
-                "the fixture server's response body must be painted into \
-                 the view within 10s of the button click; screen:\n{screen}"
-            );
-        }
-
-        /// `vimcode.ui.open_view(name, { location = "vsplit" })` must place
-        /// the view as a sibling window split of the active window, not as
-        /// a new tab: the original buffer's own text and the view's own
-        /// painted label must both be visible on screen at once, and the
-        /// tab bar must still show exactly one tab.
-        #[test]
-        fn open_view_vsplit_places_view_as_sibling_split_not_new_tab_via_shell_app() {
-            let mut engine = engine_with_plugin(
-                "open_view_vsplit_2009",
-                r#"
-                vimcode.ui.register_view("split_demo_2009", {
-                    title = "Split Demo",
-                    render = function()
-                        return {
-                            fields = {
-                                { type = "label", id = "lbl", label = "ZQ_SPLIT_VIEW_LABEL" },
-                            },
-                        }
-                    end,
-                })
-                vimcode.command("ZqOpenSplitView", function(_)
-                    vimcode.ui.open_view("split_demo_2009", { location = "vsplit" })
-                end)
-                "#,
-            );
-            engine.buffer_mut().insert(0, "ZQ_ORIGINAL_FILE_TEXT\n");
+            let mut engine = plain_engine();
+            engine.settings.lsp_enabled = false;
             engine.settings.breadcrumbs = false; // one-row tab bar, simplest geometry
-            let active_group = engine.active_group;
+            engine.settings.splitbelow = true; // the new window lands below, not above
+            engine.new_tab(Some(&path_a));
+            engine.split_window(SplitDirection::Horizontal, Some(&path_b));
+
             let mut h = harness_no_sidebar(engine);
             let driver = &mut h.driver;
-
-            driver.type_char(':');
-            for c in "ZqOpenSplitView".chars() {
-                driver.type_char(c);
-            }
-            driver.press_named(quadraui::NamedKey::Enter);
-            driver.render();
-            driver.mouse_up(1.0, 1.0); // settle the layout, as Ctrl-W v's own test does
-
-            let screen = driver.screen();
-            // Two tabs would only ever paint *one* tab's content at a
-            // time (the active one); both markers visible together is
-            // only possible if the view shares the window group as a
-            // split, not a swapped-in tab.
-            assert!(
-                screen.contains("ZQ_ORIGINAL_FILE_TEXT") && screen.contains("ZQ_SPLIT_VIEW_LABEL"),
-                "a vsplit-placed view must paint alongside the original \
-                 window's own buffer text, not replace it with a new tab; \
-                 screen:\n{screen}"
-            );
-
-            // Locate the tab bar via its own layout-registered bounds
-            // (`active_group_tab_bar_row`), not by assuming it's the
-            // screen's first row or by content: the view window becomes
-            // the active window, so the tab label itself reflects the
-            // view's title, not the original buffer's "[No Name]". Each
-            // open tab paints its own close button ('×'), so counting them
-            // directly rules out a second tab having opened alongside the
-            // split.
-            let tab_bar_row = super::tab_bar::active_group_tab_bar_row(&h, active_group);
-            assert_eq!(
-                tab_bar_row.matches('×').count(),
-                1,
-                "a vsplit-placed view must share the active window's tab, \
-                 not open a second tab; tab bar row:\n{tab_bar_row}"
-            );
-
-            let content_row = screen
-                .lines()
-                .find(|line| {
-                    line.contains("ZQ_ORIGINAL_FILE_TEXT") && line.contains("ZQ_SPLIT_VIEW_LABEL")
-                })
-                .unwrap_or_else(|| {
-                    panic!("expected a row with both panes' content painted; screen:\n{screen}")
-                });
-            // `splitright` defaults to false, so the new (view) window
-            // lands first/left of the original window — don't assume
-            // which marker comes first in the row.
-            let original_at = content_row.find("ZQ_ORIGINAL_FILE_TEXT").unwrap();
-            let view_at = content_row.find("ZQ_SPLIT_VIEW_LABEL").unwrap();
-            let (first_end, second_start) = if original_at < view_at {
-                (original_at + "ZQ_ORIGINAL_FILE_TEXT".len(), view_at)
-            } else {
-                (view_at + "ZQ_SPLIT_VIEW_LABEL".len(), original_at)
-            };
-            let between = &content_row[first_end..second_start];
-            assert_eq!(
-                between.matches('\u{2502}').count(),
-                1,
-                "a vsplit must reserve exactly one column for the divider \
-                 between the two panes; between-text: {between:?}; \
-                 row:\n{content_row}"
-            );
-        }
-
-        /// `vimcode.ui.open_view(name, { location = "float", anchor = {...}
-        /// })` must paint as an overlay — the original window's own buffer
-        /// text stays on screen alongside the float's own content, unlike
-        /// `tab`/`split`, which replace or share the window. Closing it via
-        /// `vimcode.ui.close_view` must make the painted content disappear
-        /// again on the very next frame.
-        #[test]
-        fn open_view_float_paints_as_an_overlay_and_disappears_on_close_via_shell_app() {
-            let mut engine = engine_with_plugin(
-                "open_view_float_2162",
-                r#"
-                vimcode.ui.register_view("float_demo_2162", {
-                    title = "Float Demo",
-                    render = function()
-                        return {
-                            fields = {
-                                { type = "label", id = "lbl", label = "ZQ_FLOAT_VIEW_LABEL" },
-                            },
-                        }
-                    end,
-                })
-                vimcode.command("ZqOpenFloatView", function(_)
-                    vimcode.ui.open_view("float_demo_2162", {
-                        location = "float",
-                        anchor = { type = "cell", row = 10, col = 0 },
-                    })
-                end)
-                vimcode.command("ZqCloseFloatView", function(_)
-                    vimcode.ui.close_view("float_demo_2162")
-                end)
-                "#,
-            );
-            engine.buffer_mut().insert(0, "ZQ_ORIGINAL_FILE_TEXT\n");
-            let mut h = harness_no_sidebar(engine);
-            let driver = &mut h.driver;
-
-            let before = driver.screen();
-            assert!(
-                !before.contains("ZQ_FLOAT_VIEW_LABEL"),
-                "precondition: the float isn't open yet; screen:\n{before}"
-            );
-
-            driver.type_char(':');
-            for c in "ZqOpenFloatView".chars() {
-                driver.type_char(c);
-            }
-            driver.press_named(quadraui::NamedKey::Enter);
-            driver.render();
-
-            let opened = driver.screen();
-            assert!(
-                opened.contains("ZQ_FLOAT_VIEW_LABEL"),
-                "opening the float must paint its declared-widget content; \
-                 screen:\n{opened}"
-            );
-            assert!(
-                opened.contains("ZQ_ORIGINAL_FILE_TEXT"),
-                "a float must overlay the window, not replace its content \
-                 (unlike a tab/split); screen:\n{opened}"
-            );
-
-            driver.type_char(':');
-            for c in "ZqCloseFloatView".chars() {
-                driver.type_char(c);
-            }
-            driver.press_named(quadraui::NamedKey::Enter);
-            driver.render();
-
-            let closed = driver.screen();
-            assert!(
-                !closed.contains("ZQ_FLOAT_VIEW_LABEL"),
-                "closing the float must stop painting its content on the \
-                 very next frame; screen:\n{closed}"
-            );
-        }
-
-        /// `vimcode.ui.open_view(name, { location = "split" })` must place
-        /// the view as a horizontal (stacked) sibling split of the active
-        /// window rather than a vertical (side-by-side) one or a new tab.
-        ///
-        /// Reproduces a pre-existing, feature-independent rendering bug that
-        /// is not specific to plugin views: `screen.window_dividers` is
-        /// painted unconditionally by `draw_dividers_as_splits` at
-        /// `src/app/paint.rs`'s `EditorOp::Windows` rung, with no
-        /// `Horizontal`-direction filter analogous to
-        /// `painted_group_dividers` (`src/render/frame_editor_band.rs`). A
-        /// stacked window divider's `position` sits exactly on the bottom
-        /// window's own first content row (see
-        /// `WindowLayout::layout_snapped`'s `Horizontal` arm in
-        /// `src/core/window.rs`, and `calculate_window_dividers` in
-        /// `src/core/engine/windows.rs`), so that row's painted text is
-        /// overwritten. Fixing this requires editing `src/render/*` and
-        /// `src/app/paint.rs`, which are out of scope for this change.
-        #[ignore = "reproduces a pre-existing window-divider paint-order bug \
-                    in src/render/frame_editor_band.rs + src/app/paint.rs; \
-                    tracked for a follow-up fix outside this change's scope"]
-        #[test]
-        fn open_view_split_stacks_view_below_active_window_via_shell_app() {
-            let mut engine = engine_with_plugin(
-                "open_view_split_2009",
-                r#"
-                vimcode.ui.register_view("stack_demo_2009", {
-                    title = "Stack Demo",
-                    render = function()
-                        return {
-                            fields = {
-                                { type = "label", id = "lbl", label = "ZQ_STACK_VIEW_LABEL" },
-                            },
-                        }
-                    end,
-                })
-                vimcode.command("ZqOpenStackView", function(_)
-                    vimcode.ui.open_view("stack_demo_2009", { location = "split" })
-                end)
-                "#,
-            );
-            engine.buffer_mut().insert(0, "ZQ_ORIGINAL_FILE_TEXT\n");
-            engine.settings.breadcrumbs = false; // one-row tab bar, simplest geometry
-            let active_group = engine.active_group;
-            let mut h = harness_no_sidebar(engine);
-            let driver = &mut h.driver;
-
-            driver.type_char(':');
-            for c in "ZqOpenStackView".chars() {
-                driver.type_char(c);
-            }
-            driver.press_named(quadraui::NamedKey::Enter);
             driver.render();
             driver.mouse_up(1.0, 1.0); // settle the layout
 
             let screen = driver.screen();
-            // Two tabs would only ever paint *one* tab's content at a
-            // time; both markers visible together is only possible if
-            // the view shares the window group as a split.
             assert!(
-                screen.contains("ZQ_ORIGINAL_FILE_TEXT") && screen.contains("ZQ_STACK_VIEW_LABEL"),
-                "a split-placed view must paint alongside the original \
-                 window's own buffer text, not replace it with a new tab; \
-                 screen:\n{screen}"
+                screen.contains("ZQ_TOP_WINDOW_TEXT") && screen.contains("ZQ_BOTTOM_WINDOW_TEXT"),
+                "a horizontal split must paint both windows' own buffer \
+                 text, not replace one with the other; screen:\n{screen}"
             );
 
-            // Locate the tab bar via its own layout-registered bounds
-            // (`active_group_tab_bar_row`), not by assuming it's the
-            // screen's first row or by content: the view window becomes
-            // the active window, so the tab label itself reflects the
-            // view's title, not the original buffer's "[No Name]". Each
-            // open tab paints its own close button ('×'), so counting them
-            // directly rules out a second tab having opened alongside the
-            // split.
-            let tab_bar_row = super::tab_bar::active_group_tab_bar_row(&h, active_group);
-            assert_eq!(
-                tab_bar_row.matches('×').count(),
-                1,
-                "a split-placed view must share the active window's tab, \
-                 not open a second tab; tab bar row:\n{tab_bar_row}"
-            );
-
-            // A horizontal (stacked) split means the two panes occupy
+            // A horizontal (stacked) split means the two windows occupy
             // disjoint rows, unlike a vsplit where both markers share a
             // row — so no single row may contain both markers.
-            let original_row = screen
+            let top_row = screen
                 .lines()
                 .enumerate()
-                .find(|(_, line)| line.contains("ZQ_ORIGINAL_FILE_TEXT"))
+                .find(|(_, line)| line.contains("ZQ_TOP_WINDOW_TEXT"))
                 .unwrap_or_else(|| {
-                    panic!("expected a row painting \"ZQ_ORIGINAL_FILE_TEXT\"; screen:\n{screen}")
+                    panic!("expected a row painting \"ZQ_TOP_WINDOW_TEXT\"; screen:\n{screen}")
                 });
-            let view_row = screen
+            let bottom_row = screen
                 .lines()
                 .enumerate()
-                .find(|(_, line)| line.contains("ZQ_STACK_VIEW_LABEL"))
+                .find(|(_, line)| line.contains("ZQ_BOTTOM_WINDOW_TEXT"))
                 .unwrap_or_else(|| {
-                    panic!("expected a row painting \"ZQ_STACK_VIEW_LABEL\"; screen:\n{screen}")
+                    panic!("expected a row painting \"ZQ_BOTTOM_WINDOW_TEXT\"; screen:\n{screen}")
                 });
             assert_ne!(
-                original_row.0, view_row.0,
-                "'location = \"split\"' must stack the panes on separate \
-                 rows (horizontal split), not place them side by side on \
-                 the same row; screen:\n{screen}"
+                top_row.0, bottom_row.0,
+                "a horizontal split must stack the panes on separate rows, \
+                 not place them side by side on the same row; screen:\n{screen}"
+            );
+            assert!(
+                top_row.0 < bottom_row.0,
+                "the window opened via `split_window` must land below the \
+                 original window; screen:\n{screen}"
             );
 
-            // The horizontal divider between the two stacked panes paints
-            // a row of '─' strictly between their two content rows; a
-            // vsplit or a missing split would not produce one there.
-            let (top_row, bottom_row) = if original_row.0 < view_row.0 {
-                (original_row.0, view_row.0)
-            } else {
-                (view_row.0, original_row.0)
-            };
+            // The horizontal divider between the two stacked panes paints a
+            // row of '─' strictly between their two content rows; a missing
+            // split would not produce one there.
             let lines: Vec<&str> = screen.lines().collect();
             assert!(
-                lines[(top_row + 1)..bottom_row]
+                lines[(top_row.0 + 1)..bottom_row.0]
                     .iter()
                     .any(|line| line.contains('\u{2500}')),
-                "'location = \"split\"' must paint a horizontal divider \
-                 row between the two stacked panes' content rows ({top_row} \
-                 and {bottom_row}); screen:\n{screen}"
-            );
-        }
-
-        /// `vimcode.ui.open_view(name, { location = "vsplit", side = "right"
-        /// })` must pin the view window on the right, overriding
-        /// `splitbelow`/`splitright`'s own default placement (which would
-        /// otherwise put it on the left — see the sibling vsplit test's
-        /// comment). This is the one assertion that distinguishes `side`
-        /// from the default path.
-        #[test]
-        fn open_view_vsplit_side_right_overrides_default_placement_via_shell_app() {
-            let mut engine = engine_with_plugin(
-                "open_view_vsplit_side_2009",
-                r#"
-                vimcode.ui.register_view("side_demo_2009", {
-                    title = "Side Demo",
-                    render = function()
-                        return {
-                            fields = {
-                                { type = "label", id = "lbl", label = "ZQ_SIDE_VIEW_LABEL" },
-                            },
-                        }
-                    end,
-                })
-                vimcode.command("ZqOpenSideView", function(_)
-                    vimcode.ui.open_view("side_demo_2009", { location = "vsplit", side = "right" })
-                end)
-                "#,
-            );
-            engine.buffer_mut().insert(0, "ZQ_ORIGINAL_FILE_TEXT\n");
-            // `splitright` stays at its default `false`; `side = "right"`
-            // must still land the view window on the right.
-            assert!(!engine.settings.splitright);
-            let mut h = harness_no_sidebar(engine);
-            let driver = &mut h.driver;
-
-            driver.type_char(':');
-            for c in "ZqOpenSideView".chars() {
-                driver.type_char(c);
-            }
-            driver.press_named(quadraui::NamedKey::Enter);
-            driver.render();
-            driver.mouse_up(1.0, 1.0); // settle the layout, as Ctrl-W v's own test does
-
-            let screen = driver.screen();
-            let content_row = screen
-                .lines()
-                .find(|line| {
-                    line.contains("ZQ_ORIGINAL_FILE_TEXT") && line.contains("ZQ_SIDE_VIEW_LABEL")
-                })
-                .unwrap_or_else(|| {
-                    panic!("expected a row with both panes' content painted; screen:\n{screen}")
-                });
-            let original_at = content_row.find("ZQ_ORIGINAL_FILE_TEXT").unwrap();
-            let view_at = content_row.find("ZQ_SIDE_VIEW_LABEL").unwrap();
-            assert!(
-                original_at < view_at,
-                "'side = \"right\"' must place the view window to the \
-                 right of the original window regardless of 'splitright''s \
-                 own default; row:\n{content_row}"
+                "a horizontal split must paint a divider row between the \
+                 two stacked panes' content rows ({} and {}); screen:\n{screen}",
+                top_row.0,
+                bottom_row.0
             );
         }
 
@@ -20452,71 +20025,6 @@ mod tests {
             );
         }
 
-        /// A `vimcode.command(name, fn, { context_menu = view_name })`
-        /// registration appears in the right-click context menu for a row
-        /// in that `vimcode.ui.register_view` view's body, and selecting it
-        /// there runs the Lua callback through
-        /// `Engine::open_plugin_view_context_menu` /
-        /// `Engine::execute_command` — the same dispatch chain the
-        /// command palette and menu bar (above) use.
-        #[test]
-        fn plugin_registered_command_appears_in_and_runs_from_a_view_row_context_menu_via_shell_app(
-        ) {
-            let view_name = "zq_ctx_view_2103";
-            let mut engine = engine_with_plugin(
-                "ctx_menu_command_2103",
-                r#"
-                vimcode.ui.register_view("zq_ctx_view_2103", {
-                    render = function()
-                        return {
-                            kind = "list",
-                            items = {
-                                { id = "r1", text = "ZQ Row One" },
-                            },
-                        }
-                    end,
-                })
-                vimcode.command("ZqCtxMenuCmd2103", function(_)
-                    vimcode.message("ZQ_CTXMENU_RAN")
-                end, { title = "Do ZQ Thing", context_menu = "zq_ctx_view_2103" })
-                "#,
-            );
-            crate::render::apply_activity_panel_switch(&mut engine, &format!("ext:{view_name}"));
-            let mut h = harness(engine);
-            let driver = &mut h.driver;
-
-            let (rx, ry) = driver
-                .find("ZQ Row One")
-                .expect("the registered view's list body must paint its row");
-            assert!(
-                !driver.screen_has("Do ZQ Thing"),
-                "precondition: no context menu is open yet; screen:\n{}",
-                driver.screen()
-            );
-            driver.right_click(rx, ry);
-            let (ix, iy) = driver.find("Do ZQ Thing").unwrap_or_else(|| {
-                panic!(
-                    "right-clicking the view's row must open a context menu \
-                     offering the command registered with \
-                     `context_menu = \"{view_name}\"`, labelled by its \
-                     `title`; screen:\n{}",
-                    driver.screen()
-                )
-            });
-            driver.click(ix, iy);
-
-            let screen = driver.screen();
-            assert!(
-                !screen.contains("Do ZQ Thing"),
-                "selecting the item must close the context menu; screen:\n{screen}"
-            );
-            assert!(
-                screen.contains("ZQ_CTXMENU_RAN"),
-                "selecting the extension-contributed context-menu item \
-                 must run its registered Lua callback; screen:\n{screen}"
-            );
-        }
-
         // ─────────────────────────────────────────────────────────────────
         // `vimcode.ui.open` (v3) lifecycle, focus and keymap-layering —
         // through the real `:`-command dispatch path and asserted on
@@ -20668,18 +20176,15 @@ mod tests {
             );
         }
 
-        /// A `{placement = "float", focusable = true}` v3 view takes the
-        /// keyboard exactly like a `vimcode.ui.open_view(..., {location =
-        /// "float", focusable = true})` view does: typed keys are
-        /// swallowed rather than reaching the editor, and `Escape`
-        /// dismisses the topmost float regardless, after which keys reach
-        /// the editor again — the same contract
+        /// A `{placement = "float", focusable = true}` view takes the
+        /// keyboard: typed keys are swallowed rather than reaching the
+        /// editor, and `Escape` dismisses the topmost float regardless,
+        /// after which keys reach the editor again — the same contract
         /// `escape_closes_the_topmost_open_plugin_view_float_via_shell_app`
-        /// proves for the v2 API, exercised here through the real
-        /// `:OpenFloat` command instead of pushing engine/`ModalStack`
-        /// state directly.
+        /// proves by pushing engine/`ModalStack` state directly, exercised
+        /// here through the real `:OpenFloat` command instead.
         #[test]
-        fn focusable_v3_float_swallows_keys_until_escape_dismisses_it_via_shell_app() {
+        fn focusable_float_swallows_keys_until_escape_dismisses_it_via_shell_app() {
             let engine = engine_with_plugin(
                 "v3_focus_float_shell_app",
                 r#"
@@ -20717,17 +20222,15 @@ mod tests {
             let screen = driver.screen();
             assert!(
                 !screen.contains("ZQ_FOCUSABLE_FLOAT_2222"),
-                "a focusable v3 float must swallow keys the same way a \
-                 `vimcode.ui.open_view` focusable float does, keeping them \
-                 from reaching the editor; screen:\n{screen}"
+                "a focusable float must swallow keys, keeping them from \
+                 reaching the editor; screen:\n{screen}"
             );
 
             driver.press_named(quadraui::NamedKey::Escape);
 
             assert!(
                 h.engine.borrow().plugin_views_float.is_empty(),
-                "Escape must dismiss the topmost v3 float exactly like a \
-                 `vimcode.ui.open_view` float"
+                "Escape must dismiss the topmost open float"
             );
 
             driver.type_char('i');
@@ -20737,246 +20240,8 @@ mod tests {
             let screen = driver.screen();
             assert!(
                 screen.contains("ZQ_AFTER_ESCAPE_2222"),
-                "once the v3 float is dismissed by Escape, keys must \
+                "once the float is dismissed by Escape, keys must \
                  reach the editor again; screen:\n{screen}"
-            );
-        }
-    }
-
-    // ─────────────────────────────────────────────────────────────────────────
-    // A `buttons`/`toggles` row's keyboard sub-focus. `Left`/`Right`
-    // move within the row, skipping disabled items; `Enter`/`Space` activates
-    // whichever item is sub-focused rather than always the row's first one.
-    // ─────────────────────────────────────────────────────────────────────────
-    mod issue_2146_plugin_ui_row_sub_focus {
-        use super::*;
-
-        /// An engine with one Lua plugin loaded from a temp dir, named so
-        /// concurrent runs cannot collide — mirrors `live_plugin_api`'s own
-        /// identically-shaped helper above.
-        fn engine_with_plugin(unique: &str, code: &str) -> crate::core::Engine {
-            let dir = std::env::temp_dir().join(format!(
-                "vc_app_on_tui_2146_row_focus_{unique}_{}",
-                std::process::id()
-            ));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join(format!("{unique}.lua")), code).unwrap();
-            let mut engine = plain_engine();
-            let mut mgr =
-                crate::core::plugin::PluginManager::new().expect("PluginManager::new must succeed");
-            mgr.load_plugins_dir(&dir, &[]);
-            assert!(
-                mgr.plugins[0].error.is_none(),
-                "plugin must load cleanly: {:?}",
-                mgr.plugins[0].error
-            );
-            engine.set_plugin_manager(mgr);
-            let _ = std::fs::remove_dir_all(&dir);
-            engine
-        }
-
-        /// A `buttons` row of two enabled buttons: `Right` moves the
-        /// sub-focus from the first (`Cancel`) to the second (`Connect`) —
-        /// painted as that button's own label getting wrapped in `‹…›` —
-        /// and `Enter` then activates `Connect`, not `Cancel`.
-        #[test]
-        fn right_then_enter_on_a_buttons_row_activates_the_second_button_via_shell_app() {
-            let engine = engine_with_plugin(
-                "rowfocus_buttons",
-                r#"
-                _G.clicked = "none"
-                vimcode.ui.register_view("rowfocus_buttons_2146", {
-                    title = "Row Focus Buttons",
-                    render = function()
-                        return {
-                            fields = {
-                                { type = "label", id = "status", label = "clicked:" .. _G.clicked },
-                                { type = "buttons", id = "actions", buttons = {
-                                    { id = "cancel", label = "Cancel" },
-                                    { id = "connect", label = "Connect" },
-                                } },
-                            },
-                        }
-                    end,
-                    on_event = function(_ctx, ev)
-                        if ev.kind == "ButtonClicked" then
-                            _G.clicked = ev.widget_id
-                            vimcode.ui.refresh("rowfocus_buttons_2146")
-                        end
-                    end,
-                })
-                vimcode.command("ZqOpenRowFocusButtons", function(_)
-                    vimcode.ui.open_view("rowfocus_buttons_2146")
-                end)
-                "#,
-            );
-            let mut h = harness_no_sidebar(engine);
-            let driver = &mut h.driver;
-
-            driver.type_char(':');
-            for c in "ZqOpenRowFocusButtons".chars() {
-                driver.type_char(c);
-            }
-            driver.press_named(quadraui::NamedKey::Enter);
-            driver.render();
-
-            let before = driver.screen();
-            assert!(
-                before.contains("‹Cancel›")
-                    && before.contains("Connect")
-                    && !before.contains("‹Connect›"),
-                "opening the view must seed the row's sub-focus on its \
-                 first button, painted as a `‹…›`-wrapped label; screen:\n{before}"
-            );
-
-            driver.press_named(quadraui::NamedKey::Right);
-            driver.render();
-            let mid = driver.screen();
-            assert!(
-                mid.contains("‹Connect›") && mid.contains("Cancel") && !mid.contains("‹Cancel›"),
-                "Right must move the row's sub-focus to the second button, \
-                 and off the first; screen:\n{mid}"
-            );
-
-            driver.press_named(quadraui::NamedKey::Enter);
-            driver.render();
-            let after = driver.screen();
-            assert!(
-                after.contains("clicked:connect"),
-                "Enter must activate the sub-focused button (`connect`), \
-                 not the row's first (`cancel`); screen:\n{after}"
-            );
-        }
-
-        /// A `buttons` row whose first button is `disabled = true` seeds
-        /// sub-focus on the first *enabled* one instead — `Enter` with no
-        /// `Right` at all must still activate it, not silently no-op the
-        /// way it would if sub-focus stayed on the disabled item.
-        #[test]
-        fn a_disabled_first_button_seeds_sub_focus_on_the_first_enabled_one_via_shell_app() {
-            let engine = engine_with_plugin(
-                "rowfocus_buttons_disabled",
-                r#"
-                _G.clicked = "none"
-                vimcode.ui.register_view("rowfocus_buttons_disabled_2146", {
-                    title = "Row Focus Buttons Disabled",
-                    render = function()
-                        return {
-                            fields = {
-                                { type = "label", id = "status", label = "clicked:" .. _G.clicked },
-                                { type = "buttons", id = "actions", buttons = {
-                                    { id = "cancel", label = "Cancel", disabled = true },
-                                    { id = "connect", label = "Connect" },
-                                } },
-                            },
-                        }
-                    end,
-                    on_event = function(_ctx, ev)
-                        if ev.kind == "ButtonClicked" then
-                            _G.clicked = ev.widget_id
-                            vimcode.ui.refresh("rowfocus_buttons_disabled_2146")
-                        end
-                    end,
-                })
-                vimcode.command("ZqOpenRowFocusButtonsDisabled", function(_)
-                    vimcode.ui.open_view("rowfocus_buttons_disabled_2146")
-                end)
-                "#,
-            );
-            let mut h = harness_no_sidebar(engine);
-            let driver = &mut h.driver;
-
-            driver.type_char(':');
-            for c in "ZqOpenRowFocusButtonsDisabled".chars() {
-                driver.type_char(c);
-            }
-            driver.press_named(quadraui::NamedKey::Enter);
-            driver.render();
-
-            let before = driver.screen();
-            assert!(
-                before.contains("‹Connect›") && !before.contains("‹Cancel›"),
-                "a disabled first button must not take the row's initial \
-                 sub-focus; screen:\n{before}"
-            );
-
-            driver.press_named(quadraui::NamedKey::Enter);
-            driver.render();
-            let after = driver.screen();
-            assert!(
-                after.contains("clicked:connect"),
-                "Enter, with no Right at all, must activate the first \
-                 *enabled* button; screen:\n{after}"
-            );
-        }
-
-        /// A `toggles` row: `Right` moves the sub-focus to the second entry
-        /// and `Space` toggles it, not the first.
-        #[test]
-        fn right_then_space_on_a_toggles_row_toggles_the_second_entry_via_shell_app() {
-            let engine = engine_with_plugin(
-                "rowfocus_toggles",
-                r#"
-                _G.toggled = "none"
-                vimcode.ui.register_view("rowfocus_toggles_2146", {
-                    title = "Row Focus Toggles",
-                    render = function()
-                        return {
-                            fields = {
-                                { type = "label", id = "status", label = "toggled:" .. _G.toggled },
-                                { type = "toggles", id = "opts", toggles = {
-                                    { id = "verbose", label = "Verbose", value = false },
-                                    { id = "strict", label = "Strict", value = false },
-                                } },
-                            },
-                        }
-                    end,
-                    on_event = function(_ctx, ev)
-                        if ev.kind == "ToggleChanged" then
-                            _G.toggled = ev.widget_id
-                            vimcode.ui.refresh("rowfocus_toggles_2146")
-                        end
-                    end,
-                })
-                vimcode.command("ZqOpenRowFocusToggles", function(_)
-                    vimcode.ui.open_view("rowfocus_toggles_2146")
-                end)
-                "#,
-            );
-            let mut h = harness_no_sidebar(engine);
-            let driver = &mut h.driver;
-
-            driver.type_char(':');
-            for c in "ZqOpenRowFocusToggles".chars() {
-                driver.type_char(c);
-            }
-            driver.press_named(quadraui::NamedKey::Enter);
-            driver.render();
-
-            let before = driver.screen();
-            assert!(
-                before.contains("‹Verbose›") && !before.contains("‹Strict›"),
-                "opening the view must seed the toggles row's sub-focus on \
-                 its first entry; screen:\n{before}"
-            );
-
-            driver.press_named(quadraui::NamedKey::Right);
-            driver.render();
-            let mid = driver.screen();
-            assert!(
-                mid.contains("‹Strict›") && !mid.contains("‹Verbose›"),
-                "Right must move the toggles row's sub-focus to the second \
-                 entry; screen:\n{mid}"
-            );
-
-            driver.type_char(' ');
-            driver.render();
-            let after = driver.screen();
-            assert!(
-                after.contains("toggled:strict"),
-                "Space must toggle the sub-focused entry (`strict`), not \
-                 the row's first (`verbose`); screen:\n{after}"
             );
         }
     }
@@ -22213,159 +21478,6 @@ mod tests {
                     .is_installed(&available_name),
                 "#1739: the extension must still be marked installed"
             );
-        }
-    }
-
-    /// Extensions panel "Provides" listing: selecting an installed
-    /// extension and pressing Enter must paint its commands, keymaps,
-    /// panels and views — not just set engine-internal buffer state. Drives
-    /// the real key-dispatch path (`driver.dispatch` → `App::handle_dispatch`
-    /// → `route_focus_key`/`dispatch_sidebar_panel_key` →
-    /// `Engine::dispatch_ext_sidebar_key_unified` →
-    /// `Engine::ext_open_selected_readme`) and asserts on `driver.screen()`.
-    mod issue_2142_ext_provides_on_readme_key {
-        use super::*;
-        use crate::core::engine::sidebar::PANEL_EXTENSIONS;
-        use crate::core::extensions::ExtensionManifest;
-
-        /// A Lua fixture mirroring sql-tool's real registrations: a
-        /// palette command with a title/category, a leader keymap with a
-        /// desc, an activity-bar panel, and a tab-only view (`sidebar =
-        /// false`, so it shows up under Views and not duplicated into
-        /// Panels).
-        const FIXTURE_LUA: &str = r#"
-            vimcode.command("SqlNewConnection", function(_) end, {
-                title = "New Connection",
-                category = "SQL",
-            })
-            vimcode.keymap.set("n", "<leader>r", function(_) end, {
-                desc = "Run query",
-            })
-            vimcode.panel.register("sql", {
-                title = "SQL",
-                sections = {"Connections"},
-            })
-            vimcode.ui.register_view("sql_conn", {
-                title = "SQL Connection",
-                sidebar = false,
-                render = function() return { fields = {} } end,
-            })
-        "#;
-
-        /// Build an engine with one *installed* extension — real
-        /// `manifest.toml` + `README.md` + Lua script on disk under an
-        /// isolated `$HOME`, loaded for real through `Engine::plugin_init`
-        /// (not a shortcut) — with the Extensions sidebar focused and its
-        /// one INSTALLED row selected.
-        fn harness_with_one_installed_extension(
-            unique: &str,
-        ) -> (
-            crate::harness::ConformanceHarness<
-                quadraui::tui::testing::TuiDriver<impl quadraui::AppLogic>,
-            >,
-            crate::core::paths::TestHomeGuard,
-        ) {
-            let home = std::env::temp_dir().join(format!(
-                "vimcode_test_2142_ext_provides_{unique}_{}_{:?}",
-                std::process::id(),
-                std::thread::current().id()
-            ));
-            let _ = std::fs::remove_dir_all(&home);
-            std::fs::create_dir_all(&home).unwrap();
-            let guard = crate::core::paths::set_test_home(&home);
-
-            let ext_dir = home
-                .join(".config")
-                .join("vimcode")
-                .join("extensions")
-                .join("sql-tool");
-            std::fs::create_dir_all(&ext_dir).unwrap();
-            std::fs::write(
-                ext_dir.join("manifest.toml"),
-                "name = \"sql-tool\"\ndisplay_name = \"SQL Tool\"\n",
-            )
-            .unwrap();
-            std::fs::write(
-                ext_dir.join("README.md"),
-                "# SQL Tool\n\nA database connection tool.",
-            )
-            .unwrap();
-            std::fs::write(ext_dir.join("sql_tool.lua"), FIXTURE_LUA).unwrap();
-
-            let mut engine = plain_engine();
-            // See `harness_with_one_available_extension`'s identical guard
-            // above: without this, `plain_engine()`'s own startup fires a
-            // real background fetch against the default public registry
-            // that can land mid-test and clobber this fixture's
-            // single-entry list.
-            engine.settings.extension_registries = Vec::new();
-            // A visible, non-whitespace leader so the expanded `<leader>r`
-            // lhs is legible on screen (the default leader is a literal
-            // space, which `<leader>r` would otherwise expand to " r").
-            engine.settings.leader = ',';
-            engine.extension_state.mark_installed("sql-tool");
-            engine.ext_registry = Some(vec![ExtensionManifest {
-                name: "sql-tool".to_string(),
-                display_name: "SQL Tool".to_string(),
-                ..Default::default()
-            }]);
-            // Loads `sql_tool.lua` for real through the same
-            // extensions-directory loop `plugin_init` runs at startup,
-            // populating `ext_plugin_names` exactly as a real install
-            // would.
-            engine.plugin_init();
-
-            engine.focus_sidebar_panel(PANEL_EXTENSIONS);
-            engine.ext_sidebar.borrow_mut().sidebar.active_section = Some(0);
-            engine
-                .ext_sidebar
-                .borrow_mut()
-                .sidebar
-                .tree_mut(0)
-                .unwrap()
-                .selected_path = Some(vec![0]);
-
-            let h = harness(engine);
-            (h, guard)
-        }
-
-        /// Pressing Enter on the installed row must paint the extension's
-        /// commands (with palette title/category), its leader keymap, its
-        /// panel and its tab-only view, plus its README — the issue's own
-        /// acceptance scenario, driven end-to-end through real key dispatch
-        /// rather than a direct engine-method call.
-        #[test]
-        fn enter_on_installed_row_paints_its_provides_section_and_readme() {
-            let (mut h, _home_guard) = harness_with_one_installed_extension("enter");
-            let driver = &mut h.driver;
-
-            driver.render();
-            let before = driver.screen();
-            assert!(
-                before.contains("INSTALLED") && before.contains("SQL Tool"),
-                "precondition: the Extensions sidebar must list the \
-                 installed extension; screen:\n{before}"
-            );
-
-            driver.press_named(quadraui::NamedKey::Enter);
-            driver.render();
-            let after = driver.screen();
-
-            for expected in [
-                "SQL: New Connection",      // command, with palette title/category
-                ",r",                       // leader keymap, lhs expanded
-                "Run query",                // keymap desc
-                "SQL",                      // panel title
-                "SQL Connection",           // tab-only view title
-                "database connection tool", // original README body
-            ] {
-                assert!(
-                    after.contains(expected),
-                    "#2142: pressing Enter on the installed row must paint \
-                     {expected:?} via the real key-dispatch path; \
-                     screen:\n{after}"
-                );
-            }
         }
     }
 

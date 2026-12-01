@@ -169,40 +169,6 @@ impl App {
         if self.route_and_apply_editor_hover_popup(backend, x, y) {
             return;
         }
-        // ── Editor-tab-hosted plugin view double-click ─────────────────
-        //
-        // Mirrors `handle_mouse_click_msg`'s tab-hosted press routing: a
-        // body-kind view's `List`/`Table` row activates (`ItemActivated`)
-        // rather than just selecting, and a field-stack `Form` falls back
-        // to `render::handle_plugin_view_tab_ui_event` exactly as the press
-        // handler does (that function's own `DoubleClick` arm probes it as
-        // a `MouseDown` for `ScrolledForm`).
-        if let Some((name, rect)) = self.plugin_view_tab_hit(x, y) {
-            let mut engine = self.engine.borrow_mut();
-            engine.clear_sidebar_focus();
-            let event = quadraui::UiEvent::DoubleClick {
-                widget: None,
-                button: quadraui::MouseButton::Left,
-                position: quadraui::Point::new(x as f32, y as f32),
-            };
-            let backend_rc = self.backend.clone();
-            let mut b = backend_rc.borrow_mut();
-            let consumed = render::route_plugin_view_body_event(
-                &mut engine,
-                &name,
-                PluginViewHost::Tab,
-                &event,
-                rect,
-                &mut **b,
-            );
-            drop(b);
-            if consumed.is_none() {
-                render::handle_plugin_view_tab_ui_event(&mut engine, &name, &event, rect);
-            }
-            drop(engine);
-            self.draw_needed.set(true);
-            return;
-        }
         let mut engine = self.engine.borrow_mut();
         if engine.picker_open {
             let in_tree_mode = engine.picker_source
@@ -310,47 +276,6 @@ impl App {
             self.draw_needed.set(true);
             return;
         }
-        // ── Editor-tab-hosted plugin view scroll ───────────────────────
-        //
-        // Mirrors the press/double-click tab routing in
-        // `handle_mouse_click_msg`/`handle_mouse_double_click_msg`: a wheel
-        // notch over a body-kind view's window scrolls its own content
-        // instead of falling through to the generic per-window viewport
-        // scroll below, and a field-stack `Form` falls back to
-        // `render::handle_plugin_view_tab_ui_event` the same way those two
-        // handlers do. `delta_y` is negated back to quadraui's polarity —
-        // see this function's own doc comment — since `route_plugin_view_
-        // body_event`'s `Scroll` arm (shared with the sidebar's already-
-        // quadraui-polarity `UiEvent`s) expects it.
-        if delta_y.abs() > 0.01 {
-            if let Some((px, py)) = self.last_editor_pointer.get() {
-                if let Some((name, rect)) = self.plugin_view_tab_hit(px, py) {
-                    engine.clear_sidebar_focus();
-                    let event = quadraui::UiEvent::Scroll {
-                        widget: None,
-                        position: quadraui::Point::new(px as f32, py as f32),
-                        delta: quadraui::ScrollDelta::new(delta_x as f32, -(delta_y as f32)),
-                    };
-                    let backend_rc = self.backend.clone();
-                    let mut b = backend_rc.borrow_mut();
-                    let consumed = render::route_plugin_view_body_event(
-                        &mut engine,
-                        &name,
-                        PluginViewHost::Tab,
-                        &event,
-                        rect,
-                        &mut **b,
-                    );
-                    drop(b);
-                    if consumed.is_none() {
-                        render::handle_plugin_view_tab_ui_event(&mut engine, &name, &event, rect);
-                    }
-                    drop(engine);
-                    self.draw_needed.set(true);
-                    return;
-                }
-            }
-        }
         // Route scroll through dispatch_scroll using cached scroll surfaces.
         if let Some((px, py)) = self.last_editor_pointer.get() {
             let surfaces = engine.scroll_surfaces.borrow();
@@ -391,12 +316,6 @@ impl App {
                             // down (toward live).  Policy + forwarding
                             // live in Engine::handle_terminal_scroll.
                             engine.handle_terminal_scroll(delta.y);
-                            drop(engine);
-                            self.draw_needed.set(true);
-                            return;
-                        }
-                        "plugin_dock" => {
-                            engine.handle_plugin_view_dock_scroll(delta.y);
                             drop(engine);
                             self.draw_needed.set(true);
                             return;
@@ -641,7 +560,7 @@ impl App {
 
         // ── Shared plugin-view float keyboard rung ──────────────────────────
         //
-        // `vimcode.ui.open_view(name, {location = "float"})` overlays sit on
+        // `vimcode.ui.open(tree, {placement = "float"})` overlays sit on
         // the same `quadraui::ModalStack` as every other modal surface, but
         // — unlike a dialog — a float only owns the keyboard while
         // `focusable: true` was declared for it: `ModalStack::top_focusable`
@@ -686,10 +605,10 @@ impl App {
             .top_focusable()
             .is_some_and(|e| render::plugin_view_float_name_from_widget_id(&e.id).is_some());
         if focusable_float_open {
-            // No per-field key routing exists for this host yet
-            // (`PluginViewHost::Float`'s doc) — swallow every other key so
-            // it can't leak through to the editor/base layer while a
-            // focusable float holds focus.
+            // No key routing exists for a float-hosted widget beyond the
+            // `Escape` handled above — swallow every other key so it can't
+            // leak through to the editor/base layer while a focusable
+            // float holds focus.
             self.draw_needed.set(true);
             return;
         }

@@ -807,7 +807,7 @@ impl App {
 
         // ── Plugin-view float click rung ───────────────────────────────────
         //
-        // `vimcode.ui.open_view(name, {location = "float"})` overlays are
+        // `vimcode.ui.open(tree, {placement = "float"})` overlays are
         // registered on the same `quadraui::ModalStack` every other modal
         // surface shares, keyed by name rather than a single engine-state
         // flag since any number may be open at once
@@ -824,29 +824,12 @@ impl App {
             };
             match route {
                 render::PluginViewFloatRoute::Hit { name, bounds } => {
-                    let mut engine = self.engine.borrow_mut();
-                    let event = quadraui::UiEvent::MouseDown {
-                        widget: None,
-                        button: quadraui::MouseButton::Left,
-                        position: quadraui::Point::new(x as f32, y as f32),
-                        modifiers: quadraui::Modifiers::default(),
-                    };
-                    let backend_rc = self.backend.clone();
-                    let mut b = backend_rc.borrow_mut();
-                    // `None` means `name` is the field-stack `Form` default
-                    // rather than a body-kind view — no per-field click
-                    // routing exists for this host yet (`PluginViewHost::
-                    // Float`'s doc), so the click is simply swallowed below.
-                    render::route_plugin_view_body_event(
-                        &mut engine,
-                        &name,
-                        PluginViewHost::Float,
-                        &event,
-                        bounds,
-                        &mut **b,
-                    );
-                    drop(b);
-                    drop(engine);
+                    // A `vimcode.ui.open` float widget has no click routing
+                    // of its own (only the keyboard path,
+                    // `render::handle_plugin_view_widget_key`, reaches it) —
+                    // the click is swallowed here rather than falling
+                    // through to whatever is underneath.
+                    let _ = (name, bounds);
                     self.draw_needed.set(true);
                     return;
                 }
@@ -1088,45 +1071,24 @@ impl App {
 
                 // ── Editor-tab-hosted plugin view click ────────────────────
                 //
-                // A `vimcode.ui.register_view` view opened as an editor-area
-                // tab (`Engine::open_plugin_view_tab`) paints either a
-                // `Form` or a body-kind primitive (`List`/`Tree`/`Table`/
-                // `TextView`), not buffer text (`App::paint_editor_windows_
-                // rung`) — a click inside its window rect has no
-                // buffer-click meaning for `click::handle_mouse_click` to
-                // resolve (no cursor to place, no file to reveal), so it's
-                // routed through `render::route_plugin_view_body_event`
-                // first (the same body-kind router the sidebar's `ExtPanel`
-                // arm uses) and, when that reports the view is a
-                // field-stack `Form` instead (`None`), through
-                // `render::handle_plugin_view_tab_ui_event` — before falling
-                // into the generic buffer-click block below.
-                // `Self::plugin_view_tab_hit` walks the same `screen.windows`
-                // rects `click.rs` itself resolves clicks against, so the
-                // two can't disagree about which window a click landed in.
+                // A `vimcode.ui.open` view opened as an editor-area tab
+                // (`Engine::open_plugin_ui_tab`) paints its retained
+                // quadraui widget, not buffer text
+                // (`App::paint_editor_windows_rung`) — a click inside its
+                // window rect has no buffer-click meaning for
+                // `click::handle_mouse_click` to resolve (no cursor to
+                // place, no file to reveal) and no click routing of its own
+                // either (only the keyboard path,
+                // `render::handle_plugin_view_widget_key`, reaches it), so
+                // it's swallowed here rather than falling into the generic
+                // buffer-click block below. `Self::plugin_view_tab_hit`
+                // walks the same `screen.windows` rects `click.rs` itself
+                // resolves clicks against, so the two can't disagree about
+                // which window a click landed in.
                 if let Some((name, rect)) = self.plugin_view_tab_hit(x, y) {
+                    let _ = (name, rect);
                     let mut engine = self.engine.borrow_mut();
                     engine.clear_sidebar_focus();
-                    let event = quadraui::UiEvent::MouseDown {
-                        widget: None,
-                        button: quadraui::MouseButton::Left,
-                        position: quadraui::Point::new(x as f32, y as f32),
-                        modifiers: quadraui::Modifiers::default(),
-                    };
-                    let backend_rc = self.backend.clone();
-                    let mut b = backend_rc.borrow_mut();
-                    let consumed = render::route_plugin_view_body_event(
-                        &mut engine,
-                        &name,
-                        PluginViewHost::Tab,
-                        &event,
-                        rect,
-                        &mut **b,
-                    );
-                    drop(b);
-                    if consumed.is_none() {
-                        render::handle_plugin_view_tab_ui_event(&mut engine, &name, &event, rect);
-                    }
                     drop(engine);
                     self.draw_needed.set(true);
                     return;
@@ -1396,81 +1358,6 @@ impl App {
             &sizing,
         );
         quadraui::Rect::new(geo.popup_x, geo.popup_y, geo.popup_w, geo.popup_h)
-    }
-
-    /// Continue or end an editor-tab-hosted plugin table's header-divider
-    /// drag, called before the generic dispatch match (mirrors
-    /// `try_route_sidebar_mouse_event`'s early-intercept position in
-    /// `dispatch.rs`) so `MouseMoved`/`MouseUp` reach the drag even once the
-    /// pointer has strayed outside the view's window rect.
-    ///
-    /// Unlike the sidebar's `sidebar_pointer_captured` flag (which gates many
-    /// different interactions, not just table resize), a Tab-hosted drag
-    /// needs no separate capture flag: `Engine::plugin_view_table_resize_drag`
-    /// being armed for `PluginViewHost::Tab` *is* the capture state, and
-    /// `continue_plugin_view_table_resize_drag`/`end_plugin_view_table_resize_drag`
-    /// already check the drag's own `host`/`view` before acting on it.
-    ///
-    /// The rect from `plugin_view_tab_window_rect` is the view's *window* rect,
-    /// not the inner body rect the table paints into, and that is deliberate:
-    /// it serves only as "the view is still on screen" evidence. The follow-
-    /// through arms of `render::route_plugin_view_body_event`'s `table` branch
-    /// ignore the rect they are handed and put the pointer into table space
-    /// with the drag's own snapshotted
-    /// [`crate::core::engine::PluginTableColumnDrag::rect`] instead, so the
-    /// coordinate space is the one the gesture was armed in either way.
-    ///
-    /// Returns `false` (so the caller falls through to its usual handling)
-    /// when there is no active Tab-hosted drag, or the event isn't a
-    /// `MouseUp`/a left-button-held `MouseMoved`. A move with no button down
-    /// is plain hover and must stay available to the rest of the dispatch
-    /// (mirroring the sidebar's `ButtonMask { left: true, .. }` gate).
-    pub(crate) fn try_route_tab_plugin_table_drag(
-        &mut self,
-        backend: &mut dyn quadraui::Backend,
-        event: &quadraui::UiEvent,
-    ) -> bool {
-        use quadraui::UiEvent;
-        let follow_through = matches!(
-            event,
-            UiEvent::MouseUp { .. }
-                | UiEvent::MouseMoved {
-                    buttons: quadraui::ButtonMask { left: true, .. },
-                    ..
-                }
-        );
-        if !follow_through {
-            return false;
-        }
-        let mut engine = self.engine.borrow_mut();
-        let Some(drag) = engine.plugin_view_table_resize_drag.as_ref() else {
-            return false;
-        };
-        if drag.host != PluginViewHost::Tab {
-            return false;
-        }
-        let name = drag.view.clone();
-        let Some(rect) = self.plugin_view_tab_window_rect(&name) else {
-            // The view's tab is gone (closed, or replaced by another buffer)
-            // mid-gesture, so there is nothing left to resize and no later
-            // `MouseUp` would be routed to this view to clear the drag.
-            engine.plugin_view_table_resize_drag = None;
-            return false;
-        };
-        let consumed = render::route_plugin_view_body_event(
-            &mut engine,
-            &name,
-            PluginViewHost::Tab,
-            event,
-            rect,
-            backend,
-        )
-        .unwrap_or(false);
-        drop(engine);
-        if consumed {
-            self.draw_needed.set(true);
-        }
-        consumed
     }
 
     // ── Drag-follow-through rung ──────────────────────────────────────
