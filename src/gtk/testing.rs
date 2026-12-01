@@ -17394,6 +17394,56 @@ mod modal_rung {
         );
     }
 
+    /// A grep picker with a query matching exactly one line must paint a
+    /// popup exactly as tall as one whose query matches many lines — grep's
+    /// popup is a *fixed*-height source (`PickerSource::has_fixed_height_popup`),
+    /// so its preview pane never shrinks to a handful of lines just because
+    /// the result list is short. Mirrors the TUI-side coverage in
+    /// `src/tui_main/app_on_tui_tests.rs`.
+    #[test]
+    fn grep_picker_one_result_paints_the_same_height_as_many_results() {
+        let root = std::env::temp_dir().join(format!(
+            "vimcode_test_2226_grep_fixed_height_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("only.txt"), "zqxw2226only needle\n").unwrap();
+        for i in 0..20 {
+            std::fs::write(root.join(format!("many{i}.txt")), "zqxw2226many needle\n").unwrap();
+        }
+
+        let mut one_engine = small_engine();
+        one_engine.cwd = root.clone();
+        one_engine.open_picker(crate::core::engine::PickerSource::Grep);
+        one_engine.picker_query = "zqxw2226only".to_string();
+        one_engine.picker_filter();
+        let h_one = harness(one_engine, 1400, 900);
+        let (_, _, _, one_h) = h_one
+            .picker_popup()
+            .expect("the grep picker must paint with a single result");
+
+        let mut many_engine = small_engine();
+        many_engine.cwd = root.clone();
+        many_engine.open_picker(crate::core::engine::PickerSource::Grep);
+        many_engine.picker_query = "zqxw2226many".to_string();
+        many_engine.picker_filter();
+        let h_many = harness(many_engine, 1400, 900);
+        let (_, _, _, many_h) = h_many
+            .picker_popup()
+            .expect("the grep picker must paint with many results");
+
+        assert_eq!(
+            one_h, many_h,
+            "a one-result grep popup ({one_h}) must be exactly as tall as a \
+             many-result grep popup ({many_h}) -- grep's popup uses a fixed \
+             height regardless of the result count"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Right-clicking a tab and choosing "Close to the Right" must close only
     /// the tabs *after* the target -- never the ones before it, which is what
     /// "Close Others" does. Driven through the real tab-bar right-click path

@@ -516,6 +516,13 @@ pub fn modal_scrim_rect(
 /// caller passes it the combined editor area (every tab group, net of
 /// bottom chrome), and `PickerGeometry::compute` centres the popup against
 /// that rect regardless of how much of it the scrim covers.
+///
+/// `fixed_height` is the picker *source*'s own fact (see
+/// [`crate::core::engine::PickerSource::has_fixed_height_popup`]), decided
+/// by the caller rather than re-derived here from `picker.preview` — a
+/// source whose popup always shows a preview pane must already paint at
+/// full height before the first result exists, when `picker.preview` is
+/// still unpopulated.
 pub fn paint_picker_rung(
     b: &mut dyn quadraui::Backend,
     picker: &PickerPanel,
@@ -523,10 +530,17 @@ pub fn paint_picker_rung(
     scrim_rect: quadraui::Rect,
     sizing: &PickerSizing,
     theme: &Theme,
+    fixed_height: bool,
 ) -> quadraui::Rect {
     super::fill_solid(b, scrim_rect, MODAL_SCRIM_COLOR);
     let has_preview = picker.preview.is_some();
-    let geo = PickerGeometry::compute(viewport, picker.items.len(), has_preview, sizing);
+    let geo = PickerGeometry::compute(
+        viewport,
+        picker.items.len(),
+        has_preview,
+        fixed_height,
+        sizing,
+    );
     let palette = picker_panel_to_palette(picker, theme);
     let rect = quadraui::Rect::new(geo.popup_x, geo.popup_y, geo.popup_w, geo.popup_h);
     let _ = crate::render::draw_widget_plain(b, rect, &palette);

@@ -6170,11 +6170,11 @@ mod tests {
                 b"fn main() {\n    let s = \"ZQX_MARK\";\n}\n",
             )
             .unwrap();
-            // The popup's height tracks the result count, and the preview
-            // pane is only as tall as the list beside it — so the fixture
-            // needs enough entries for the marker on the file's second line
-            // to be painted. `hello.rs` sorts first, so it stays selected
-            // and its preview is the one shown.
+            // The file finder's popup claims a fixed height regardless of
+            // result count, but these extra entries keep the fixture
+            // realistic — the one assertion that actually needs them is
+            // "`hello.rs` sorts first, so it stays selected and its preview
+            // is the one shown".
             for i in 0..6 {
                 std::fs::write(dir.join(format!("zpad{i}.txt")), b"pad\n").unwrap();
             }
@@ -6255,8 +6255,8 @@ mod tests {
                 b"fn f(s: &mut String) {\ns.push_str(\"a\\nEM\");\n}\n",
             )
             .unwrap();
-            // Pad the result list so the popup is tall enough to paint the
-            // second preview line. `hello.rs` sorts first and stays selected.
+            // `hello.rs` sorts first among these, so it stays selected and
+            // its preview (not some padding file's) is the one painted.
             for i in 0..6 {
                 std::fs::write(dir.join(format!("zpad{i}.txt")), b"pad\n").unwrap();
             }
@@ -6287,6 +6287,195 @@ mod tests {
                 "`push_str` must appear exactly once in its preview row, not \
                  duplicated by overlapping highlight spans; got:\n{call_line}\n\
                  full screen:\n{screen}"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Fixed-height preview pickers (#2226): grep and the file finder both
+    // resolve a result to a single file location and paint a preview pane
+    // beside the result list, so their popup must claim the full row
+    // budget regardless of `item_count` — never shrink the preview to a
+    // handful of lines just because the result list is short.
+    // ─────────────────────────────────────────────────────────────────────────
+    mod fixed_height_preview_pickers {
+        use super::*;
+
+        /// Terminal size for every scenario below — large enough that
+        /// `TUI_PICKER_SIZING`'s row/width budgets are governed by their own
+        /// ratios rather than `min_popup_h`/`width_clamp`, mirroring
+        /// `popups::picker_popup_sizes_to_90_percent_of_the_editor_area_via_shell_app`.
+        const WIDTH: u16 = 220;
+        const HEIGHT: u16 = 60;
+
+        /// A workspace with one file whose single matching line sits amid
+        /// 59 other, distinguishable "context" lines, plus 20 sibling files
+        /// that each match a different marker — lets a test drive the grep
+        /// picker to either a one-result or a many-result state from the
+        /// same fixture. Caller must remove the returned directory.
+        fn grep_fixture(tag: &str) -> std::path::PathBuf {
+            let dir = std::env::temp_dir().join(format!(
+                "vimcode_test_2226_grep_{tag}_{}_{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+
+            let mut lines: Vec<String> = (0..60).map(|i| format!("ctxline2226_{i}")).collect();
+            lines[30] = "zqxw2226only".to_string();
+            std::fs::write(dir.join("one.txt"), lines.join("\n") + "\n").unwrap();
+
+            for i in 0..20 {
+                std::fs::write(dir.join(format!("many{i}.txt")), "zqxw2226many\n").unwrap();
+            }
+            dir
+        }
+
+        /// Open the grep picker on `dir` and type `query`, with the sidebar
+        /// collapsed for the widest possible editor area.
+        fn harness_with_grep_query(
+            dir: std::path::PathBuf,
+            query: &str,
+        ) -> crate::harness::ConformanceHarness<
+            quadraui::tui::testing::TuiDriver<impl quadraui::AppLogic>,
+        > {
+            let mut engine = plain_engine();
+            engine.cwd = dir;
+            engine.open_picker(crate::core::engine::PickerSource::Grep);
+            let mut h = crate::tui_main::testing::conformance_harness(engine, WIDTH, HEIGHT);
+            collapse_sidebar(&mut h.driver);
+            for c in query.chars() {
+                h.driver.type_char(c);
+            }
+            h
+        }
+
+        /// A grep query matching exactly one line must paint a popup as
+        /// tall as one matching many lines, at least ~85% of the terminal,
+        /// with more than a handful of preview context lines around the
+        /// match — never the few-row popup a content-sized list would give
+        /// a single result.
+        #[test]
+        fn grep_picker_single_match_paints_the_same_height_as_many_matches_via_shell_app() {
+            let dir = grep_fixture("one_vs_many");
+
+            let h_one = harness_with_grep_query(dir.clone(), "zqxw2226only");
+            let (_, _, _, one_h) = h_one
+                .picker_popup()
+                .expect("the grep picker must paint with a single result");
+
+            let h_many = harness_with_grep_query(dir.clone(), "zqxw2226many");
+            let (_, _, _, many_h) = h_many
+                .picker_popup()
+                .expect("the grep picker must paint with many results");
+
+            assert_eq!(
+                one_h, many_h,
+                "a one-result grep popup ({one_h}) must be exactly as tall \
+                 as a many-result grep popup ({many_h})"
+            );
+            let height_ratio = one_h / HEIGHT as f32;
+            assert!(
+                height_ratio >= 0.75,
+                "grep's popup must claim the full row budget (~90% of the \
+                 editor area) even with a single result -- got ratio \
+                 {height_ratio} ({one_h} of {HEIGHT} terminal rows)"
+            );
+
+            let screen = h_one.driver.screen();
+            let context_lines = screen
+                .lines()
+                .filter(|l| l.contains("ctxline2226_"))
+                .count();
+            assert!(
+                context_lines > 5,
+                "the preview pane must show more than a handful of \
+                 context lines around the single match, got \
+                 {context_lines}; screen:\n{screen}"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// Opening the grep picker — before any query is typed, with zero
+        /// results — must already paint at full height, matching a
+        /// many-result popup. The popup's size must come from the picker
+        /// *source*, not from whether a preview happens to exist yet.
+        #[test]
+        fn grep_picker_paints_full_height_before_any_query_via_shell_app() {
+            let dir = grep_fixture("before_query");
+
+            let mut engine = plain_engine();
+            engine.cwd = dir.clone();
+            engine.open_picker(crate::core::engine::PickerSource::Grep);
+            let mut h = crate::tui_main::testing::conformance_harness(engine, WIDTH, HEIGHT);
+            collapse_sidebar(&mut h.driver);
+            let (_, _, _, empty_h) = h
+                .picker_popup()
+                .expect("the grep picker must paint before any query is typed");
+
+            let h_many = harness_with_grep_query(dir.clone(), "zqxw2226many");
+            let (_, _, _, many_h) = h_many
+                .picker_popup()
+                .expect("the grep picker must paint with many results");
+
+            assert_eq!(
+                empty_h, many_h,
+                "the grep popup must already be at full height before any \
+                 query or result exists ({empty_h}), same as a \
+                 many-result popup ({many_h})"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// Narrowing the file finder to a query matching exactly one file
+        /// must not shrink its popup — same contract as grep, since both
+        /// sources show a preview pane.
+        #[test]
+        fn file_finder_narrowed_to_one_file_paints_full_height_via_shell_app() {
+            let dir = std::env::temp_dir().join(format!(
+                "vimcode_test_2226_files_{}_{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("zqxw2226_unique.txt"), "needle\n").unwrap();
+            for i in 0..20 {
+                std::fs::write(dir.join(format!("pad{i}.txt")), "pad\n").unwrap();
+            }
+
+            let mut engine = plain_engine();
+            engine.cwd = dir.clone();
+            engine.open_picker(crate::core::engine::PickerSource::Files);
+            let mut h = crate::tui_main::testing::conformance_harness(engine, WIDTH, HEIGHT);
+            collapse_sidebar(&mut h.driver);
+
+            let (_, _, _, full_h) = h
+                .picker_popup()
+                .expect("the file finder must paint with every file listed");
+
+            for c in "zqxw2226_unique".chars() {
+                h.driver.type_char(c);
+            }
+            assert_eq!(
+                h.engine.borrow().picker_items.len(),
+                1,
+                "the query must narrow the file finder to exactly one match"
+            );
+            let (_, _, _, narrowed_h) = h
+                .picker_popup()
+                .expect("the file finder must still paint with one result");
+
+            assert_eq!(
+                full_h, narrowed_h,
+                "narrowing the file finder to a single match must not \
+                 shrink its popup height (full list: {full_h}, narrowed: \
+                 {narrowed_h})"
             );
 
             let _ = std::fs::remove_dir_all(&dir);

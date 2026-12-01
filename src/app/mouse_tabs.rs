@@ -1381,13 +1381,20 @@ impl App {
         let engine = self.engine.borrow();
         let has_preview = engine.picker_preview.is_some();
         let item_count = engine.picker_items.len();
+        let fixed_height = engine.picker_source.has_fixed_height_popup();
         drop(engine);
         let sizing = render::PickerSizing {
             header_h: 0.0,
             line_h: 1.0,
             ..(self.units.picker)(1.0)
         };
-        let geo = render::PickerGeometry::compute(viewport, item_count, has_preview, &sizing);
+        let geo = render::PickerGeometry::compute(
+            viewport,
+            item_count,
+            has_preview,
+            fixed_height,
+            &sizing,
+        );
         quadraui::Rect::new(geo.popup_x, geo.popup_y, geo.popup_w, geo.popup_h)
     }
 
@@ -1571,11 +1578,13 @@ impl App {
                     let engine = self.engine.borrow();
                     let has_preview = engine.picker_preview.is_some();
                     let item_count = engine.picker_items.len();
+                    let fixed_height = engine.picker_source.has_fixed_height_popup();
                     drop(engine);
                     render::PickerGeometry::compute(
                         viewport,
                         item_count,
                         has_preview,
+                        fixed_height,
                         &(self.units.picker)(lh as f32),
                     )
                     .visible_rows
