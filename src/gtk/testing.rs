@@ -15055,6 +15055,115 @@ mod clipboard_paste {
     }
 }
 
+/// `UiEvent::ClipboardPaste` during an inline Explorer rename, through
+/// `quadraui::testing::ConformanceDriver`'s `click_text`/`type_text`/
+/// `press_named` — the GTK twin of `app_on_tui_tests.rs`'s
+/// `explorer_inline_edit_paste` module, same scenario shape, same engine
+/// fixture pattern, driven over `GtkDriver` instead of `TuiDriver`.
+#[cfg(test)]
+mod explorer_inline_edit_paste_2243 {
+    use super::conformance_harness;
+    use crate::core::Engine;
+    use quadraui::testing::ConformanceDriver;
+    use quadraui::UiEvent;
+
+    fn plain_engine() -> Engine {
+        let mut engine = Engine::new_for_test();
+        engine.settings.use_nerd_fonts = Some(false);
+        engine
+    }
+
+    /// One scratch directory containing one file, with the Explorer
+    /// sidebar open and showing it.
+    fn engine_with_file(tag: &str, file_name: &str) -> (Engine, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "vimcode_test_2243_gtk_{tag}_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(file_name), b"hello").unwrap();
+
+        let mut engine = plain_engine();
+        engine.cwd = dir.clone();
+        engine.explorer_expanded.insert(dir.clone());
+        engine.explorer_rebuild_rows();
+        engine.session.explorer_visible = true;
+        engine.app_shell.show_panel(&quadraui::WidgetId::new(
+            crate::core::engine::sidebar::PANEL_EXPLORER,
+        ));
+        (engine, dir)
+    }
+
+    /// A paste delivered while an inline rename is active must replace the
+    /// tree's selection and rename the file on Enter. Also asserts the
+    /// editor buffer is untouched: `route_paste` must stop at the tree's
+    /// `is_editing()` check rather than reach its mode-based dispatch,
+    /// which for the default `Mode::Normal` performs a `p` paste into the
+    /// active buffer instead — the same regression
+    /// `clipboard_paste_during_rename_renames_the_file_via_shell_app`
+    /// pins on TUI.
+    #[test]
+    fn clipboard_paste_during_rename_renames_the_file_via_gtk_driver() {
+        let (engine, dir) = engine_with_file("rename", "rn2243gtk");
+        let mut h = conformance_harness(engine, 1200, 800);
+
+        // The click itself previews `rn2243gtk`'s own content into the
+        // active buffer (see the TUI twin's identical note), so
+        // `buffer_before` is captured after it, not before.
+        h.driver.click_text("rn2243gtk");
+        h.driver.type_text("r");
+        assert!(
+            h.engine.borrow().explorer_tree.borrow().is_editing(),
+            "'r' must start the tree's inline rename; painted: {:?}",
+            h.driver.painted_texts()
+        );
+        let buffer_before = h
+            .engine
+            .borrow()
+            .active_buffer_state()
+            .buffer
+            .content
+            .to_string();
+
+        h.driver
+            .dispatch(UiEvent::ClipboardPaste("pasted-name2243gtk".to_string()));
+        h.driver.press_named(quadraui::NamedKey::Enter);
+
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(
+            dir.join("pasted-name2243gtk").is_file(),
+            "the pasted text must become the new file name; dir contains \
+             {entries:?}; painted: {:?}",
+            h.driver.painted_texts()
+        );
+        assert!(
+            !dir.join("rn2243gtk").exists(),
+            "the old name must no longer exist after the rename; dir \
+             contains {entries:?}"
+        );
+
+        let buffer_after = h
+            .engine
+            .borrow()
+            .active_buffer_state()
+            .buffer
+            .content
+            .to_string();
+        assert_eq!(
+            buffer_after, buffer_before,
+            "the paste must reach the Explorer's inline rename, not the \
+             editor buffer"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 #[cfg(test)]
 mod scrollbar_paint {
     //! Acceptance: a vertical scrollbar affordance is painted along the right

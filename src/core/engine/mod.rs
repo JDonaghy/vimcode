@@ -2008,33 +2008,6 @@ pub struct ExplorerRow {
     pub is_expanded: bool,
 }
 
-/// State for inline rename editing in the explorer sidebar.
-#[derive(Debug, Clone)]
-pub struct ExplorerRenameState {
-    /// The file/directory being renamed.
-    pub path: PathBuf,
-    /// Current text input (the new name).
-    pub input: String,
-    /// Byte-offset cursor position within `input`.
-    pub cursor: usize,
-    /// Byte-offset selection anchor (if different from cursor, text between
-    /// `selection_anchor` and `cursor` is selected).  `None` = no selection.
-    pub selection_anchor: Option<usize>,
-}
-
-/// State for inline new-file/folder creation in the explorer sidebar.
-#[derive(Debug, Clone)]
-pub struct ExplorerNewEntryState {
-    /// The directory under which the new entry will be created.
-    pub parent_dir: PathBuf,
-    /// Current text input (the new name).
-    pub input: String,
-    /// Byte-offset cursor position within `input`.
-    pub cursor: usize,
-    /// Whether creating a folder (true) or a file (false).
-    pub is_folder: bool,
-}
-
 /// One panel in a VSCode-style editor-group split.
 /// Each group owns its own tab bar and independent tab navigation.
 /// Single-group mode (the default) is identical to the previous behaviour.
@@ -5108,15 +5081,6 @@ pub struct Engine {
     /// capability", never a stale guess.
     pub backend_caps: quadraui::BackendCaps,
 
-    /// Inline rename state for the explorer sidebar.  When `Some`, the
-    /// sidebar row matching `path` should render an editable text input
-    /// instead of the plain filename.
-    pub explorer_rename: Option<ExplorerRenameState>,
-
-    /// Inline new-file/folder state for the explorer sidebar.  When `Some`,
-    /// a temporary editable row is inserted in the tree under `parent_dir`.
-    pub explorer_new_entry: Option<ExplorerNewEntryState>,
-
     // --- ShellView (activity bar + sidebar state) ---
     pub app_shell: quadraui::ShellView,
 
@@ -5823,8 +5787,6 @@ impl Engine {
             explorer_needs_refresh: false,
             pending_platform_actions: Vec::new(),
             backend_caps: quadraui::BackendCaps::empty(),
-            explorer_rename: None,
-            explorer_new_entry: None,
             // The panel list — order, ids, titles, tooltips — is built from
             // `sidebar::engine_app_shell_panel_definitions` rather than a
             // hand-transcribed literal, so this shadow `ShellView` (which

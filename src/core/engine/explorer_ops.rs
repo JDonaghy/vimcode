@@ -310,15 +310,6 @@ impl Engine {
             return ExplorerKeyResult::Consumed;
         }
 
-        if self.explorer_rename.is_some() {
-            self.handle_explorer_rename_key(key_name, chr, ctrl);
-            return ExplorerKeyResult::Consumed;
-        }
-        if self.explorer_new_entry.is_some() {
-            self.handle_explorer_new_entry_key(key_name, chr, ctrl);
-            return ExplorerKeyResult::Consumed;
-        }
-
         let viewport = self.explorer_viewport_rows.get();
 
         match key_name {
