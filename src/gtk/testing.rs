@@ -11562,7 +11562,8 @@ mod selection_menu {
 }
 
 /// Black-box paint + click-routing proof for the VS Code-style Command
-/// Center (`◀ ▶` nav arrows + centered `🔍 <project>` search box). The
+/// Center (`◀ ▶` nav arrows + a centered `<project>` search box, with
+/// quadraui's own `codicon::SEARCH` glyph painted ahead of the label). The
 /// Command Center's paint call was absent from `render_content` and its
 /// hit-test was absent from `handle()`, while the `window_controls_status_bar`
 /// background fill claimed the entire `menu_end..right-edge` band.
@@ -11699,6 +11700,103 @@ mod command_center {
             "the search box must paint pixels (border/icon/text) distinguishable \
              from the bar's own background"
         );
+    }
+
+    /// The Command Center's search label must never paint a colour-emoji
+    /// glyph (U+1F300-U+1FAFF): quadraui's own `CommandCenter` paint already
+    /// draws `codicon::SEARCH` ahead of the label
+    /// (`native_surface_paint::paint`), and no bundled chrome font
+    /// (`codicon.ttf`, `data/fonts/vimcode-icons.ttf`) covers that block.
+    /// `vimcode` used to format the label as `"\u{1f50d} {title}"`, which
+    /// painted as a placeholder box (tofu) on any host without a system
+    /// colour-emoji font. Reads `inventory().text_runs()` — the exact text
+    /// strings that reached the canvas this frame — rather than internal
+    /// state, so a regression that re-adds an icon to the label fails here
+    /// even if `render::build_command_center_view`'s own unit tests are
+    /// bypassed.
+    #[test]
+    fn command_center_label_paints_no_emoji_glyph() {
+        use quadraui::testing::ConformanceDriver;
+
+        let mut h = harness(engine_with_tab_history(), 1400, 900);
+        h.driver.render();
+
+        let band = h
+            .engine
+            .borrow()
+            .command_center_layout
+            .borrow()
+            .clone()
+            .expect("the Command Center must have painted a layout")
+            .bounds;
+
+        let runs_in_band: Vec<_> = h
+            .driver
+            .inventory()
+            .text_runs()
+            .iter()
+            .filter(|r| {
+                let cx = r.bounds.x + r.bounds.width / 2.0;
+                let cy = r.bounds.y + r.bounds.height / 2.0;
+                cx >= band.x
+                    && cx <= band.x + band.width
+                    && cy >= band.y
+                    && cy <= band.y + band.height
+            })
+            .cloned()
+            .collect();
+
+        let title = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("CARGO_MANIFEST_DIR must have a basename")
+            .to_string();
+        assert!(
+            runs_in_band.iter().any(|r| r.text.contains(&title)),
+            "the project title {title:?} must paint somewhere in the \
+             Command Center band; runs in band were {:?}",
+            runs_in_band
+        );
+
+        for run in &runs_in_band {
+            assert!(
+                !run.text
+                    .chars()
+                    .any(|c| ('\u{1f300}'..='\u{1faff}').contains(&c)),
+                "a Command Center text run must never contain a colour-emoji \
+                 glyph -- got {:?} (all runs in band: {:?})",
+                run.text,
+                runs_in_band
+            );
+        }
+
+        // Defense in depth: every text run actually painted in the band must
+        // shape cleanly (zero unknown glyphs) under the backend's own chrome
+        // font plus the Nerd Font fallback it registers at startup --
+        // catches tofu from *any* uncovered codepoint, not just the emoji
+        // block checked above, on a host with no system font able to paper
+        // over the gap (the colour-emoji case above resolves cleanly on a
+        // host with a system emoji font installed, which is why that check
+        // above reads the string directly instead of relying on this).
+        use gtk4::pango;
+        use pango::prelude::*;
+        let font_map = pangocairo::FontMap::new();
+        let context = font_map.create_context();
+        for run in &runs_in_band {
+            let layout = pango::Layout::new(&context);
+            layout.set_font_description(Some(&pango::FontDescription::from_string(&format!(
+                "Sans 10, {}",
+                quadraui::gtk::NERD_FONT_FALLBACK_FAMILY
+            ))));
+            layout.set_text(&run.text);
+            assert_eq!(
+                layout.unknown_glyphs_count(),
+                0,
+                "Command Center text run {:?} has unknown (tofu) glyphs under \
+                 the chrome font + Nerd Font fallback",
+                run.text
+            );
+        }
     }
 
     /// The Edit-menu dropdown must paint in `settings.ui_font_size` — the menu
