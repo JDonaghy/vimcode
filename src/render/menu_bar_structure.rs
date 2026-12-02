@@ -889,7 +889,16 @@ mod tests {
     /// the one quadraui actually produces.
     #[test]
     fn command_center_hit_in_band_ignores_the_overflowing_search_box() {
+        // Pin the backend explicitly rather than relying on this thread's
+        // ambient `is_gui_backend` state (set once per constructed `App`,
+        // so otherwise whatever test last ran on this worker thread):
+        // the label content doesn't change this test's outcome (the
+        // 8-char title clamps the search box to its 280px floor either
+        // way), but a deterministic fixture beats an accidental one.
+        let prev = crate::icons::is_gui_backend();
+        crate::icons::set_gui_backend(true);
         let cc = build_command_center_view(true, true, "vimcode");
+        crate::icons::set_gui_backend(prev);
         // 272px band — the width `measure_title_bar_bands` hands the
         // Command Center on an 800px window with a wide UI font. The
         // primitive's content floor is 2*24 arrows + 2*8 gaps + a 280px

@@ -863,8 +863,8 @@ mod mac_driver_tests {
         use quadraui::Backend;
 
         let mut engine = plain_engine();
-        // A distinctive, non-default `cwd` so the Command Center's "🔍
-        // <project>" search label is unmistakable in `painted_texts()` --
+        // A distinctive, non-default `cwd` so the Command Center's
+        // `<project>` search label is unmistakable in `painted_texts()` --
         // mirrors `gtk::testing::command_center`'s
         // `engine_with_tab_history` fixture, which does the same for the
         // identical reason (an empty/default cwd would paint an empty

@@ -1299,8 +1299,17 @@ pub fn build_command_center_view(
 ) -> quadraui::CommandCenter {
     let search_label = if title.is_empty() {
         String::new()
+    } else if crate::icons::is_gui_backend() {
+        // quadraui's own paint (`command_center::native_surface_paint::paint`)
+        // already draws `codicon::SEARCH` ahead of this label, so a GUI
+        // backend must not also draw an icon in the label text itself —
+        // that would either double up the magnifier or, for a codepoint
+        // the bundled icon fonts don't cover, paint as tofu.
+        title.to_string()
     } else {
-        format!("\u{1f50d} {title}")
+        // The TUI cell-paint path draws only `[label]` with no icon of its
+        // own, so the label needs its own leading glyph.
+        format!("{} {title}", crate::icons::SEARCH.s())
     };
     quadraui::CommandCenter {
         id: quadraui::WidgetId::new("command-center"),
