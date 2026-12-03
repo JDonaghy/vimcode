@@ -2922,9 +2922,9 @@ checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
 name = "quadraui"
-version = "0.13.0"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67d7a479bbcdd7741918628f996efcaaf88678d6340a6c573291cb4ccf194ea0"
+checksum = "a6b4554c1541ba2108d41f8790bb2a320a0b4b19e392eff84a91fe9c928a7f18"
 dependencies = [
  "arboard",
  "block2",
@@ -2960,9 +2960,9 @@ dependencies = [
 
 [[package]]
 name = "quadraui-binding-core"
-version = "0.13.0"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "839ac3c5911c6bdf4cfd5e6b82a5ec89cc1261a4f5181ac35b3babc212e485b4"
+checksum = "abf0cdc234d9877c73f8dd5c6ba13cca7866beb01f12fe3b0540883ec314e9e4"
 dependencies = [
  "quadraui",
  "ratatui",
@@ -2973,9 +2973,9 @@ dependencies = [
 
 [[package]]
 name = "quadraui-lua"
-version = "0.13.0"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4c91896d18534c9fe9276f710e17127e6ec571bae204d4f973f4a7cdca2b7b30"
+checksum = "2c4aece25203d346ac7234aedf259e36f273335a09adf09ab45e04795938fafe"
 dependencies = [
  "jsonschema",
  "mlua",
