@@ -135,12 +135,6 @@ pub enum FrameOp {
     /// Painted when `Engine::settings_modal_open` is true instead of the
     /// `PANEL_SETTINGS` arm of [`Self::SidebarPanel`].
     SettingsModal,
-    /// A `vimcode.ui.register_view` view opened with `{location = "modal"}`
-    /// (`Engine::plugin_view_modal`): a scrim plus the view's body in a
-    /// centred panel. Routed at its own call site (keys in
-    /// `Engine::handle_key`, clicks in `App::handle_mouse_click_msg`) rather
-    /// than through [`route_modal_overlay_click`].
-    PluginViewModal,
     /// The modal dialog (`render::draw_dialog`) — modal, so above every rung but the toasts,
     /// matching [`route_modal_overlay_click`]'s own arbitration.
     Dialog,
@@ -168,7 +162,6 @@ impl FrameOp {
                 | FrameOp::ContextMenu
                 | FrameOp::ChangeReview
                 | FrameOp::SettingsModal
-                | FrameOp::PluginViewModal
                 | FrameOp::Dialog
                 | FrameOp::ToastStack
         )
@@ -183,10 +176,10 @@ impl FrameOp {
 /// Adding a surface means adding a variant here: a compile error in both
 /// backends' `match` until both handle it.
 ///
-/// The five chrome rungs come first, the twelve overlay rungs
+/// The five chrome rungs come first, the eleven overlay rungs
 /// ([`FrameOp::is_overlay`]) are the tail: every chrome rung is composed before
 /// the first overlay rung, on both backends.
-pub const FRAME_Z_ORDER: [FrameOp; 17] = [
+pub const FRAME_Z_ORDER: [FrameOp; 16] = [
     // ── chrome ───────────────────────────────────────────────────────────
     FrameOp::MenuRow,
     FrameOp::SidebarPanel,
@@ -203,7 +196,6 @@ pub const FRAME_Z_ORDER: [FrameOp; 17] = [
     FrameOp::ContextMenu,
     FrameOp::ChangeReview,
     FrameOp::SettingsModal,
-    FrameOp::PluginViewModal,
     FrameOp::Dialog,
     FrameOp::ToastStack,
 ];
@@ -238,7 +230,6 @@ pub struct FramePresence {
     pub context_menu: bool,
     pub change_review: bool,
     pub settings_modal: bool,
-    pub plugin_view_modal: bool,
     pub dialog: bool,
     pub toast_stack: bool,
 }
@@ -298,7 +289,6 @@ impl FramePresence {
                 .is_some_and(|p| !p.items.is_empty()),
             change_review: screen.change_review.is_some(),
             settings_modal: false,
-            plugin_view_modal: false,
             dialog: screen.dialog.is_some(),
             toast_stack: false,
         }
@@ -321,7 +311,6 @@ impl FramePresence {
             FrameOp::ContextMenu => self.context_menu,
             FrameOp::ChangeReview => self.change_review,
             FrameOp::SettingsModal => self.settings_modal,
-            FrameOp::PluginViewModal => self.plugin_view_modal,
             FrameOp::Dialog => self.dialog,
             FrameOp::ToastStack => self.toast_stack,
         }
@@ -516,6 +505,13 @@ pub fn modal_scrim_rect(
 /// caller passes it the combined editor area (every tab group, net of
 /// bottom chrome), and `PickerGeometry::compute` centres the popup against
 /// that rect regardless of how much of it the scrim covers.
+///
+/// `fixed_height` is the picker *source*'s own fact (see
+/// [`crate::core::engine::PickerSource::has_fixed_height_popup`]), decided
+/// by the caller rather than re-derived here from `picker.preview` — a
+/// source whose popup always shows a preview pane must already paint at
+/// full height before the first result exists, when `picker.preview` is
+/// still unpopulated.
 pub fn paint_picker_rung(
     b: &mut dyn quadraui::Backend,
     picker: &PickerPanel,
@@ -523,10 +519,17 @@ pub fn paint_picker_rung(
     scrim_rect: quadraui::Rect,
     sizing: &PickerSizing,
     theme: &Theme,
+    fixed_height: bool,
 ) -> quadraui::Rect {
     super::fill_solid(b, scrim_rect, MODAL_SCRIM_COLOR);
     let has_preview = picker.preview.is_some();
-    let geo = PickerGeometry::compute(viewport, picker.items.len(), has_preview, sizing);
+    let geo = PickerGeometry::compute(
+        viewport,
+        picker.items.len(),
+        has_preview,
+        fixed_height,
+        sizing,
+    );
     let palette = picker_panel_to_palette(picker, theme);
     let rect = quadraui::Rect::new(geo.popup_x, geo.popup_y, geo.popup_w, geo.popup_h);
     let _ = crate::render::draw_widget_plain(b, rect, &palette);

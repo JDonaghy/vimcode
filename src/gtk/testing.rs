@@ -3841,6 +3841,236 @@ mod tests {
         );
     }
 
+    /// GTK twin of `tui_main::app_on_tui_tests::tests::activity_bar::
+    /// activity_bar_keyboard_cursor_paints_selection_highlight_via_shell_app`
+    /// — see that test's doc for the root cause
+    /// (`quadraui::ShellView::build_activity_bar` paints
+    /// `ActivityItem::is_keyboard_selected` from the runner's own
+    /// `activity_cursor`/`activity_cursor_visible`, which nothing pushed
+    /// there) and the fix (`render::sync_runner_activity_bar_keyboard_state`).
+    ///
+    /// **Verified RED against unfixed `develop`:** before that function
+    /// existed and was called from `App::handle_key_press`'s
+    /// `FocusKeyRoute::ActivityBar` arm, `search_px` below sampled the plain
+    /// chrome background, identical to `baseline`.
+    #[test]
+    fn activity_bar_keyboard_cursor_paints_selection_highlight_via_gtk_driver() {
+        use crate::core::engine::sidebar::{PANEL_EXPLORER, PANEL_SEARCH};
+        use quadraui::testing::ConformanceDriver;
+
+        let mut engine = Engine::new();
+        engine.settings.use_nerd_fonts = Some(false);
+        let colorscheme = engine.settings.colorscheme.clone();
+        engine
+            .app_shell
+            .show_panel(&quadraui::WidgetId::new(PANEL_EXPLORER));
+        let explorer_idx = engine
+            .activity_bar_idx_for_item_id(PANEL_EXPLORER)
+            .expect("Explorer must have a keyboard (toolbar) index");
+        engine.activity_bar_focus_in_at(explorer_idx);
+        let mut h = harness(engine, 1400, 900);
+
+        let theme = crate::render::Theme::from_name(&colorscheme);
+        let expected_bg = (theme.cursor.r, theme.cursor.g, theme.cursor.b);
+
+        let zone_bounds = |h: &Harness<_>, id: &str| {
+            h.driver
+                .inventory()
+                .zones()
+                .iter()
+                .find(|z| z.id.as_str() == id)
+                .map(|z| z.bounds)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{id} icon must register a chrome zone; painted: {:?}",
+                        h.driver.painted_texts()
+                    )
+                })
+        };
+        // Inset from the zone's left edge, not its center: the glyph itself
+        // paints at the center, and sampling it would read the icon's own
+        // foreground colour instead of the row's background fill.
+        let sample = |h: &mut Harness<_>, bounds: quadraui::Rect| {
+            h.driver.pixel(
+                (bounds.x + 2.0) as i32,
+                (bounds.y + bounds.height / 2.0) as i32,
+            )
+        };
+
+        let explorer_bounds = zone_bounds(&h, PANEL_EXPLORER);
+        let baseline = sample(&mut h, explorer_bounds);
+        assert_ne!(
+            baseline, expected_bg,
+            "precondition: before any real `UiEvent` dispatches, the \
+             runner's `ShellView` must not yet show the highlight"
+        );
+
+        h.driver.type_char('j');
+        h.driver.render();
+
+        let search_bounds = zone_bounds(&h, PANEL_SEARCH);
+        let search_px = sample(&mut h, search_bounds);
+        assert_eq!(
+            search_px, expected_bg,
+            "moving the toolbar cursor to Search with `j` must paint \
+             Search's row with the keyboard-selection highlight \
+             (ActivityBar::selection_bg, theme.cursor)"
+        );
+
+        let explorer_bounds = zone_bounds(&h, PANEL_EXPLORER);
+        let explorer_px = sample(&mut h, explorer_bounds);
+        assert_ne!(
+            explorer_px, expected_bg,
+            "Explorer is no longer under the toolbar cursor, so its row \
+             must not keep the keyboard-selection highlight"
+        );
+    }
+
+    /// GTK twin of `tui_main::app_on_tui_tests::tests::activity_bar::
+    /// activity_bar_entered_via_ctrl_w_from_panel_paints_selection_
+    /// highlight_immediately_via_shell_app` -- see that test's doc.
+    ///
+    /// Dispatches the real `Ctrl-W h` chord (not a pre-set
+    /// `activity_bar_focus_in_at`, the previous test's shortcut) from a
+    /// *focused* Explorer panel, and asserts the highlight paints on
+    /// Explorer's own icon immediately, with no follow-up `j`/`k`.
+    ///
+    /// **Verified RED against unfixed `develop`:** before the "Shared
+    /// Ctrl-W sidebar chord rung" in `App::handle_key_press` (the one the
+    /// panel-to-toolbar hop actually returns through) called
+    /// `render::sync_runner_activity_bar_keyboard_state` itself --
+    /// `explorer_px` below painted the plain chrome background right after
+    /// the chord, identical to `baseline`.
+    #[test]
+    fn activity_bar_entered_via_ctrl_w_from_panel_paints_selection_highlight_immediately_via_gtk_driver(
+    ) {
+        use crate::core::engine::sidebar::PANEL_EXPLORER;
+        use quadraui::testing::ConformanceDriver;
+
+        let mut engine = Engine::new();
+        engine.settings.use_nerd_fonts = Some(false);
+        let colorscheme = engine.settings.colorscheme.clone();
+        engine.focus_sidebar_panel(PANEL_EXPLORER);
+        let mut h = harness(engine, 1400, 900);
+
+        // `App::shell_config`'s frame-1 seed covers sidebar *visibility*
+        // only; the runner's `ShellView` starts on `ShellConfig::new`'s own
+        // default active panel (the hamburger) until a real `UiEvent`
+        // dispatches and `ShellApp::take_requested_panel` syncs it. A mouse
+        // move is the one event every dispatch runs that sync after and
+        // that no focus-owner rung can misread as "leave the panel" the
+        // way even `Escape` risks.
+        h.driver.dispatch(quadraui::mouse_moved(
+            0.0,
+            0.0,
+            quadraui::ButtonMask::default(),
+        ));
+        assert!(
+            h.driver.screen_contains("EXPLORER"),
+            "precondition: Explorer must be the focused, visible panel; \
+             painted: {:?}",
+            h.driver.painted_texts()
+        );
+
+        h.driver.ctrl_char('w');
+        h.driver.type_char('h');
+
+        let theme = crate::render::Theme::from_name(&colorscheme);
+        let expected_bg = (theme.cursor.r, theme.cursor.g, theme.cursor.b);
+        let zone_bounds = |h: &Harness<_>, id: &str| {
+            h.driver
+                .inventory()
+                .zones()
+                .iter()
+                .find(|z| z.id.as_str() == id)
+                .map(|z| z.bounds)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{id} icon must register a chrome zone; painted: {:?}",
+                        h.driver.painted_texts()
+                    )
+                })
+        };
+        let explorer_bounds = zone_bounds(&h, PANEL_EXPLORER);
+        let explorer_px = h.driver.pixel(
+            (explorer_bounds.x + 2.0) as i32,
+            (explorer_bounds.y + explorer_bounds.height / 2.0) as i32,
+        );
+        assert_eq!(
+            explorer_px, expected_bg,
+            "entering the toolbar via `Ctrl-W h` from a focused Explorer \
+             panel must immediately paint Explorer's own row with the \
+             keyboard-selection highlight, with no `j`/`k` needed first"
+        );
+    }
+
+    /// GTK twin of `tui_main::app_on_tui_tests::tests::sidebar_panels::
+    /// sc_panel_selects_first_row_on_initial_focus_via_shell_app` -- see
+    /// that test's doc for the root cause
+    /// (`SidebarAction::HeaderActivated` activates a section with no row
+    /// selected) and the fix (`populate_sc_sidebar_system` now pre-selects
+    /// the first row of the first non-empty section on initial focus).
+    ///
+    /// **Verified RED against unfixed `develop`:** `file1_px`/`file2_px`
+    /// below painted identically before the fix -- neither row showed any
+    /// selection until a follow-up `j`/`k`.
+    #[test]
+    fn sc_panel_selects_first_row_on_initial_focus_via_gtk_driver() {
+        use crate::harness::{RoleClick, UiRole};
+
+        let dir = std::env::temp_dir().join(format!(
+            "vc_sc_initial_focus_gtk_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("file1.txt"), "a\n").unwrap();
+        std::fs::write(dir.join("file2.txt"), "b\n").unwrap();
+        let run_git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+        };
+        run_git(&["init"]);
+
+        let mut engine = Engine::new();
+        engine.settings.use_nerd_fonts = Some(false);
+        engine.cwd = dir.clone();
+        engine.sc_refresh();
+        let mut h = harness(engine, 1400, 900);
+
+        h.driver.click_role(UiRole::SourceControl);
+        assert!(
+            h.driver.screen_contains("file1.txt") && h.driver.screen_contains("file2.txt"),
+            "precondition: both untracked files must be listed; painted: {:?}",
+            h.driver.painted_texts()
+        );
+
+        let (x1, y1) = h
+            .driver
+            .find("file1.txt")
+            .expect("file1.txt must paint in the Source Control panel");
+        let file1_px = h.driver.pixel(x1 as i32, y1 as i32);
+
+        let (x2, y2) = h
+            .driver
+            .find("file2.txt")
+            .expect("file2.txt must paint in the Source Control panel");
+        let file2_px = h.driver.pixel(x2 as i32, y2 as i32);
+
+        assert_ne!(
+            file1_px, file2_px,
+            "the first file in display order must paint selected the \
+             moment the panel gains keyboard focus (differently from the \
+             unselected second file), with no `j`/`k` needed first"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A double-click on an activity-bar icon that is *already active* must
     /// re-show the sidebar if it was hidden by the first click. Dispatches
     /// the raw `UiEvent`s directly (`h.driver.click` then `h.driver.dispatch`
@@ -4619,6 +4849,7 @@ mod sidebar_panel_clicks {
             }],
             selected_card_id: Some(quadraui::WidgetId::new("card:1")),
             col_scroll_offset: 0,
+            has_focus: true,
         }
     }
 
@@ -11331,7 +11562,8 @@ mod selection_menu {
 }
 
 /// Black-box paint + click-routing proof for the VS Code-style Command
-/// Center (`◀ ▶` nav arrows + centered `🔍 <project>` search box). The
+/// Center (`◀ ▶` nav arrows + a centered `<project>` search box, with
+/// quadraui's own `codicon::SEARCH` glyph painted ahead of the label). The
 /// Command Center's paint call was absent from `render_content` and its
 /// hit-test was absent from `handle()`, while the `window_controls_status_bar`
 /// background fill claimed the entire `menu_end..right-edge` band.
@@ -11468,6 +11700,103 @@ mod command_center {
             "the search box must paint pixels (border/icon/text) distinguishable \
              from the bar's own background"
         );
+    }
+
+    /// The Command Center's search label must never paint a colour-emoji
+    /// glyph (U+1F300-U+1FAFF): quadraui's own `CommandCenter` paint already
+    /// draws `codicon::SEARCH` ahead of the label
+    /// (`native_surface_paint::paint`), and no bundled chrome font
+    /// (`codicon.ttf`, `data/fonts/vimcode-icons.ttf`) covers that block.
+    /// `vimcode` used to format the label as `"\u{1f50d} {title}"`, which
+    /// painted as a placeholder box (tofu) on any host without a system
+    /// colour-emoji font. Reads `inventory().text_runs()` — the exact text
+    /// strings that reached the canvas this frame — rather than internal
+    /// state, so a regression that re-adds an icon to the label fails here
+    /// even if `render::build_command_center_view`'s own unit tests are
+    /// bypassed.
+    #[test]
+    fn command_center_label_paints_no_emoji_glyph() {
+        use quadraui::testing::ConformanceDriver;
+
+        let mut h = harness(engine_with_tab_history(), 1400, 900);
+        h.driver.render();
+
+        let band = h
+            .engine
+            .borrow()
+            .command_center_layout
+            .borrow()
+            .clone()
+            .expect("the Command Center must have painted a layout")
+            .bounds;
+
+        let runs_in_band: Vec<_> = h
+            .driver
+            .inventory()
+            .text_runs()
+            .iter()
+            .filter(|r| {
+                let cx = r.bounds.x + r.bounds.width / 2.0;
+                let cy = r.bounds.y + r.bounds.height / 2.0;
+                cx >= band.x
+                    && cx <= band.x + band.width
+                    && cy >= band.y
+                    && cy <= band.y + band.height
+            })
+            .cloned()
+            .collect();
+
+        let title = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("CARGO_MANIFEST_DIR must have a basename")
+            .to_string();
+        assert!(
+            runs_in_band.iter().any(|r| r.text.contains(&title)),
+            "the project title {title:?} must paint somewhere in the \
+             Command Center band; runs in band were {:?}",
+            runs_in_band
+        );
+
+        for run in &runs_in_band {
+            assert!(
+                !run.text
+                    .chars()
+                    .any(|c| ('\u{1f300}'..='\u{1faff}').contains(&c)),
+                "a Command Center text run must never contain a colour-emoji \
+                 glyph -- got {:?} (all runs in band: {:?})",
+                run.text,
+                runs_in_band
+            );
+        }
+
+        // Defense in depth: every text run actually painted in the band must
+        // shape cleanly (zero unknown glyphs) under the backend's own chrome
+        // font plus the Nerd Font fallback it registers at startup --
+        // catches tofu from *any* uncovered codepoint, not just the emoji
+        // block checked above, on a host with no system font able to paper
+        // over the gap (the colour-emoji case above resolves cleanly on a
+        // host with a system emoji font installed, which is why that check
+        // above reads the string directly instead of relying on this).
+        use gtk4::pango;
+        use pango::prelude::*;
+        let font_map = pangocairo::FontMap::new();
+        let context = font_map.create_context();
+        for run in &runs_in_band {
+            let layout = pango::Layout::new(&context);
+            layout.set_font_description(Some(&pango::FontDescription::from_string(&format!(
+                "Sans 10, {}",
+                quadraui::gtk::NERD_FONT_FALLBACK_FAMILY
+            ))));
+            layout.set_text(&run.text);
+            assert_eq!(
+                layout.unknown_glyphs_count(),
+                0,
+                "Command Center text run {:?} has unknown (tofu) glyphs under \
+                 the chrome font + Nerd Font fallback",
+                run.text
+            );
+        }
     }
 
     /// The Edit-menu dropdown must paint in `settings.ui_font_size` — the menu
@@ -14824,6 +15153,115 @@ mod clipboard_paste {
     }
 }
 
+/// `UiEvent::ClipboardPaste` during an inline Explorer rename, through
+/// `quadraui::testing::ConformanceDriver`'s `click_text`/`type_text`/
+/// `press_named` — the GTK twin of `app_on_tui_tests.rs`'s
+/// `explorer_inline_edit_paste` module, same scenario shape, same engine
+/// fixture pattern, driven over `GtkDriver` instead of `TuiDriver`.
+#[cfg(test)]
+mod explorer_inline_edit_paste_2243 {
+    use super::conformance_harness;
+    use crate::core::Engine;
+    use quadraui::testing::ConformanceDriver;
+    use quadraui::UiEvent;
+
+    fn plain_engine() -> Engine {
+        let mut engine = Engine::new_for_test();
+        engine.settings.use_nerd_fonts = Some(false);
+        engine
+    }
+
+    /// One scratch directory containing one file, with the Explorer
+    /// sidebar open and showing it.
+    fn engine_with_file(tag: &str, file_name: &str) -> (Engine, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "vimcode_test_2243_gtk_{tag}_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(file_name), b"hello").unwrap();
+
+        let mut engine = plain_engine();
+        engine.cwd = dir.clone();
+        engine.explorer_expanded.insert(dir.clone());
+        engine.explorer_rebuild_rows();
+        engine.session.explorer_visible = true;
+        engine.app_shell.show_panel(&quadraui::WidgetId::new(
+            crate::core::engine::sidebar::PANEL_EXPLORER,
+        ));
+        (engine, dir)
+    }
+
+    /// A paste delivered while an inline rename is active must replace the
+    /// tree's selection and rename the file on Enter. Also asserts the
+    /// editor buffer is untouched: `route_paste` must stop at the tree's
+    /// `is_editing()` check rather than reach its mode-based dispatch,
+    /// which for the default `Mode::Normal` performs a `p` paste into the
+    /// active buffer instead — the same regression
+    /// `clipboard_paste_during_rename_renames_the_file_via_shell_app`
+    /// pins on TUI.
+    #[test]
+    fn clipboard_paste_during_rename_renames_the_file_via_gtk_driver() {
+        let (engine, dir) = engine_with_file("rename", "rn2243gtk");
+        let mut h = conformance_harness(engine, 1200, 800);
+
+        // The click itself previews `rn2243gtk`'s own content into the
+        // active buffer (see the TUI twin's identical note), so
+        // `buffer_before` is captured after it, not before.
+        h.driver.click_text("rn2243gtk");
+        h.driver.type_text("r");
+        assert!(
+            h.engine.borrow().explorer_tree.borrow().is_editing(),
+            "'r' must start the tree's inline rename; painted: {:?}",
+            h.driver.painted_texts()
+        );
+        let buffer_before = h
+            .engine
+            .borrow()
+            .active_buffer_state()
+            .buffer
+            .content
+            .to_string();
+
+        h.driver
+            .dispatch(UiEvent::ClipboardPaste("pasted-name2243gtk".to_string()));
+        h.driver.press_named(quadraui::NamedKey::Enter);
+
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(
+            dir.join("pasted-name2243gtk").is_file(),
+            "the pasted text must become the new file name; dir contains \
+             {entries:?}; painted: {:?}",
+            h.driver.painted_texts()
+        );
+        assert!(
+            !dir.join("rn2243gtk").exists(),
+            "the old name must no longer exist after the rename; dir \
+             contains {entries:?}"
+        );
+
+        let buffer_after = h
+            .engine
+            .borrow()
+            .active_buffer_state()
+            .buffer
+            .content
+            .to_string();
+        assert_eq!(
+            buffer_after, buffer_before,
+            "the paste must reach the Explorer's inline rename, not the \
+             editor buffer"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 #[cfg(test)]
 mod scrollbar_paint {
     //! Acceptance: a vertical scrollbar affordance is painted along the right
@@ -17019,7 +17457,7 @@ mod modal_rung {
         );
     }
 
-    /// A `vimcode.ui.open_view(name, {location = "float"})` overlay is
+    /// A `vimcode.ui.open(tree, {placement = "float"})` overlay is
     /// closed by a left-click outside every open float — the
     /// dismiss-and-fall-through half of
     /// `render::route_plugin_view_float_click`'s contract
@@ -17033,12 +17471,9 @@ mod modal_rung {
     #[test]
     fn click_outside_an_open_plugin_view_float_closes_it() {
         let mut engine = small_engine();
-        engine.plugin_views.insert(
-            "hint".to_string(),
-            crate::core::plugin_ui::PluginView::default(),
-        );
-        engine.open_plugin_view_float(
+        engine.open_plugin_ui_float(
             "hint",
+            "hint_widget".to_string(),
             crate::core::plugin_ui::PluginViewFloatSpec::new(
                 crate::core::plugin_ui::PluginViewFloatAnchor::Cell { row: 0, col: 0 },
             ),
@@ -17068,12 +17503,9 @@ mod modal_rung {
     #[test]
     fn click_inside_an_open_plugin_view_float_does_not_reach_the_editor() {
         let mut engine = small_engine();
-        engine.plugin_views.insert(
-            "hint".to_string(),
-            crate::core::plugin_ui::PluginView::default(),
-        );
-        engine.open_plugin_view_float(
+        engine.open_plugin_ui_float(
             "hint",
+            "hint_widget".to_string(),
             crate::core::plugin_ui::PluginViewFloatSpec::new(
                 crate::core::plugin_ui::PluginViewFloatAnchor::Cell { row: 0, col: 0 },
             ),
@@ -17161,6 +17593,56 @@ mod modal_rung {
             "the command palette (many results) must paint a taller popup \
              ({many_h}) than the line-endings picker (two results, {few_h})"
         );
+    }
+
+    /// A grep picker with a query matching exactly one line must paint a
+    /// popup exactly as tall as one whose query matches many lines — grep's
+    /// popup is a *fixed*-height source (`PickerSource::has_fixed_height_popup`),
+    /// so its preview pane never shrinks to a handful of lines just because
+    /// the result list is short. Mirrors the TUI-side coverage in
+    /// `src/tui_main/app_on_tui_tests.rs`.
+    #[test]
+    fn grep_picker_one_result_paints_the_same_height_as_many_results() {
+        let root = std::env::temp_dir().join(format!(
+            "vimcode_test_2226_grep_fixed_height_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("only.txt"), "zqxw2226only needle\n").unwrap();
+        for i in 0..20 {
+            std::fs::write(root.join(format!("many{i}.txt")), "zqxw2226many needle\n").unwrap();
+        }
+
+        let mut one_engine = small_engine();
+        one_engine.cwd = root.clone();
+        one_engine.open_picker(crate::core::engine::PickerSource::Grep);
+        one_engine.picker_query = "zqxw2226only".to_string();
+        one_engine.picker_filter();
+        let h_one = harness(one_engine, 1400, 900);
+        let (_, _, _, one_h) = h_one
+            .picker_popup()
+            .expect("the grep picker must paint with a single result");
+
+        let mut many_engine = small_engine();
+        many_engine.cwd = root.clone();
+        many_engine.open_picker(crate::core::engine::PickerSource::Grep);
+        many_engine.picker_query = "zqxw2226many".to_string();
+        many_engine.picker_filter();
+        let h_many = harness(many_engine, 1400, 900);
+        let (_, _, _, many_h) = h_many
+            .picker_popup()
+            .expect("the grep picker must paint with many results");
+
+        assert_eq!(
+            one_h, many_h,
+            "a one-result grep popup ({one_h}) must be exactly as tall as a \
+             many-result grep popup ({many_h}) -- grep's popup uses a fixed \
+             height regardless of the result count"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Right-clicking a tab and choosing "Close to the Right" must close only
@@ -18132,6 +18614,384 @@ mod editor_mouse_rungs {
              word-select underneath (#490); screen was {:?}",
             h.driver.painted_texts()
         );
+    }
+
+    /// General regression guard for a single click on a `command:` link in
+    /// the editor hover popup — not itself #2245's acceptance test (see
+    /// `blame_hover_dwell_single_click_on_scrolled_command_link_opens_the_insights_panel_2245`
+    /// below for the real `git-insights`-shaped reproduction attempt). A
+    /// simple annotation hover whose body is a single `command:` link to a
+    /// plugin command: a single left click on the painted link must reach
+    /// the plugin command, not just dismiss the popup. Closes the gap where
+    /// neither backend had black-box coverage for a *single* click (only a
+    /// double-click regression test, #490, existed). The plugin command is
+    /// a real, loaded Lua command (not a stub), so the assertion reads a
+    /// message the command itself set — proof the click actually reached
+    /// the extension, not just that the popup closed.
+    #[test]
+    fn single_click_on_blame_hover_command_link_opens_the_commit_on_gtk() {
+        let dir = std::env::temp_dir().join(format!(
+            "vimcode_test_2245_gtk_blame_hover_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("git_insights.lua"),
+            r#"
+            vimcode.command("git_insights_show_commit", function(args)
+                vimcode.message("INSIGHTS_OPENED:" .. args)
+            end)
+            "#,
+        )
+        .unwrap();
+        let mut pm = crate::core::plugin::PluginManager::new().unwrap();
+        pm.load_plugins_dir(&dir, &[]);
+        assert!(
+            pm.plugins.iter().all(|p| p.error.is_none()),
+            "fixture plugin must load cleanly: {:?}",
+            pm.plugins.iter().map(|p| &p.error).collect::<Vec<_>>()
+        );
+
+        let mut engine = Engine::new_for_test();
+        engine.buffer_mut().insert(0, "fn main() {}\n");
+        engine.set_plugin_manager(pm);
+        engine.show_editor_hover(
+            0,
+            3,
+            "`sha2245ab — Alice, 2 days ago`\n\n\
+             [Open in Git Insights](command:git_insights_show_commit?sha2245ab)",
+            crate::core::engine::EditorHoverSource::Annotation,
+            false,
+            false,
+        );
+        let mut h = harness(engine, 900, 600);
+        h.driver.render();
+        assert!(
+            h.driver.screen_contains("sha2245ab"),
+            "precondition: the blame annotation hover body must paint; \
+             screen was {:?}",
+            h.driver.painted_texts()
+        );
+
+        let (rect, uri) = h
+            .editor_hover_link_rects
+            .borrow()
+            .first()
+            .cloned()
+            .expect("the popup's command link must have painted a hit rect");
+        assert_eq!(uri, "command:git_insights_show_commit?sha2245ab");
+
+        // The real user gesture: move onto the link before clicking it —
+        // this must not be the dwell-dismiss that closes the popup out from
+        // under a pointer travelling towards its own link (suspect #1).
+        h.driver.dispatch(quadraui::UiEvent::MouseMoved {
+            position: quadraui::Point::new(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0),
+            buttons: quadraui::ButtonMask::default(),
+        });
+        h.driver.render();
+        assert!(
+            h.driver.screen_contains("sha2245ab"),
+            "moving the pointer onto the popup's own link must not dismiss \
+             it before the click lands; screen was {:?}",
+            h.driver.painted_texts()
+        );
+
+        h.driver.dispatch(quadraui::UiEvent::MouseDown {
+            widget: None,
+            button: quadraui::MouseButton::Left,
+            position: quadraui::Point::new(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0),
+            modifiers: quadraui::Modifiers::default(),
+        });
+        h.driver.render();
+
+        assert!(
+            h.driver.screen_contains("INSIGHTS_OPENED:sha2245ab"),
+            "a single left click on the blame hover's `command:` link must \
+             reach the Git Insights plugin command — opening the matching \
+             commit — not be a no-op (#2245); screen was {:?}",
+            h.driver.painted_texts()
+        );
+        assert!(
+            !h.driver.screen_contains("sha2245ab — Alice"),
+            "the hover popup itself must be dismissed once its link has \
+             navigated; screen was {:?}",
+            h.driver.painted_texts()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **#2245 acceptance test** (GTK: links in the Git Insights blame hover
+    /// popup don't open the commit). Reproduces the real extension's shape,
+    /// not a simplified stand-in — see the bundled `git-insights` extension's
+    /// `blame.lua` (`build_hover`) and `show.lua` (`GitShow`):
+    ///
+    /// - the hover body is set via `vimcode.editor.set_hover` from a
+    ///   `cursor_move` hook, then set *again* from a second async event
+    ///   (`blame_diff_result`) that adds a 12-line `**Changes**` fenced code
+    ///   block — pushing the popup past its 20-row visible cap, so it must
+    ///   be scrolled to reach the action links, exactly like the real hover;
+    /// - the action line carries **two** `command:` links side by side
+    ///   (`[Open Commit](command:GitShow?...)   |   [Copy Hash](command:
+    ///   GitCopyHash?...)`), with a trailing commit-URL link below them;
+    /// - the popup is shown through the real dwell path
+    ///   (`Engine::editor_hover_mouse_move` → `poll_editor_hover` →
+    ///   `show_editor_hover_at_inner`), armed by a plain `MouseMoved`
+    ///   dispatch — never by calling `Engine::show_editor_hover` directly,
+    ///   so a dwell-dismiss or re-show race (suspect #1) could actually show
+    ///   up here;
+    /// - "Open Commit" is a real, loaded `GitShow` command that calls
+    ///   `vimcode.panel.reveal`, exactly like the real extension — not a
+    ///   stub that just sets a message, so a broken command dispatch
+    ///   (suspect #4) could actually show up here;
+    /// - the click lands on the *painted* "Open Commit" glyphs
+    ///   (`GtkDriver::find`), not on the cached `editor_hover_link_rects`
+    ///   entry, so a paint/hit-test pixel-geometry mismatch (suspect #2)
+    ///   could actually fail this test.
+    ///
+    /// The buffer's single line is left empty on purpose: hovering anywhere
+    /// on its row is "past the end of the real text" — the annotation/
+    /// ghost-text condition `Engine::editor_hover_mouse_move` requires for
+    /// plugin hover content — without depending on GTK's separate,
+    /// already-documented limitation around resolving pixels past the end
+    /// of *non-empty* real text against Pango's layout of the editable run
+    /// (see `issue_1750_editor_hover_dwell`'s module doc above); that is a
+    /// quadraui-side gap unrelated to this issue's click-routing question.
+    ///
+    /// Passes unmodified against this branch: the shared
+    /// `route_editor_hover_popup_click` / `apply_editor_hover_popup_route`
+    /// rung (`src/render/editor_hover_rung.rs`) and the dwell arm in
+    /// `src/app/dispatch.rs` are both plain `src/app/`/`src/render/` code,
+    /// reached identically by GTK and TUI — there is no backend-specific
+    /// divergence in this path for this shape to catch.
+    #[test]
+    fn blame_hover_dwell_single_click_on_scrolled_command_link_opens_the_insights_panel_2245() {
+        let dir = std::env::temp_dir().join(format!(
+            "vimcode_test_2245_gtk_real_shape_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("git_insights.lua"),
+            r#"
+            vimcode.on("panel_focus", function(name)
+                if name ~= "git_log" then return end
+                vimcode.panel.set_items("git_log", "Log", {
+                    {
+                        text = "ZQXW2245 fix the blame hover",
+                        hint = "sha2245ab",
+                        id = "sha2245ab",
+                    },
+                })
+            end)
+
+            vimcode.command("GitShow", function(hash)
+                vimcode.panel.reveal("git_log", "Log", hash)
+            end)
+
+            vimcode.command("GitCopyHash", function(hash)
+                vimcode.message("Copied " .. hash)
+            end)
+
+            local function actions_md()
+                return "[Open Commit](command:GitShow?sha2245ab)   |   " ..
+                    "[Copy Hash](command:GitCopyHash?sha2245ab)"
+            end
+
+            vimcode.on("cursor_move", function(_)
+                vimcode.editor.set_hover(1,
+                    "`sha2245ab` \u{2022} Alice \u{2022} 2 days ago\n\n" ..
+                    "Fix the blame hover\n\n---\n\n" .. actions_md())
+            end)
+
+            vimcode.on("blame_diff_result", function(_)
+                local changed = {}
+                for i = 1, 12 do
+                    table.insert(changed, "+ changed line " .. i)
+                end
+                vimcode.editor.set_hover(1,
+                    "`sha2245ab` \u{2022} Alice \u{2022} 2 days ago\n\n" ..
+                    "Fix the blame hover\n\n---\n\n**Changes**\n\n```\n" ..
+                    table.concat(changed, "\n") .. "\n```\n\n---\n\n" ..
+                    actions_md() ..
+                    "\n\n[`sha2245ab`](https://example.com/commit/sha2245ab)")
+            end)
+            "#,
+        )
+        .unwrap();
+        let mut pm = crate::core::plugin::PluginManager::new().unwrap();
+        pm.load_plugins_dir(&dir, &[]);
+        assert!(
+            pm.plugins.iter().all(|p| p.error.is_none()),
+            "fixture plugin must load cleanly: {:?}",
+            pm.plugins.iter().map(|p| &p.error).collect::<Vec<_>>()
+        );
+
+        let mut engine = Engine::new_for_test();
+        engine.set_plugin_manager(pm);
+        // The real `vimcode.panel.register("git_log", ...)` top-level call
+        // harvests into `Engine::ext_panels` only through the higher-level
+        // extension-loading path (`Engine::load_extensions`'s "harvest panel
+        // registrations" step) that calls `mgr.panels` into `self.ext_panels`
+        // — `set_plugin_manager` alone, used directly here like every other
+        // fixture in this file, does not reach it. Registering here mirrors
+        // what that step would have produced; `GitShow`/`panel_focus` above
+        // still run through the real plugin runtime this test is for.
+        engine.ext_panels.insert(
+            "git_log".to_string(),
+            crate::core::plugin::PanelRegistration {
+                name: "git_log".to_string(),
+                title: "GIT LOG".to_string(),
+                icon: '\u{f1d3}',
+                fallback_icon: Some('L'),
+                sections: vec!["Log".to_string()],
+                toolbar: Vec::new(),
+            },
+        );
+        engine
+            .ext_panel_sections_expanded
+            .insert("git_log".to_string(), vec![true]);
+        engine.settings.hover_delay = 1;
+        if !engine.app_shell.sidebar_visible() {
+            engine.app_shell.toggle_sidebar();
+        }
+
+        // The real plugin's own event order: `cursor_move` sets the basic
+        // hover first, the async diff result replaces it with the fuller
+        // one — both complete well before the user's mouse ever reaches
+        // the annotation, exactly like the real `git blame`/`git log -p`
+        // subprocess round-trips finishing long before a human moves the
+        // mouse there.
+        engine.fire_cursor_move_hook_now();
+        engine.plugin_event("blame_diff_result", "");
+        assert!(
+            engine
+                .editor_hover_content
+                .get(&0)
+                .is_some_and(|md| md.contains("**Changes**")),
+            "precondition: the async blame_diff_result hook must have \
+             replaced the basic hover with the fuller one, {:?}",
+            engine.editor_hover_content.get(&0)
+        );
+
+        let mut h = harness(engine, 1200, 800);
+        h.driver.render();
+        assert!(
+            !h.driver.screen_contains("Fix the blame hover"),
+            "precondition: no hover is visible before the mouse dwells over \
+             the annotation; screen was {:?}",
+            h.driver.painted_texts()
+        );
+
+        let (text_x, row_y) = {
+            let layout = h.screen_layout.borrow();
+            let win = h.engine.borrow().active_window_id();
+            let rw = layout
+                .as_ref()
+                .expect("a frame must have painted")
+                .windows
+                .iter()
+                .find(|w| w.window_id == win)
+                .expect("the active pane must be in the layout");
+            let cw = h.painted_char_width();
+            (
+                rw.rect.x + (rw.gutter_char_width as f64 + 1.0) * cw,
+                rw.rect.y + 5.0,
+            )
+        };
+
+        h.driver.dispatch(quadraui::UiEvent::MouseMoved {
+            position: quadraui::Point::new(text_x as f32, row_y as f32),
+            buttons: quadraui::ButtonMask::default(),
+        });
+        h.driver.render();
+        assert!(
+            !h.driver.screen_contains("Fix the blame hover"),
+            "precondition: the popup must not appear before the dwell delay \
+             elapses and a tick polls it; screen was {:?}",
+            h.driver.painted_texts()
+        );
+
+        // No key press, no click — only time passing and the idle poll the
+        // real GTK runner drives on its own timer.
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        h.engine.borrow_mut().poll_idle();
+        h.driver.render();
+        assert!(
+            h.driver.screen_contains("Fix the blame hover"),
+            "dwelling over the blame annotation with no intervening key \
+             press or click must paint the hover popup once the dwell \
+             timer elapses, through the real `vimcode.editor.set_hover` + \
+             dwell path (#2245); painted: {:?}",
+            h.driver.painted_texts()
+        );
+
+        // The code block pushes the popup past its 20-row visible cap —
+        // scroll to the bottom so the action links are actually painted,
+        // exactly like a user would have to scroll to reach them.
+        h.engine.borrow_mut().editor_hover_set_scroll(usize::MAX);
+        h.driver.render();
+
+        let (link_x, link_y) = h.driver.find("Open Commit").expect(
+            "the painted \"Open Commit\" link must be visible once the \
+             popup is scrolled to its bottom",
+        );
+
+        // The real user gesture: move onto the link from elsewhere before
+        // clicking it — must not be the dwell-dismiss that closes the
+        // popup out from under a pointer travelling towards its own link
+        // (suspect #1), and must land on the glyphs GTK actually painted,
+        // not wherever a cached rect claims they are (suspect #2).
+        h.driver.dispatch(quadraui::UiEvent::MouseMoved {
+            position: quadraui::Point::new(link_x, link_y),
+            buttons: quadraui::ButtonMask::default(),
+        });
+        h.driver.render();
+        assert!(
+            h.driver.screen_contains("Open Commit"),
+            // The popup is scrolled to its bottom here, so "Fix the blame
+            // hover" (the summary line, near the top of the content) is
+            // off-screen regardless of dismiss state — "Open Commit" is the
+            // one marker that is both painted at this scroll position and
+            // only exists while the popup itself is up.
+            "moving the pointer onto the popup's own link must not dismiss \
+             it before the click lands; screen was {:?}",
+            h.driver.painted_texts()
+        );
+
+        h.driver.dispatch(quadraui::UiEvent::MouseDown {
+            widget: None,
+            button: quadraui::MouseButton::Left,
+            position: quadraui::Point::new(link_x, link_y),
+            modifiers: quadraui::Modifiers::default(),
+        });
+        h.driver.render();
+
+        assert_eq!(
+            h.engine.borrow().ext_panel_active.as_deref(),
+            Some("git_log"),
+            "a single left click on the blame hover's \"Open Commit\" link \
+             must reach the real `GitShow` plugin command and switch the \
+             sidebar to the Git Insights panel (#2245)"
+        );
+        assert!(
+            h.driver.screen_contains("ZQXW2245 fix the blame hover"),
+            "the Insights panel must paint the commit the hover's link \
+             pointed at, not just some panel; painted: {:?}",
+            h.driver.painted_texts()
+        );
+        assert!(
+            !h.driver.screen_contains("Open Commit"),
+            "the hover popup itself must be dismissed once its link has \
+             navigated; screen was {:?}",
+            h.driver.painted_texts()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Grabbing the hover popup's scrollbar thumb must preserve the cursor's
@@ -20289,32 +21149,20 @@ mod engine_key_from_ui_gtk_tests {
             }
             px
         };
-        let nothing_selected = sample(&mut h);
-
-        // First PageDown: nothing selected -> row 0 (`(1, 0)` via
-        // `sc_selected_from_sidebar_system`, verified while writing this
-        // test). Establishes a starting selection so the second PageDown
-        // below has somewhere to move *from*.
-        press(&mut h, Key::Named(NamedKey::PageDown), Modifiers::default());
-        h.driver.render();
+        // The panel's first focus selects row 0 of the first non-empty
+        // section, so the initial paint already highlights row 0.
         let at_row_0 = sample(&mut h);
-        assert_ne!(
-            nothing_selected, at_row_0,
-            "PageDown decoded via the shared `engine_key_from_ui` \
-             (\"Page_Down\") must move the SC sidebar's selection and \
-             repaint the highlight"
-        );
 
-        // Second PageDown: row 0 -> row 2 (the last row — all three fit in
-        // one page at this window height).
+        // PageDown: row 0 -> row 2 (the last row — all three fit in one
+        // page at this window height).
         press(&mut h, Key::Named(NamedKey::PageDown), Modifiers::default());
         h.driver.render();
         let at_row_2 = sample(&mut h);
         assert_ne!(
             at_row_0, at_row_2,
-            "a second PageDown must move the selection further (row 0 -> \
-             row 2), not clamp back to where the first PageDown already \
-             landed"
+            "PageDown decoded via the shared `engine_key_from_ui` \
+             (\"Page_Down\") must move the SC sidebar's selection from row \
+             0 to row 2 and repaint the highlight"
         );
 
         // PageUp: row 2 -> row 0 — the return trip, proving `NamedKey::
@@ -20327,7 +21175,7 @@ mod engine_key_from_ui_gtk_tests {
             after_up, at_row_0,
             "PageUp decoded via the shared `engine_key_from_ui` (\"Page_Up\") \
              must move the selection back to row 0, matching the highlight \
-             the first PageDown produced"
+             painted when the panel first gained focus"
         );
     }
 
@@ -23756,113 +24604,6 @@ mod find_in_selection {
         assert!(
             !h.driver.screen_contains("1 of 3"),
             "navigation must not repaint out-of-selection matches; painted: {:?}",
-            h.driver.painted_texts()
-        );
-    }
-}
-
-/// A `buttons` row's keyboard sub-focus, on GTK — the backend twin
-/// of `tui_main::app_on_tui_tests::tests::issue_2146_plugin_ui_row_sub_focus`'s
-/// identically-shaped TUI test, proving the fix is the shared
-/// `render::plugin_view_to_form_with_row_focus` path, not something that
-/// only happens to work on one backend.
-#[cfg(test)]
-mod issue_2146_plugin_ui_row_sub_focus_gtk {
-    use super::*;
-
-    /// Loads `code` as a Lua plugin from a per-test temp dir — mirrors
-    /// `panel_surfaces`'s sibling `load_plugin_for_test` helper above.
-    fn engine_with_plugin(unique: &str, code: &str) -> Engine {
-        let dir = std::env::temp_dir().join(format!(
-            "vc_gtk_2146_row_focus_{unique}_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join(format!("{unique}.lua")), code).unwrap();
-        let mut engine = Engine::new();
-        let mut mgr = crate::core::plugin::PluginManager::new()
-            .unwrap_or_else(|e| panic!("failed to create PluginManager: {e}"));
-        mgr.load_plugins_dir(&dir, &[]);
-        assert!(
-            mgr.plugins[0].error.is_none(),
-            "fixture plugin must load cleanly: {:?}",
-            mgr.plugins[0].error
-        );
-        engine.set_plugin_manager(mgr);
-        let _ = std::fs::remove_dir_all(&dir);
-        engine
-    }
-
-    /// A `buttons` row of two enabled buttons: `Right` moves the sub-focus
-    /// from the first (`Cancel`) to the second (`Connect`) — painted as
-    /// that button's own label getting wrapped in `‹…›` — and `Enter` then
-    /// activates `Connect`, not `Cancel`.
-    #[test]
-    fn right_then_enter_on_a_buttons_row_activates_the_second_button_on_gtk() {
-        let engine = engine_with_plugin(
-            "rowfocus_buttons_gtk",
-            r#"
-            _G.clicked = "none"
-            vimcode.ui.register_view("rowfocus_buttons_2146_gtk", {
-                title = "Row Focus Buttons",
-                render = function()
-                    return {
-                        fields = {
-                            { type = "label", id = "status", label = "clicked:" .. _G.clicked },
-                            { type = "buttons", id = "actions", buttons = {
-                                { id = "cancel", label = "Cancel" },
-                                { id = "connect", label = "Connect" },
-                            } },
-                        },
-                    }
-                end,
-                on_event = function(_ctx, ev)
-                    if ev.kind == "ButtonClicked" then
-                        _G.clicked = ev.widget_id
-                        vimcode.ui.refresh("rowfocus_buttons_2146_gtk")
-                    end
-                end,
-            })
-            vimcode.command("ZqOpenRowFocusButtonsGtk", function(_)
-                vimcode.ui.open_view("rowfocus_buttons_2146_gtk")
-            end)
-            "#,
-        );
-        let mut h = harness(engine, 1400, 900);
-        h.driver.render();
-
-        h.driver.type_char(':');
-        for c in "ZqOpenRowFocusButtonsGtk".chars() {
-            h.driver.type_char(c);
-        }
-        h.driver.press_named(quadraui::NamedKey::Enter);
-        h.driver.render();
-
-        assert!(
-            h.driver.screen_contains("‹Cancel›")
-                && h.driver.screen_contains("Connect")
-                && !h.driver.screen_contains("‹Connect›"),
-            "opening the view must seed the row's sub-focus on its first \
-             button, painted as a `‹…›`-wrapped label; painted: {:?}",
-            h.driver.painted_texts()
-        );
-
-        h.driver.press_named(quadraui::NamedKey::Right);
-        h.driver.render();
-        assert!(
-            h.driver.screen_contains("‹Connect›") && !h.driver.screen_contains("‹Cancel›"),
-            "Right must move the row's sub-focus to the second button, \
-             and off the first; painted: {:?}",
-            h.driver.painted_texts()
-        );
-
-        h.driver.press_named(quadraui::NamedKey::Enter);
-        h.driver.render();
-        assert!(
-            h.driver.screen_contains("clicked:connect"),
-            "Enter must activate the sub-focused button (`connect`), not \
-             the row's first (`cancel`); painted: {:?}",
             h.driver.painted_texts()
         );
     }

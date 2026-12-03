@@ -403,7 +403,6 @@ impl quadraui::ShellApp for App {
         // what reached the canvas.
         presence.dialog = screen.dialog.is_some() && !self.native_dialog_shown.get();
         presence.settings_modal = engine.settings_modal_open;
-        presence.plugin_view_modal = engine.plugin_view_modal.is_some();
 
         // Measure the title-bar band whenever the Command Center rung
         // is live, independent of whether `FrameOp::MenuRow` itself composes.
@@ -724,11 +723,8 @@ impl quadraui::ShellApp for App {
                 }
 
                 // ── Find/replace overlay ────────────────────────────────────────
-                // Confirmed to open in engine state with nothing painting on GTK.
-                // Unlike quickfix/panel_hover there was a dead painter to port —
-                // `draw.rs::draw_find_replace_popup` — but it routed through a rect the
-                // rasteriser ignores; calling `DrawsPrimitives::draw_primitive` directly
-                // (same trait method TUI calls) is simpler and identical in effect.
+                // Paints the `FindReplacePanel` through the same
+                // `DrawsPrimitives::draw_primitive` call TUI uses.
                 render::FrameOp::FindReplace => {
                     if let Some(ref find_replace) = screen.find_replace {
                         render::paint_find_replace_rung(backend, find_replace, popup_viewport);
@@ -764,6 +760,7 @@ impl quadraui::ShellApp for App {
                             y as f32,
                             lh,
                         );
+                        let fixed_height = engine.picker_source.has_fixed_height_popup();
                         let rect = render::paint_picker_rung(
                             backend,
                             picker,
@@ -771,6 +768,7 @@ impl quadraui::ShellApp for App {
                             scrim_rect,
                             &(self.units.picker)(lh as f32),
                             &theme,
+                            fixed_height,
                         );
                         // Hand the *painted* rect to the click/drag handlers.
                         self.picker_popup_rect.set(Some(rect));
@@ -910,25 +908,6 @@ impl quadraui::ShellApp for App {
                     composed.push(render::FrameOp::SettingsModal);
                 }
 
-                // ── Plugin-view modal ───────────────────────────────────────────
-                // `vimcode.ui.open_view(name, {location = "modal"})`: scrim,
-                // then the view in a centred panel — all in the shared
-                // `render::paint_plugin_view_modal`.
-                render::FrameOp::PluginViewModal => {
-                    let scrim_rect =
-                        render::modal_scrim_rect(&engine, &el, popup_viewport.width, y as f32, lh);
-                    render::fill_solid(backend, scrim_rect, render::MODAL_SCRIM_COLOR);
-                    let modal_rect = render::plugin_view_modal_rect(popup_viewport, cw as f32);
-                    backend.set_editor_font(&editor_family, editor_size_pt);
-                    render::paint_plugin_view_modal(&engine, modal_rect, &theme, backend);
-                    if let Some(px) =
-                        resolve_editor_line_height_px(&engine.settings, backend, editor_size_pt)
-                    {
-                        quadraui::Backend::set_current_line_height(backend, px);
-                    }
-                    composed.push(render::FrameOp::PluginViewModal);
-                }
-
                 // ── Modal dialog ────────────────────────────────────────────────
                 // Same story as the context menu: invisible AND undismissable by mouse
                 // under ShellApp — `dialog.is_some()` stayed true forever. Modal rungs
@@ -1018,6 +997,11 @@ impl quadraui::ShellApp for App {
         if self.engine.borrow().menu_bar_toggleable {
             self.sync_runner_sidebar_visibility(ctx);
         }
+        // Unlike the visibility sync above, not gated on `menu_bar_toggleable`
+        // — every backend's `Engine::open_folder`/`restore_session_files` can
+        // change the shadow's *width* via `Engine::apply_saved_sidebar_width`,
+        // so every backend needs this choke point, not just the cell profile.
+        self.sync_runner_sidebar_width(ctx);
         self.paint_active_accent(ctx);
         if self.exit_requested.get() {
             return quadraui::Reaction::Exit;
@@ -1118,6 +1102,12 @@ impl quadraui::ShellApp for App {
             }
         }
         self.sync_runner_sidebar_visibility(ctx);
+        self.sync_runner_sidebar_width(ctx);
+        // A mouse click (`ItemClicked`/activation) can flip
+        // `engine.activity_bar_focused` off (`Engine::activity_bar_activate`)
+        // without going through `App::run_post_key_epilogue` at all, so this
+        // path needs the same keyboard-highlight sync that rung does.
+        render::sync_runner_activity_bar_keyboard_state(&self.engine.borrow(), ctx);
         // `ShellAdapter::handle` consumes `PanelChanged`/`SidebarHidden` for
         // top-row panels and never calls `Self::handle`. This call ensures
         // `render::sync_menu_bar_title_row` runs on every path, so any future

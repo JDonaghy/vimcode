@@ -1,0 +1,5 @@
+name = "ui-sandbox-default"
+display_name = "UI Sandbox Default"
+description = "Fixture extension with no [ui] section, exercising the v3 UI sandbox's default allow-list through the real Engine::plugin_init load path, for tests/test_extension_harness.rs."
+version = "0.1.0"
+scripts = ["init.lua"]

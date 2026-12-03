@@ -226,12 +226,11 @@ impl Engine {
     /// `buffer_id` as `direction`'s sibling (`new_first` picks which side)
     /// of the window being left. Shared by `split_window_with_new_first`
     /// (file/current-buffer splits, `<C-w>s`/`<C-w>v`/`:split`) and
-    /// `Engine::open_plugin_view_split` (`vimcode.ui.open_view(name,
-    /// {location = "split"/"vsplit"})`) — both need the same "new window,
-    /// `split_at`, give both siblings an accurate initial viewport size"
-    /// dance (see the inline comment below for why the sizing matters);
-    /// only how `buffer_id` itself was produced differs between the two
-    /// callers.
+    /// `Engine::open_plugin_ui_split` (`vimcode.ui.open(tree, {placement =
+    /// "split"})`) — both need the same "new window, `split_at`, give both
+    /// siblings an accurate initial viewport size" dance (see the inline
+    /// comment below for why the sizing matters); only how `buffer_id`
+    /// itself was produced differs between the two callers.
     pub(crate) fn split_active_window_for_buffer(
         &mut self,
         buffer_id: BufferId,
@@ -2133,13 +2132,6 @@ impl Engine {
                 let card_id = *card_id;
                 self.run_board_action_by_name(&action, card_id);
             }
-            ContextMenuTarget::PluginView { .. } => {
-                // `action` is the registered command name
-                // `open_plugin_view_context_menu` populated the menu from,
-                // so confirming it is just running that command — the same
-                // dispatch path `:name` and the command palette use.
-                self.execute_command(&action);
-            }
         }
 
         Some(action)
@@ -3619,6 +3611,7 @@ impl Engine {
         }
         // Prefer per-workspace session if one exists for cwd
         let ws_session = SessionState::load_for_workspace(&self.cwd.clone());
+        self.apply_saved_sidebar_width(&ws_session);
 
         // Merge workspace file positions into current session.
         if !ws_session.open_files.is_empty() || ws_session.group_layout.is_some() {

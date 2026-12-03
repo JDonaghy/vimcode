@@ -24,14 +24,15 @@
 //! always takes. The spec file runs in a **second, independent** `mlua::Lua`
 //! that only knows the small `t.*` assertion API this module registers
 //! (see [`install_assertion_api`]); it never touches `vimcode.*` directly.
-//! A [`crate::core::plugin_ui::PluginView`] crossing from the engine's view
-//! cache into the spec VM goes through `serde_json::Value` (see
-//! [`json_to_lua`]), not a shared Lua registry key, because the two `Lua`
-//! instances are unrelated interpreters.
+//! The two `Lua` instances are unrelated interpreters — a spec only ever
+//! observes the extension's effect through what it painted (`t.screen`/
+//! `t.contains`/`t.cell`) or through its own `vimcode.command`-registered
+//! commands (`t.command`), never by reaching across into the engine's Lua
+//! state directly.
 //!
 //! The full `t.*` surface a spec sees: `t.keys`, `t.command`, `t.wait_for`,
-//! `t.screen`/`t.contains`/`t.cell`, `t.click`/`t.click_text`, `t.view`,
-//! and `t.stub_command` — see [`install_assertion_api`] for each one's doc.
+//! `t.screen`/`t.contains`/`t.cell`, `t.click`/`t.click_text`, and
+//! `t.stub_command` — see [`install_assertion_api`] for each one's doc.
 //!
 //! # Process stubbing
 //!
@@ -493,40 +494,6 @@ fn print_extension_load_diagnostics(engine: &Rc<RefCell<Engine>>) {
     }
 }
 
-/// Convert a `serde_json::Value` into an `mlua::Value` in `lua` — the
-/// bridge [`run_spec`]'s `t.view()` uses to hand a
-/// [`crate::core::plugin_ui::PluginView`] (already `Serialize`, see that
-/// type's own doc) across from the engine's cache into the spec's
-/// independent `Lua`. See this module's top doc, "The two Lua VMs".
-fn json_to_lua<'lua>(lua: &'lua Lua, value: &serde_json::Value) -> LuaResult<LuaValue<'lua>> {
-    match value {
-        serde_json::Value::Null => Ok(LuaValue::Nil),
-        serde_json::Value::Bool(b) => Ok(LuaValue::Boolean(*b)),
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Ok(LuaValue::Integer(i))
-            } else {
-                Ok(LuaValue::Number(n.as_f64().unwrap_or(0.0)))
-            }
-        }
-        serde_json::Value::String(s) => Ok(LuaValue::String(lua.create_string(s)?)),
-        serde_json::Value::Array(items) => {
-            let t = lua.create_table()?;
-            for (i, item) in items.iter().enumerate() {
-                t.set((i + 1) as i64, json_to_lua(lua, item)?)?;
-            }
-            Ok(LuaValue::Table(t))
-        }
-        serde_json::Value::Object(map) => {
-            let t = lua.create_table()?;
-            for (k, v) in map {
-                t.set(k.as_str(), json_to_lua(lua, v)?)?;
-            }
-            Ok(LuaValue::Table(t))
-        }
-    }
-}
-
 /// Register the whole `t.*` assertion API described in this module's doc
 /// as a global Lua table named `t`.
 fn install_assertion_api<A: quadraui::AppLogic + 'static>(
@@ -680,29 +647,6 @@ fn install_assertion_api<A: quadraui::AppLogic + 'static>(
                         cell.set("italic", style.modifiers.contains(Modifier::ITALIC))?;
                         cell.set("underline", style.modifiers.contains(Modifier::UNDERLINED))?;
                         Ok(LuaValue::Table(cell))
-                    }
-                    None => Ok(LuaValue::Nil),
-                }
-            })?,
-        )?;
-    }
-
-    // t.view(id) — the widget tree a `vimcode.ui.register_view(id, ...)`
-    // extension is currently showing, re-rendered fresh. nil if `id`
-    // names no registered view.
-    {
-        let h = harness.clone();
-        t.set(
-            "view",
-            lua.create_function(move |lua, id: String| {
-                let hb = h.borrow();
-                hb.engine.borrow_mut().refresh_plugin_view(&id);
-                let view = hb.engine.borrow().plugin_views.get(&id).cloned();
-                match view {
-                    Some(view) => {
-                        let json = serde_json::to_value(&view)
-                            .map_err(|e| LuaError::RuntimeError(format!("t.view: {e}")))?;
-                        json_to_lua(lua, &json)
                     }
                     None => Ok(LuaValue::Nil),
                 }

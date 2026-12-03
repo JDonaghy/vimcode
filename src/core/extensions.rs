@@ -105,6 +105,51 @@ pub struct ExtensionManifest {
     /// `">=0.15.0"` to mean a minimum, as this field's own name implies.
     #[serde(default)]
     pub requires_vimcode: Option<String>,
+    /// Sandbox allow-list for this extension's v3 UI usage: which
+    /// `ui.widget`/`ui.tree` kinds its scripts may build, and which host
+    /// services (`vimcode.http`, `vimcode.loop.spawn`, `vimcode.terminal`)
+    /// they may call. See [`UiConfig`] for the default this takes when the
+    /// manifest has no `[ui]` section at all.
+    #[serde(default)]
+    pub ui: UiConfig,
+}
+
+/// Sandbox allow-list for an extension's v3 UI usage, declared as a
+/// manifest `[ui]` section:
+///
+/// ```toml
+/// [ui]
+/// kinds = ["switch", "tree"]
+/// services = ["http", "process", "terminal"]
+/// ```
+///
+/// `kinds` is **conservative by default**: omitting the whole `[ui]`
+/// section, or `kinds` within it, means "declares none" — an extension
+/// must opt in to every `ui.widget`/`ui.tree` kind its scripts build.
+/// `services` defaults the other way, to **every known host service**:
+/// `vimcode.http`, `vimcode.loop.spawn` and `vimcode.terminal` predate
+/// this sandbox, and every extension installed before it existed calls
+/// them with no `[ui]` section at all, so an empty/omitted `services`
+/// keeps that working rather than breaking it. Declaring `services`
+/// explicitly switches to an allow-list of just the names listed — the
+/// same opt-in `kinds` already uses. Calling an undeclared kind or
+/// service raises a Lua error naming it rather than silently running or
+/// silently no-op'ing. See
+/// `crate::core::plugin::PluginManager::load_extension_dir`, which is where
+/// this is enforced.
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
+pub struct UiConfig {
+    /// `ui.widget`/`ui.tree` kind names (e.g. `"switch"`, `"tree"`) this
+    /// extension's scripts may build. Empty — the default — means none.
+    #[serde(default)]
+    pub kinds: Vec<String>,
+    /// Host service names this extension's scripts may call through:
+    /// `"http"` (`vimcode.http.*`), `"process"` (`vimcode.loop.spawn`),
+    /// `"terminal"` (`vimcode.terminal.*`). Empty/omitted — the default —
+    /// means *every* host service is allowed; see this struct's own doc
+    /// for why that default differs from `kinds`'s.
+    #[serde(default)]
+    pub services: Vec<String>,
 }
 
 /// Comment style override specified in an extension manifest `[comment]` section.
@@ -1338,6 +1383,39 @@ refresh_command = ["example-tool", "board", "--json"]
         let m = ExtensionManifest::parse(toml).expect("should parse");
         let board = m.board.expect("board provider config should be present");
         assert_eq!(board.poll_interval_secs, 30);
+    }
+
+    #[test]
+    fn ui_config_absent_from_toml_defaults_to_empty_allow_lists() {
+        let toml = r#"
+name = "no-ui-section"
+display_name = "No UI Section"
+"#;
+        let m = ExtensionManifest::parse(toml).expect("should parse");
+        assert!(m.ui.kinds.is_empty());
+        assert!(m.ui.services.is_empty());
+    }
+
+    #[test]
+    fn ui_config_parses_declared_kinds_and_services() {
+        let toml = r#"
+name = "has-ui-section"
+display_name = "Has UI Section"
+
+[ui]
+kinds = ["switch", "tree"]
+services = ["http", "process", "terminal"]
+"#;
+        let m = ExtensionManifest::parse(toml).expect("should parse");
+        assert_eq!(m.ui.kinds, vec!["switch".to_string(), "tree".to_string()]);
+        assert_eq!(
+            m.ui.services,
+            vec![
+                "http".to_string(),
+                "process".to_string(),
+                "terminal".to_string()
+            ]
+        );
     }
 
     #[test]

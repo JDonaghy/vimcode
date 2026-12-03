@@ -3,3 +3,6 @@ display_name = "Stub Demo"
 description = "Fixture extension exercising process stubbing (vimcode.loop.spawn), for tests/test_extension_harness.rs."
 version = "0.1.0"
 scripts = ["init.lua"]
+
+[ui]
+kinds = ["text_display"]

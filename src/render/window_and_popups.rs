@@ -116,12 +116,12 @@ pub struct RenderedWindow {
     pub cursorline: bool,
     /// Per-window status line (Vim-style), or `None` when the setting is off.
     pub status_line: Option<WindowStatusLine>,
-    /// Set when this window's buffer hosts a `vimcode.ui.register_view` view
-    /// as an editor-area tab, naming the view. `lines`/`cursor`/every other
+    /// Set when this window's buffer hosts a `vimcode.ui.open` view as an
+    /// editor-area tab, naming the view. `lines`/`cursor`/every other
     /// buffer-content field is left at its `build_rendered_window`-`empty()`
-    /// default when this is `Some` — the window's content is a `Form`,
-    /// painted by `App::paint_editor_windows_rung` instead of the editor widget,
-    /// not buffer text.
+    /// default when this is `Some` — the window's content is the view's
+    /// placed widget, painted by `App::paint_editor_windows_rung` instead
+    /// of the editor widget, not buffer text.
     pub plugin_view: Option<String>,
 }
 
@@ -532,9 +532,29 @@ pub fn editor_hover_to_quadraui_rich_text(
 /// scaled by `unit_w`. This only affects link *hit-region* precision, not
 /// paint — the rasteriser re-measures glyphs itself when drawing.
 ///
-/// `unit_w` / `unit_h` are `1.0, 1.0` for TUI (cell-native) or
-/// `char_width, line_height` in pixels for GTK. `popup_x` / `popup_y` /
-/// `viewport` must already be expressed in that same space.
+/// `unit_w` is `1.0` for TUI (cell-native) or `char_width` in pixels for
+/// GTK; used only for horizontal (`content_w`) math, where the caller's
+/// value already agrees with what the rasteriser paints.
+///
+/// The row pitch is *not* taken from the caller's `_editor_unit_h`
+/// argument (kept only so this still shares `paint_editor_popups`'s one
+/// `unit_w`/`unit_h` pair with its sibling popups). `draw_widget_plain`
+/// paints this popup through quadraui's `draw_dyn`, whose own
+/// `primitive_layout_ctx` sizes every row against
+/// `backend.measure_text("M", FontRole::Chrome).1` — the popup's real
+/// chrome-font glyph height — not `Backend::line_height()` (the *editor*
+/// monospace font's row height, which `_editor_unit_h` carries on pixel
+/// backends and which can be, and on GTK is, a different value).
+/// Building this function's own hit-region layout from `_editor_unit_h`
+/// instead put every row after the first at the wrong y — by one row's
+/// worth of drift per row — so a tall, scrolled popup's links painted
+/// many pixels away from where a click actually landed. Re-measuring the
+/// same probe glyph quadraui's own paint path already measures keeps the
+/// two in lock-step on every backend; TUI's `measure_text` ignores
+/// `role` and always returns `1.0`, so this is a no-op there.
+///
+/// `popup_x` / `popup_y` / `viewport` must already be expressed in the
+/// same pixel/cell space as `unit_w`/the row pitch above.
 ///
 /// Returns `(link_rects, popup_bounds, scrollbar_hit)` — all `quadraui::Rect`,
 /// in the caller's units — for mouse hit-testing. Called by the shared
@@ -548,7 +568,7 @@ pub fn editor_hover_popup_paint(
     viewport: quadraui::Rect,
     theme: &Theme,
     unit_w: f32,
-    unit_h: f32,
+    _editor_unit_h: f32,
 ) -> (
     Vec<(quadraui::Rect, String)>,
     Option<quadraui::Rect>,
@@ -557,6 +577,13 @@ pub fn editor_hover_popup_paint(
     if eh.line_text.is_empty() {
         return (vec![], None, None);
     }
+    // See this function's doc: the row pitch must match what `draw_dyn`'s
+    // own layout ctx paints with, not the caller's (editor-font-derived)
+    // `_editor_unit_h`.
+    let unit_h = backend
+        .measure_text("M", quadraui::FontRole::Chrome)
+        .1
+        .max(1.0);
     let popup = editor_hover_to_quadraui_rich_text(eh, theme);
     let content_w = ((eh.popup_width as f32) * unit_w)
         .max(10.0 * unit_w)

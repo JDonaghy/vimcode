@@ -1305,6 +1305,13 @@ const MAX_MACRO_RECURSION: usize = 100;
 /// Number of context lines to keep visible around diff changes when hiding unchanged sections.
 const DIFF_CONTEXT_LINES: usize = 3;
 
+/// Construction-time placeholder for the shadow `app_shell`'s sidebar width
+/// and [`Engine::default_sidebar_width_lh`] — neither field's own doc's
+/// "no backend `UnitProfile` is known yet" default means anything on its
+/// own; it just has to be the same literal in both places until `App::
+/// shell_config` corrects it to the real per-backend default.
+const SIDEBAR_WIDTH_PLACEHOLDER_LH: f32 = 30.0;
+
 /// Per-line diff status used by the two-way diff feature (`:diffthis` / `:diffsplit`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiffLine {
@@ -1545,9 +1552,8 @@ pub enum DebugSidebarSection {
 /// `Problems` and `Output` as placeholders (no diagnostics/channel content
 /// is wired up yet); `DebugOutput` and `Terminal` only appear once there is
 /// something to show (a running debug session / an open terminal); `Plugin`
-/// appears once a `vimcode.ui.register_view` view has been docked via
-/// `Engine::open_plugin_view_dock` (`vimcode.ui.open_view(name, {location =
-/// "dock"})`).
+/// appears once a `vimcode.ui.open(tree, {placement = "panel"})` widget has
+/// been docked via `Engine::open_plugin_ui_dock`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum BottomPanelKind {
     /// Placeholder — no diagnostics content is wired up yet.
@@ -1555,12 +1561,8 @@ pub enum BottomPanelKind {
     /// Placeholder — no output-channel content is wired up yet.
     Output,
     DebugOutput,
-    /// A `vimcode.ui.register_view` view docked into the bottom panel,
-    /// named by the view's registration name. Reused by name — docking the
-    /// same view twice re-focuses this one rather than creating another
-    /// (`Engine::open_plugin_view_dock`), the dock's twin of
-    /// `Engine::active_plugin_view_tab`'s "no duplicate tabs" behavior for
-    /// editor-area tabs.
+    /// A `vimcode.ui.open(tree, {placement = "panel"})` widget docked into
+    /// the bottom panel, named by the view's own minted name.
     Plugin(String),
     #[default]
     Terminal,
@@ -1706,15 +1708,6 @@ pub enum ContextMenuTarget {
     /// `Engine::run_board_action_by_name`.
     Board {
         card_id: quadraui::WidgetId,
-    },
-    /// A right-clicked row inside a `vimcode.ui.register_view` view's body.
-    /// Items are every command the view's plugin registered with
-    /// `vimcode.command(name, fn, { context_menu = view_name, ... })` —
-    /// see `Engine::open_plugin_view_context_menu`. Confirming one runs the
-    /// command through `Engine::execute_command`, the same dispatch path
-    /// the command palette and menu bar use.
-    PluginView {
-        view_name: String,
     },
 }
 
@@ -2013,33 +2006,6 @@ pub struct ExplorerRow {
     pub path: PathBuf,
     pub is_dir: bool,
     pub is_expanded: bool,
-}
-
-/// State for inline rename editing in the explorer sidebar.
-#[derive(Debug, Clone)]
-pub struct ExplorerRenameState {
-    /// The file/directory being renamed.
-    pub path: PathBuf,
-    /// Current text input (the new name).
-    pub input: String,
-    /// Byte-offset cursor position within `input`.
-    pub cursor: usize,
-    /// Byte-offset selection anchor (if different from cursor, text between
-    /// `selection_anchor` and `cursor` is selected).  `None` = no selection.
-    pub selection_anchor: Option<usize>,
-}
-
-/// State for inline new-file/folder creation in the explorer sidebar.
-#[derive(Debug, Clone)]
-pub struct ExplorerNewEntryState {
-    /// The directory under which the new entry will be created.
-    pub parent_dir: PathBuf,
-    /// Current text input (the new name).
-    pub input: String,
-    /// Byte-offset cursor position within `input`.
-    pub cursor: usize,
-    /// Whether creating a folder (true) or a file (false).
-    pub is_folder: bool,
 }
 
 /// One panel in a VSCode-style editor-group split.
@@ -2921,42 +2887,6 @@ struct PluginTimerEntry {
     seq: u64,
 }
 
-/// An in-progress header-divider drag on a `ViewBody::Table`-kind plugin
-/// view. Armed by `route_plugin_view_table_click` on a `HeaderDivider` hit,
-/// consulted by `continue_plugin_view_table_resize_drag` on every later
-/// `MouseMoved`, and cleared on `MouseUp`.
-///
-/// Carries `host` even though the resulting width override itself is
-/// host-independent (`plugin_view_table_col_overrides` is keyed by view
-/// name only): the sidebar and a Tab can host the same view at once, and
-/// `host` is how `continue_plugin_view_table_resize_drag` and the Tab-side
-/// router (`try_route_tab_plugin_table_drag` in `src/app/mouse_tabs.rs`)
-/// each confirm a `MouseMoved`/`MouseUp` belongs to *their* host's drag
-/// before acting on it, rather than both reacting to the same armed drag.
-pub(crate) struct PluginTableColumnDrag {
-    pub view: String,
-    pub host: PluginViewHost,
-    /// The column to the left of the dragged divider, as returned by
-    /// `quadraui::DataTableHit::HeaderDivider`.
-    pub col: usize,
-    /// The view's painted rect the drag is armed against, which puts the
-    /// pointer into the table's own coordinate space on every later move.
-    pub rect: quadraui::Rect,
-    /// The resolved table layout the gesture starts from.
-    ///
-    /// `quadraui::DataTableLayout::drag_divider` is a pure function of the
-    /// pointer position *relative to the layout it is called on*, and that is
-    /// what makes a drag reversible: the dragged column's width plus the
-    /// slack-absorbing last column's are the pre-gesture pair on every move,
-    /// so dragging back to the starting pointer position restores the
-    /// starting widths exactly.
-    pub layout: quadraui::DataTableLayout,
-    /// The snapshot of `Engine::plugin_view_table_col_overrides` for `view`
-    /// the gesture starts from — the `overrides` argument `drag_divider`
-    /// expects alongside `layout`.
-    pub overrides: Vec<Option<f32>>,
-}
-
 pub struct Engine {
     // --- Multi-buffer/window state ---
     pub buffer_manager: BufferManager,
@@ -3494,6 +3424,40 @@ pub struct Engine {
     /// clearing it there keeps a stale one-shot launch condition from
     /// outliving the launch it described.
     file_argument_startup: bool,
+    /// The clamped sidebar width restored from the current workspace's saved
+    /// session (set by [`Engine::apply_saved_sidebar_width`]), if any.
+    /// `None` when no workspace has been restored yet, or its saved
+    /// session never resized the sidebar — in which case [`Engine::
+    /// apply_saved_sidebar_width`] resets [`Self::app_shell`]'s width to
+    /// [`Self::default_sidebar_width_lh`] instead of leaving whichever width
+    /// is already sitting there.
+    ///
+    /// `self.app_shell.sidebar_width()` already carries this same value
+    /// once restored (that's what every resize path — mouse drag, Alt+Left/
+    /// Right — reads and mutates). `App::shell_config` reads this field to
+    /// tell "a session genuinely restored a width" apart from "this
+    /// workspace never saved one", so a workspace that was never resized
+    /// still opens at the correct per-backend default
+    /// (`UnitProfile::sidebar_width_lh`) rather than whatever `self.
+    /// app_shell` happened to be constructed with.
+    pub(crate) sidebar_width_restored_lh: Option<f32>,
+    /// The real per-backend sidebar-width default, once known.
+    ///
+    /// `self.app_shell`'s own construction-time default
+    /// (`quadraui::ShellView::new`'s hardcoded line-height multiple) is a
+    /// backend-agnostic placeholder, not any particular backend's real
+    /// default width — that real default (`UnitProfile::sidebar_width_lh`)
+    /// is only known once `App::units` is built, after the engine already
+    /// exists. `App::shell_config` writes the real value here the moment it
+    /// learns it, so every *later* call to [`Engine::apply_saved_sidebar_
+    /// width`] (an "Open Folder"/recent-workspace switch mid-session, not
+    /// just the one at startup) can reset to a workspace with no saved
+    /// width's correct default — not whichever width another workspace
+    /// happens to have left `self.app_shell` at. Still the
+    /// construction-time placeholder until `shell_config` runs once; that is
+    /// harmless because `shell_config`'s own startup-time default comes
+    /// straight from `self.units.sidebar_width_lh`, never from this field.
+    pub(crate) default_sidebar_width_lh: f32,
     /// Snapshot of user settings before any workspace/folder overlay was applied.
     /// Set when entering a workspace, restored when leaving. `None` if no overlay active.
     pub base_settings: Option<Box<Settings>>,
@@ -4911,143 +4875,11 @@ pub struct Engine {
     pub ext_panel_selected: usize,
     /// Scroll offset for the extension panel.
     pub ext_panel_scroll_top: usize,
-    /// Last widget tree each `vimcode.ui.register_view` view's `render` callback
-    /// returned, by view name.
-    ///
-    /// Presence in this map is what makes an `ext:` panel paint a
-    /// `quadraui::Form` (through [`Engine::plugin_view_form_controller`]) instead
-    /// of the `ExtPanelItem` tree rows a `vimcode.panel.register` panel paints.
-    /// The map is seeded when the `PluginManager` is attached, so a view-backed
-    /// panel is distinguishable from a tree panel before its first render.
+    /// Every currently-open `vimcode.ui.open` view, by its own minted name:
+    /// a [`crate::core::plugin_ui::PluginView`] naming the single
+    /// `quadraui` widget it currently places (decoded fresh out of
+    /// `PluginManager::ui_widget(id)` on every paint, not stored here).
     pub plugin_views: HashMap<String, crate::core::plugin_ui::PluginView>,
-    /// The shared `quadraui::ScrolledForm` a plugin view is painted through —
-    /// the same compose-tier host the Settings panel uses, so neither backend
-    /// needs per-backend row geometry for plugin UI.
-    pub plugin_view_form_controller: std::cell::RefCell<crate::render::FormHost>,
-    /// The exact rect the last frame painted the plugin view's form into, cached
-    /// for the click router (same contract as
-    /// [`Engine::settings_form_rect`](Self::settings_form_rect)).
-    pub plugin_view_form_rect: std::cell::Cell<quadraui::Rect>,
-    /// Recursion bound for `Engine::refresh_plugin_view` — a `render` callback
-    /// may call `vimcode.ui.refresh`, which re-enters it.
-    pub(crate) plugin_view_render_depth: u32,
-    /// Local text-edit state for whichever plugin-view `Text`/`Password`/
-    /// `TextArea` field currently has keyboard focus — in the
-    /// sidebar or in an editor-area tab, never both: only one surface can
-    /// hold keyboard focus at a time, so one field suffices. vimcode owns
-    /// cursor/selection here; Lua sees only the committed value
-    /// (`ViewEventKind::TextChanged`/`TextCommitted`) — see `core::plugin_ui`'s
-    /// module doc for why the ABI never hands a plugin a cursor offset.
-    /// Primed on focus (`Engine::plugin_view_focus_field`) from the field's
-    /// then-current declared value; cleared on blur.
-    pub plugin_view_text_edit: Option<crate::core::plugin_ui::PluginViewTextEditState>,
-    /// Local interaction state for whichever plugin-view `combo_box` field
-    /// currently has keyboard focus — the `combo_box` twin of
-    /// `plugin_view_text_edit`, same "one field suffices, only one surface
-    /// holds focus" reasoning. quadraui's `ScrolledForm` keeps no shadow
-    /// cache of its own for `FieldKind::ComboBox` (unlike `FieldKind::
-    /// DatePicker`'s scrub position), so vimcode supplies the embedded
-    /// `quadraui::ComboBox`'s `text`/`open`/`highlighted` fresh from here
-    /// every render — see
-    /// [`crate::core::plugin_ui::PluginViewComboBoxEditState`]'s doc. Created
-    /// on demand by the first key that touches a focused `combo_box` field;
-    /// cleared on blur, commit (Enter) or cancel (Escape).
-    pub plugin_view_combo_edit: Option<crate::core::plugin_ui::PluginViewComboBoxEditState>,
-    /// The on-screen layout (field rect, plus the open dropdown's own
-    /// bounds and per-option rects) the last frame painted
-    /// `plugin_view_combo_edit`'s field into, keyed by `(view, field_id)` and
-    /// cached for the click router the same way
-    /// `plugin_view_modal_rect`/`plugin_view_*_form_rect` cache their own
-    /// paint-time geometry — a live `Backend` (needed to resolve it via
-    /// `ScrolledForm::field_rect`) isn't available at click time.
-    ///
-    /// Unlike those per-host cells, this one is shared across all four form
-    /// hosts (tab, sidebar, dock, modal) because `plugin_view_combo_edit`
-    /// itself is global — only one field can hold keyboard focus at a time.
-    /// All hosts paint in the same frame, so the key lets a host that isn't
-    /// painting the edited view tell the cache is simply not its own,
-    /// rather than clearing it out from under whichever host *did* just
-    /// cache it: `None`, or `Some` keyed by a different `(view, field_id)`,
-    /// is left untouched. `None` whenever no `combo_box` field is being
-    /// edited or its dropdown is closed. Written by
-    /// `render::paint_plugin_view_combo_box_dropdown`; read by
-    /// `render::route_plugin_view_combo_box_dropdown_click`.
-    pub plugin_view_combo_dropdown_layout:
-        std::cell::RefCell<Option<(String, String, crate::core::plugin_ui::ComboDropdownLayout)>>,
-    /// Local interaction state for whichever plugin-view `number_input`
-    /// field currently has keyboard focus — the `number_input` twin of
-    /// `plugin_view_combo_edit`, same "quadraui's `ScrolledForm` keeps no
-    /// shadow cache of its own" reasoning. Created on demand by the first
-    /// digit typed into a focused `number_input` field; cleared on blur,
-    /// a stepper step/commit (Enter) or cancel (Escape) — see
-    /// [`crate::core::plugin_ui::PluginViewNumberEditState`]'s doc.
-    pub plugin_view_number_edit: Option<crate::core::plugin_ui::PluginViewNumberEditState>,
-    /// Flat selection index for a `vimcode.ui.register_view` view hosted as an
-    /// editor-area tab — the tab twin of `ext_panel_selected`. Kept separate
-    /// from `ext_panel_selected` (rather than shared) because the sidebar and a
-    /// tab can be showing *different* views at once; only one may hold keyboard
-    /// focus, but both may be painted in the same frame, and sharing one index
-    /// would let moving the sidebar's selection visibly move the tab's
-    /// highlighted row (or vice versa) even when the two views differ.
-    pub plugin_view_tab_selected: usize,
-    /// Scroll offset for a plugin view hosted as an editor-area tab — the tab
-    /// twin of `ext_panel_scroll_top`, kept separate for the same reason as
-    /// `plugin_view_tab_selected`.
-    pub plugin_view_tab_scroll_top: usize,
-    /// The `quadraui::ScrolledForm` an editor-tab-hosted plugin view is
-    /// painted through — kept separate from `plugin_view_form_controller`
-    /// (the sidebar's) so a simultaneously-visible sidebar view and tab view
-    /// don't overwrite each other's cached click-routing geometry.
-    pub plugin_view_tab_form_controller: std::cell::RefCell<crate::render::FormHost>,
-    /// The exact rect the last frame painted the editor-tab-hosted plugin
-    /// view's form into (tab twin of `plugin_view_form_rect`).
-    pub plugin_view_tab_form_rect: std::cell::Cell<quadraui::Rect>,
-    /// View names `Engine::open_plugin_view_tab` couldn't refresh immediately
-    /// (it always runs nested inside the `vimcode.ui.open_view` Lua call that
-    /// triggered it, since that call is only reachable from within another live
-    /// callback). Drained by `Engine::with_plugin_dispatch` the moment depth
-    /// returns to `0`, the same "defer until the outer call returns" fix
-    /// `vimcode.ui.refresh` already uses for the identical reentrancy problem
-    /// via `PluginCallContext::plugin_view_refresh` — this field exists only
-    /// because `open_plugin_view_tab` runs through the immediate (`live_engine`)
-    /// API, which has no `PluginCallContext` to queue into.
-    pub(crate) plugin_view_tab_pending_refresh: Vec<String>,
-    /// The shared `quadraui::TreeView` a `ViewBody::Tree`-kind plugin
-    /// view is painted through in the sidebar — the `Tree` twin of
-    /// `plugin_view_form_controller`. Selection is a `TreePath` (an index
-    /// chain into the plugin-declared `ViewTreeNode` hierarchy), resolved
-    /// back to the node's own id via `ViewTreeNode::resolve` rather than a
-    /// flat index, which would be unstable across expand/collapse.
-    ///
-    /// Its own `WidgetId` (set once at construction, `"plugin-view-tree"`)
-    /// deliberately names the *sidebar's plugin-tree host slot*, not
-    /// whichever view currently occupies it — unlike `render::plugin_view_
-    /// to_list`/`_to_table`/`_to_text_display`, which rebuild a fresh,
-    /// per-view-namespaced widget every paint, this controller is one
-    /// long-lived object reused across whichever `Tree`-kind view is
-    /// active, so a per-view id would have to change out from under a
-    /// live, possibly-retained widget identity every time the active view
-    /// switched.
-    pub plugin_view_tree_controller: std::rc::Rc<std::cell::RefCell<crate::render::TreeHost>>,
-    /// Tab twin of `plugin_view_tree_controller`, kept separate for the same
-    /// reason `plugin_view_tab_form_controller` is kept separate from
-    /// `plugin_view_form_controller`.
-    pub plugin_view_tab_tree_controller: std::rc::Rc<std::cell::RefCell<crate::render::TreeHost>>,
-    /// The list-local `ListViewLayout` the `ListView` widget resolved in the
-    /// last frame that painted a `ViewBody::List`-kind plugin view in the sidebar, alongside
-    /// the rect it was resolved against — same "paint caches, click reads"
-    /// split as `Engine::ext_panel_tree_layout` / `Engine::board_layout`.
-    /// `selected_idx`/`scroll_offset` are *not* re-derived from here; they
-    /// live on `ext_panel_selected`/`ext_panel_scroll_top`, reused verbatim
-    /// from the field-stack view (both are "vimcode-owned flat interaction
-    /// state for whichever body the active view currently has").
-    #[allow(clippy::type_complexity)]
-    pub plugin_view_list_layout:
-        std::cell::RefCell<Option<(quadraui::Rect, quadraui::ListViewLayout)>>,
-    /// Tab twin of `plugin_view_list_layout`.
-    #[allow(clippy::type_complexity)]
-    pub plugin_view_tab_list_layout:
-        std::cell::RefCell<Option<(quadraui::Rect, quadraui::ListViewLayout)>>,
     /// The list-local `ListViewLayout` the `ListView` widget resolved in the
     /// last frame that painted the welcome panel's recent-folders list (`EditorOp::Welcome`), alongside
     /// the rect it was resolved against — same "paint caches, click reads"
@@ -5067,199 +4899,17 @@ pub struct Engine {
     /// the `Button`/`ListView` focus flags so the highlight tracks what
     /// Enter would do.
     pub welcome_focus: WelcomeFocus,
-    /// The `Backend::data_table_layout` cached from the last frame that
-    /// painted a `ViewBody::Table`-kind plugin view in the sidebar.
-    /// Tab twin is `plugin_view_tab_table_layout`.
-    #[allow(clippy::type_complexity)]
-    pub plugin_view_table_layout:
-        std::cell::RefCell<Option<(quadraui::Rect, quadraui::DataTableLayout)>>,
-    /// Tab twin of `plugin_view_table_layout`.
-    #[allow(clippy::type_complexity)]
-    pub plugin_view_tab_table_layout:
-        std::cell::RefCell<Option<(quadraui::Rect, quadraui::DataTableLayout)>>,
-    /// The `ChartLayout` returned by `DrawsPrimitives::draw_primitive` for the last
-    /// frame that painted a `ViewBody::Chart`-kind plugin view in the
-    /// sidebar. Unlike `plugin_view_table_layout`, no rect is carried
-    /// alongside it: `ChartLayout` is already in the ABSOLUTE frame (see
-    /// `DrawsPrimitives::draw_primitive`'s doc), so there's nothing to shift click
-    /// coordinates by. `Chart` has no scroll or persistent selection state
-    /// of its own (unlike `List`/`Table`), so this is the only piece of
-    /// plugin-view-chart state `Engine` needs to carry.
-    pub plugin_view_chart_layout: std::cell::RefCell<Option<quadraui::ChartLayout>>,
-    /// Tab twin of `plugin_view_chart_layout`.
-    pub plugin_view_tab_chart_layout: std::cell::RefCell<Option<quadraui::ChartLayout>>,
-    /// The chrome line height `DrawsPrimitives::draw_primitive` actually
-    /// painted a `ViewBody::MessageList`-kind sidebar view's rows at, for
-    /// `route_plugin_view_message_list_click`'s `MessageList::hit_test`
-    /// call. Unlike `ListView`/`DataTable`/`Chart`, `MessageList` has no
-    /// `Backend::*_layout` entry point of its own returning a hit-testable
-    /// geometry — this vimcode-owned row math is the only one there is, so
-    /// it must use the exact line height the paint call used. A live
-    /// `Backend::measure()` queried later, at click time, is not that
-    /// value: `GtkBackend::current_line_height` is a transient per-paint-
-    /// call field, already overwritten by whatever else the frame paints
-    /// after the sidebar, which would otherwise resolve a click against
-    /// the wrong row.
-    pub plugin_view_message_list_line_height: std::cell::Cell<f32>,
-    /// Tab twin of `plugin_view_message_list_line_height`.
-    pub plugin_view_tab_message_list_line_height: std::cell::Cell<f32>,
-    /// Column-width overrides for `ViewBody::Table`-kind views, keyed by
-    /// view name and indexed by column — mirrors
-    /// `quadraui::DataTable::column_overrides` exactly, recomputed by
-    /// `quadraui::DataTableLayout::drag_divider` as the user drags a header
-    /// divider. Deliberately **not** split into a sidebar/tab twin pair like
-    /// every other piece of plugin-view-table state above: a column's width
-    /// is a property of the table's layout, which a plugin shares across
-    /// whichever host currently displays it, not of which host holds
-    /// keyboard focus right now (the thing the twin pairs exist to track).
-    pub plugin_view_table_col_overrides: HashMap<String, Vec<Option<f32>>>,
-    /// The active sort for `ViewBody::Table`-kind views, keyed by view name:
-    /// `(column, direction)`, absent when the table is painted in the
-    /// plugin's declared row order. Cycled by a header click
-    /// (unsorted → ascending → descending → unsorted).
-    ///
-    /// vimcode owns the row order because `quadraui::DataTable::sort` is
-    /// indicator-only — quadraui paints the arrow glyph on the sorted header
-    /// and never reorders `rows`. Keyed by view name and not split into a
-    /// sidebar/tab twin pair for the same reason
-    /// `plugin_view_table_col_overrides` isn't: a sort is a property of the
-    /// table the plugin declared, shared by whichever host displays it.
-    pub plugin_view_table_sort: HashMap<String, (usize, quadraui::SortDirection)>,
-    /// The multi-selection set for a `multi_select: true` `ViewBody::Table`-
-    /// kind view, keyed by view name and holding *declared* row indices
-    /// (stable across a header-sort reorder, matching `ItemSelected::index`'s
-    /// own convention) — sorted ascending and deduplicated, the same
-    /// guarantee `quadraui::apply_selection_gesture` already returns.
-    /// Additive to (never a replacement for) the single-row cursor
-    /// `Engine::plugin_view_selected` tracks: both update on every click, so
-    /// a plugin that ignores `multi_select` sees exactly the behaviour it
-    /// always has. Keyed by view name and not split into a sidebar/tab twin
-    /// pair for the same reason `plugin_view_table_col_overrides` isn't — a
-    /// multi-selection is a property of the table the plugin declared, shared
-    /// by whichever host displays it.
-    pub plugin_view_table_multi_selected: HashMap<String, Vec<usize>>,
-    /// The anchor row a `Shift`-extended range selection is measured from,
-    /// keyed by view name alongside `plugin_view_table_multi_selected`. Set
-    /// to the clicked row's *display* position (not its declared index) on
-    /// every non-range gesture (`Replace`/`Toggle`) so the next
-    /// `Shift`-click always ranges contiguously over the rows the user can
-    /// see on screen — the only space `quadraui::SelectionGesture::Range`'s
-    /// `lo..=hi` can safely span once a header sort has reordered the rows.
-    /// The resulting display-position range is mapped through the active
-    /// row order back to declared indices before it's stored or dispatched.
-    /// A stored position can outlive the rows it indexed — a plugin may
-    /// `ui.refresh` a shorter row set between two gesture clicks — so
-    /// readers clamp it to the current row count.
-    pub plugin_view_table_selection_anchor: HashMap<String, usize>,
-    /// The in-progress header-divider drag on a `ViewBody::Table`-kind view,
-    /// if any — see `PluginTableColumnDrag`'s doc for its fields' meaning.
-    pub(crate) plugin_view_table_resize_drag: Option<PluginTableColumnDrag>,
-    /// The selected *column* within a `ViewBody::Table`-kind view's selected
-    /// row, in the sidebar. Separate from `ext_panel_selected` (which is the
-    /// row) because a table author may mark more than one column `editable`
-    /// — without this, `Enter` could only ever reach the *first* editable
-    /// column, since there was nothing else to disambiguate which one the user
-    /// meant. Clamped to a valid editable column on every row/view change by
-    /// `Engine::plugin_view_table_col` rather than stored pre-clamped, the same
-    /// "read-time clamp" contract `Engine::plugin_view_selected` uses.
-    pub ext_panel_table_col: usize,
-    /// Tab twin of `ext_panel_table_col`, kept separate for the same reason
-    /// `plugin_view_tab_selected` is kept separate from `ext_panel_selected`.
-    pub plugin_view_tab_table_col: usize,
-    /// Flat selection index for a `vimcode.ui.register_view` view docked into
-    /// the bottom panel (`Engine::open_plugin_view_dock`) — the dock twin of
-    /// `plugin_view_tab_selected`, kept separate for the same reason: the
-    /// sidebar, an editor tab and the dock can each be showing a different
-    /// view at once.
-    pub plugin_view_dock_selected: usize,
-    /// Scroll offset for a dock-hosted plugin view — the dock twin of
-    /// `plugin_view_tab_scroll_top`.
-    pub plugin_view_dock_scroll_top: usize,
-    /// The `quadraui::ScrolledForm` a dock-hosted plugin view is painted
-    /// through — the dock twin of `plugin_view_tab_form_controller`, kept
-    /// separate so a simultaneously-visible tab/sidebar view and the dock
-    /// view don't overwrite each other's cached click-routing geometry.
-    pub plugin_view_dock_form_controller: std::cell::RefCell<crate::render::FormHost>,
-    /// The exact rect the last frame painted the dock-hosted plugin view's
-    /// form into (dock twin of `plugin_view_tab_form_rect`).
-    pub plugin_view_dock_form_rect: std::cell::Cell<quadraui::Rect>,
-    /// Dock twin of `plugin_view_tab_table_col`. The dock does not yet paint
-    /// `Table`-kind views (only `Form` and `TextView` are wired), so this
-    /// is only reachable in practice via the generic per-host accessor
-    /// below — it exists purely to keep that accessor exhaustive over every
-    /// `PluginViewHost`.
-    pub plugin_view_dock_table_col: usize,
-    /// Which item (within its own `buttons`/`toggles` list) the keyboard
-    /// would activate next, when the sidebar's currently-focused field
-    /// (`ext_panel_selected`) is a `ViewFieldKind::Buttons`/`Toggles` row —
-    /// `Left`/`Right`/`h`/`l` move it, `Enter`/`Space` activates it.
-    /// `Engine::plugin_view_focus_field` reseeds this to the row's first
-    /// enabled item every time field-level focus moves, including onto the
-    /// same row again, so leaving and re-entering a row never remembers a
-    /// stale position. Meaningless (and never read) while the focused
-    /// field isn't one of those two kinds — same "only valid for its own
-    /// field kind" contract `ext_panel_table_col` already has for `Table`.
-    pub ext_panel_row_focus: usize,
-    /// Tab twin of `ext_panel_row_focus`, kept separate for the same reason
-    /// `plugin_view_tab_selected` is kept separate from `ext_panel_selected`.
-    pub plugin_view_tab_row_focus: usize,
-    /// Dock twin of `ext_panel_row_focus`.
-    pub plugin_view_dock_row_focus: usize,
-    /// The `vimcode.ui.register_view` view currently shown as a centred
-    /// modal over the editor (`Engine::open_plugin_view_modal`), if any.
-    /// There is a single modal slot: opening another view replaces it, and
-    /// opening the same view again just re-focuses it. While `Some`, the
-    /// modal owns every key (`Engine::handle_key`) and every click
-    /// (`App::handle_mouse_click_msg`) until `Escape`, an outside click or
-    /// `vimcode.ui.close_view` dismisses it.
-    pub plugin_view_modal: Option<String>,
-    /// Flat selection index for the modal-hosted plugin view — the modal
-    /// twin of `plugin_view_dock_selected`.
-    pub plugin_view_modal_selected: usize,
-    /// Scroll offset for the modal-hosted plugin view.
-    pub plugin_view_modal_scroll_top: usize,
-    /// The `quadraui::ScrolledForm` the modal-hosted plugin view is
-    /// painted through, kept separate from the tab/dock/sidebar controllers
-    /// so a view painted beneath the modal can't clobber its click geometry.
-    pub plugin_view_modal_form_controller: std::cell::RefCell<crate::render::FormHost>,
-    /// The exact rect the last frame painted the modal-hosted view's body
-    /// into — the click router hit-tests against this.
-    pub plugin_view_modal_form_rect: std::cell::Cell<quadraui::Rect>,
-    /// The whole rect (title bar included) the last frame painted the
-    /// plugin-view modal into — a click inside it never dismisses the modal.
-    pub plugin_view_modal_rect: std::cell::Cell<quadraui::Rect>,
-    /// Modal twin of `plugin_view_dock_table_col` (kept for the per-host
-    /// accessor's exhaustiveness; the modal paints `Form` and `TextView`).
-    pub plugin_view_modal_table_col: usize,
-    /// Modal twin of `ext_panel_row_focus`.
-    pub plugin_view_modal_row_focus: usize,
-    /// Who owned the keyboard when the plugin-view modal took it, so
-    /// dismissing the modal hands focus back there instead of to the
-    /// editor. `None` whenever no modal is open.
-    pub(crate) plugin_view_modal_prev_focus: Option<PluginViewModalFocus>,
-    /// Every currently-open `location = "float"` view, keyed by name — see
-    /// `vimcode.ui.open_view`'s `"float"` location and
+    /// Every currently-open `placement = "float"` view, keyed by name — see
+    /// `vimcode.ui.open`'s `"float"` placement and
     /// `crate::core::plugin_ui::PluginViewFloatSpec`'s doc. Unlike the
-    /// dock/modal's single reusable slot, any number of floats may be open
-    /// at once under different names (e.g. a completion popup and a
-    /// signature-help popup together), so this is a map rather than flat
-    /// `Engine` fields the way `plugin_view_modal_*`/`bottom_panel_kind`
-    /// are. Populated by `Engine::open_plugin_view_float`, removed by
+    /// dock's single reusable slot, any number of floats may be open at
+    /// once under different names (e.g. a completion popup and a
+    /// signature-help popup together), so this is a map rather than a flat
+    /// `Engine` field the way `bottom_panel_kind` is. Populated by
+    /// `Engine::open_plugin_ui_float`, removed by
     /// `Engine::close_plugin_view_float` and by `Engine::close_plugin_view`
     /// when its `name` argument matches.
     pub(crate) plugin_views_float: HashMap<String, crate::core::plugin_ui::PluginViewFloatSpec>,
-    /// The `quadraui::ScrolledForm` a `location = "float"` view's
-    /// field-stack `Form` default is painted through — the float twin of
-    /// `plugin_view_modal_form_controller`. Any number of floats may be
-    /// open at once (`Self::plugin_views_float`'s doc), but they paint
-    /// sequentially within one frame, so one shared, repeatedly-repopulated
-    /// controller is enough: the same "one long-lived object reused by
-    /// whichever view is current" precedent `plugin_view_tab_form_controller`
-    /// already relies on for simultaneously-visible tab windows. A float
-    /// never holds keyboard focus today (`PluginViewHost::Float`'s doc), so
-    /// nothing reads this controller's cached click-routing geometry back —
-    /// only its paint output is observed.
-    pub plugin_view_float_form_controller: std::cell::RefCell<crate::render::FormHost>,
     /// Per-panel section expanded state.
     pub ext_panel_sections_expanded: HashMap<String, Vec<bool>>,
     /// Per-panel tree item expand state: (panel_name, item_id) → expanded.
@@ -5430,15 +5080,6 @@ pub struct Engine {
     /// until `setup` runs, so a check made before then degrades to "no
     /// capability", never a stale guess.
     pub backend_caps: quadraui::BackendCaps,
-
-    /// Inline rename state for the explorer sidebar.  When `Some`, the
-    /// sidebar row matching `path` should render an editable text input
-    /// instead of the plain filename.
-    pub explorer_rename: Option<ExplorerRenameState>,
-
-    /// Inline new-file/folder state for the explorer sidebar.  When `Some`,
-    /// a temporary editable row is inserted in the tree under `parent_dir`.
-    pub explorer_new_entry: Option<ExplorerNewEntryState>,
 
     // --- ShellView (activity bar + sidebar state) ---
     pub app_shell: quadraui::ShellView,
@@ -5702,6 +5343,8 @@ impl Engine {
             workspace_file: None,
             workspace_root: Some(cwd.clone()),
             file_argument_startup: false,
+            sidebar_width_restored_lh: None,
+            default_sidebar_width_lh: SIDEBAR_WIDTH_PLACEHOLDER_LH,
             base_settings: None,
             explorer_has_focus: false,
             search_has_focus: false,
@@ -6102,77 +5745,10 @@ impl Engine {
             ext_panel_selected: 0,
             ext_panel_scroll_top: 0,
             plugin_views: HashMap::new(),
-            plugin_view_form_controller: std::cell::RefCell::new(crate::render::FormHost::new(
-                "plugin-view",
-            )),
-            plugin_view_form_rect: std::cell::Cell::new(quadraui::Rect::new(0.0, 0.0, 0.0, 0.0)),
-            plugin_view_render_depth: 0,
-            plugin_view_text_edit: None,
-            plugin_view_combo_edit: None,
-            plugin_view_combo_dropdown_layout: std::cell::RefCell::new(None),
-            plugin_view_number_edit: None,
-            plugin_view_tab_selected: 0,
-            plugin_view_tab_scroll_top: 0,
-            plugin_view_tab_form_controller: std::cell::RefCell::new(crate::render::FormHost::new(
-                "plugin-view-tab",
-            )),
-            plugin_view_tab_form_rect: std::cell::Cell::new(quadraui::Rect::new(
-                0.0, 0.0, 0.0, 0.0,
-            )),
-            plugin_view_tab_pending_refresh: Vec::new(),
-            plugin_view_tree_controller: std::rc::Rc::new(std::cell::RefCell::new(
-                crate::render::TreeHost::new("plugin-view-tree"),
-            )),
-            plugin_view_tab_tree_controller: std::rc::Rc::new(std::cell::RefCell::new(
-                crate::render::TreeHost::new("plugin-view-tab-tree"),
-            )),
-            plugin_view_list_layout: std::cell::RefCell::new(None),
-            plugin_view_tab_list_layout: std::cell::RefCell::new(None),
             welcome_list_layout: std::cell::RefCell::new(None),
             welcome_button_layout: std::cell::RefCell::new(None),
             welcome_focus: WelcomeFocus::default(),
-            plugin_view_chart_layout: std::cell::RefCell::new(None),
-            plugin_view_tab_chart_layout: std::cell::RefCell::new(None),
-            plugin_view_message_list_line_height: std::cell::Cell::new(0.0),
-            plugin_view_tab_message_list_line_height: std::cell::Cell::new(0.0),
-            plugin_view_table_layout: std::cell::RefCell::new(None),
-            plugin_view_tab_table_layout: std::cell::RefCell::new(None),
-            plugin_view_table_col_overrides: HashMap::new(),
-            plugin_view_table_sort: HashMap::new(),
-            plugin_view_table_multi_selected: HashMap::new(),
-            plugin_view_table_selection_anchor: HashMap::new(),
-            plugin_view_table_resize_drag: None,
-            ext_panel_table_col: 0,
-            plugin_view_tab_table_col: 0,
-            plugin_view_dock_selected: 0,
-            plugin_view_dock_scroll_top: 0,
-            plugin_view_dock_form_controller: std::cell::RefCell::new(
-                crate::render::FormHost::new("plugin-view-dock"),
-            ),
-            plugin_view_dock_form_rect: std::cell::Cell::new(quadraui::Rect::new(
-                0.0, 0.0, 0.0, 0.0,
-            )),
-            plugin_view_dock_table_col: 0,
-            ext_panel_row_focus: 0,
-            plugin_view_tab_row_focus: 0,
-            plugin_view_dock_row_focus: 0,
-            plugin_view_modal: None,
-            plugin_view_modal_selected: 0,
-            plugin_view_modal_scroll_top: 0,
-            plugin_view_modal_form_controller: std::cell::RefCell::new(
-                crate::render::FormHost::new("plugin-view-modal"),
-            ),
-            plugin_view_modal_form_rect: std::cell::Cell::new(quadraui::Rect::new(
-                0.0, 0.0, 0.0, 0.0,
-            )),
-            plugin_view_modal_rect: std::cell::Cell::new(quadraui::Rect::new(0.0, 0.0, 0.0, 0.0)),
-            plugin_view_modal_table_col: 0,
-            plugin_view_modal_row_focus: 0,
-            plugin_view_modal_prev_focus: None,
             plugin_views_float: HashMap::new(),
-            plugin_view_float_form_controller: std::cell::RefCell::new(
-                crate::render::FormHost::new("plugin-view-float"),
-            ),
             ext_panel_sections_expanded: HashMap::new(),
             ext_panel_tree_expanded: HashMap::new(),
             ext_panel_input_text: HashMap::new(),
@@ -6211,8 +5787,6 @@ impl Engine {
             explorer_needs_refresh: false,
             pending_platform_actions: Vec::new(),
             backend_caps: quadraui::BackendCaps::empty(),
-            explorer_rename: None,
-            explorer_new_entry: None,
             // The panel list — order, ids, titles, tooltips — is built from
             // `sidebar::engine_app_shell_panel_definitions` rather than a
             // hand-transcribed literal, so this shadow `ShellView` (which
@@ -6223,7 +5797,7 @@ impl Engine {
             // truth must stay synchronized.
             app_shell: quadraui::ShellView::new(
                 sidebar::engine_app_shell_panel_definitions(),
-                30.0,
+                SIDEBAR_WIDTH_PLACEHOLDER_LH,
             )
             .with_status_bar_under_main_column(),
             file_watcher: None,
@@ -7581,7 +7155,6 @@ mod motions;
 mod panels;
 mod picker;
 mod plugins;
-pub(crate) use plugins::{PluginViewHost, PluginViewModalFocus};
 mod search;
 pub use search::{find_word_boundaries, SearchKeyResult};
 mod review_comment_ops;

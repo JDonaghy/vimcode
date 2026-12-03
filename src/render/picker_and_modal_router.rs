@@ -153,13 +153,21 @@ impl PickerGeometry {
     /// over — the combined editor area spanning every tab group, never a
     /// single group or the whole window). Anchored horizontally centred and
     /// near the top of `viewport`, targeting ~90 % of `viewport` in both
-    /// width and height. Height still tracks `item_count` rather than
-    /// unconditionally filling that 90 %, so a short result list gets a
-    /// short popup instead of stretching to fill the pane.
+    /// width and height.
+    ///
+    /// Height tracks `item_count` for a list-only picker, so a short
+    /// result list gets a short popup instead of stretching to fill the
+    /// pane. `fixed_height` (from the picker source, e.g.
+    /// [`crate::core::engine::PickerSource::has_fixed_height_popup`]) opts
+    /// out of that: the popup always claims the full row budget, whatever
+    /// the item count — including zero, before the first result — so a
+    /// source whose popup shows a preview pane never leaves it just a few
+    /// lines tall.
     pub fn compute(
         viewport: quadraui::Rect,
         item_count: usize,
         has_preview: bool,
+        fixed_height: bool,
         sizing: &PickerSizing,
     ) -> Self {
         // ~90 % of `viewport`'s width regardless of preview state — the
@@ -173,11 +181,16 @@ impl PickerGeometry {
             / sizing.line_h) as usize;
         let max_visible = row_budget.min(sizing.max_visible_cap);
         let visible_rows = item_count.min(max_visible);
+        let height_rows = if fixed_height {
+            max_visible
+        } else {
+            visible_rows
+        };
         // Even a 0- or 1-item result list must clear `min_popup_h`, or the
         // backend's paint call is a no-op and nothing (not even the title
         // or query box) reaches the screen.
         let min_h = sizing.min_popup_h.max(sizing.header_h);
-        let popup_h = (sizing.header_h + visible_rows as f32 * sizing.line_h)
+        let popup_h = (sizing.header_h + height_rows as f32 * sizing.line_h)
             .max(min_h)
             .min((viewport.height - sizing.top_margin).max(min_h));
         let popup_x = viewport.x + (viewport.width - popup_w).max(0.0) / 2.0;
@@ -1117,15 +1130,15 @@ pub fn apply_picker_row_click(engine: &mut Engine, idx: usize) {
 
 // ─── Plugin-view float click rung ───────────────────────────────────────────
 //
-// `vimcode.ui.open_view(name, {location = "float"})` overlays are, unlike
-// every other rung in this file, keyed by name rather than a single
-// engine-state flag: any number of distinctly named floats may be open at
-// once (`Engine::plugin_views_float`), each registered as its own
+// `vimcode.ui.open(tree, {placement = "float"})` overlays are, unlike every
+// other rung in this file, keyed by name rather than a single engine-state
+// flag: any number of distinctly named floats may be open at once
+// (`Engine::plugin_views_float`), each registered as its own
 // `quadraui::ModalStack` entry. Arbitration below walks the stack itself
 // instead of comparing against one painted rect.
 
 /// Widget-id prefix a plugin-view float's `quadraui::ModalStack` entry is
-/// registered under, keyed by its `vimcode.ui.register_view` name.
+/// registered under, keyed by the view's own minted name.
 pub(crate) const PLUGIN_VIEW_FLOAT_ID_PREFIX: &str = "plugin_view_float:";
 
 /// Recover the view name a plugin-view float's widget id was built from, or
@@ -1249,7 +1262,7 @@ mod tests {
         let viewport = quadraui::Rect::new(0.0, 0.0, 200.0, 50.0);
         // A result list long enough to saturate the row budget, so height
         // is governed by `max_visible_ratio` rather than `item_count`.
-        let geo = PickerGeometry::compute(viewport, 1000, false, &TUI_PICKER_SIZING);
+        let geo = PickerGeometry::compute(viewport, 1000, false, false, &TUI_PICKER_SIZING);
         assert_eq!(geo.popup_w, 180.0, "width must be exactly 90% of 200.0");
         assert_eq!(geo.popup_h, 45.0, "height must be exactly 90% of 50.0");
         // Centred horizontally, anchored at `top_margin` from the top.
@@ -1260,8 +1273,44 @@ mod tests {
         // it, the clamp still caps the width rather than letting it grow
         // unbounded on an implausibly wide terminal.
         let wide = quadraui::Rect::new(0.0, 0.0, 400.0, 50.0);
-        let geo_wide = PickerGeometry::compute(wide, 1000, false, &TUI_PICKER_SIZING);
+        let geo_wide = PickerGeometry::compute(wide, 1000, false, false, &TUI_PICKER_SIZING);
         assert_eq!(geo_wide.popup_w, TUI_PICKER_SIZING.width_clamp.1);
+    }
+
+    /// A `fixed_height` source (grep, the file finder) claims the full row
+    /// budget regardless of `item_count` — one item is exactly as tall as
+    /// a result list long enough to saturate the budget, and even zero
+    /// items (no query yet) is already at full height. A list-only source
+    /// (`fixed_height: false`) keeps tracking `item_count`, matching
+    /// [`crate::gtk::testing::picker_popup_height_scales_with_item_count`]'s
+    /// GTK-side coverage of the same list-only contract.
+    #[test]
+    fn picker_geometry_fixed_height_ignores_item_count() {
+        let viewport = quadraui::Rect::new(0.0, 0.0, 200.0, 50.0);
+        let many = PickerGeometry::compute(viewport, 1000, true, true, &TUI_PICKER_SIZING);
+        let one = PickerGeometry::compute(viewport, 1, true, true, &TUI_PICKER_SIZING);
+        let zero = PickerGeometry::compute(viewport, 0, true, true, &TUI_PICKER_SIZING);
+        assert_eq!(
+            one.popup_h, many.popup_h,
+            "a fixed-height source's popup must be exactly as tall with one \
+             result as with many"
+        );
+        assert_eq!(
+            zero.popup_h, many.popup_h,
+            "a fixed-height source's popup must already be at full height \
+             before any result exists"
+        );
+
+        // A list-only source (fixed_height: false) still tracks item_count,
+        // as it did before `fixed_height` existed.
+        let few = PickerGeometry::compute(viewport, 1, true, false, &TUI_PICKER_SIZING);
+        assert!(
+            few.popup_h < many.popup_h,
+            "a list-only source's popup must still shrink to its (short) \
+             result list: few={}, many={}",
+            few.popup_h,
+            many.popup_h
+        );
     }
 
     #[test]

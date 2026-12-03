@@ -69,6 +69,22 @@ fn highlights_by_line(
     per_line
 }
 
+impl PickerSource {
+    /// Does this source's popup use a **fixed** height — the full row
+    /// budget, whatever the item count, including zero before the first
+    /// result — rather than shrinking to fit the current result count?
+    ///
+    /// Grep/project search and the file finder both resolve a result to a
+    /// single file location and show it in a preview pane; a short result
+    /// list must not leave that pane just a few lines tall. Every other
+    /// source, including `Custom` (a plugin picker's preview is a per-item
+    /// fact, declared only once a result exists, not a property of the
+    /// source itself), keeps the content-sized height.
+    pub fn has_fixed_height_popup(&self) -> bool {
+        matches!(self, PickerSource::Files | PickerSource::Grep)
+    }
+}
+
 impl Engine {
     /// Replace the picker's query text wholesale, pinning the insertion
     /// cursor to the end. Every path that sets the whole string at once

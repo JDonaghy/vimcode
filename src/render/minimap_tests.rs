@@ -978,3 +978,68 @@ fn test_screen_layout_command_line() {
     );
     assert!(layout.command.show_cursor);
 }
+
+// ─── Command Center search label ───────────────────────────────────
+
+/// On a GUI backend, quadraui's own `CommandCenter` paint already draws
+/// `codicon::SEARCH` ahead of the label, so `build_command_center_view`
+/// must not also bake an icon glyph into the label text — not the old
+/// U+1F50D emoji, and not any other character in the colour-emoji block
+/// (U+1F300-U+1FAFF), the range no bundled chrome font covers.
+#[test]
+fn build_command_center_view_label_has_no_emoji_on_gui_backend() {
+    let prev = crate::icons::is_gui_backend();
+    crate::icons::set_gui_backend(true);
+
+    let cc = build_command_center_view(true, true, "my-project");
+
+    crate::icons::set_gui_backend(prev);
+
+    assert_eq!(
+        cc.search_label, "my-project",
+        "a GUI backend's search label must be the bare title -- quadraui \
+         paints the magnifier glyph itself"
+    );
+    assert!(
+        !cc.search_label
+            .chars()
+            .any(|c| ('\u{1f300}'..='\u{1faff}').contains(&c)),
+        "no character in the colour-emoji block may appear in a GUI \
+         Command Center label; got {:?}",
+        cc.search_label
+    );
+}
+
+/// The TUI's cell-paint path draws only `[label]`, with no icon of its
+/// own ahead of it (unlike the GUI backends' native paint), so the label
+/// keeps a leading glyph -- `icons::SEARCH`, not the old raw emoji.
+#[test]
+fn build_command_center_view_label_starts_with_search_icon_on_tui() {
+    let prev = crate::icons::is_gui_backend();
+    crate::icons::set_gui_backend(false);
+
+    let cc = build_command_center_view(true, true, "my-project");
+
+    crate::icons::set_gui_backend(prev);
+
+    let expected = format!("{} my-project", crate::icons::SEARCH.s());
+    assert_eq!(
+        cc.search_label, expected,
+        "a TUI search label must lead with icons::SEARCH's glyph, not a \
+         raw emoji"
+    );
+}
+
+/// An empty title (no cwd resolved yet) must still produce an empty
+/// label on every backend -- the search box itself must not paint, see
+/// `CommandCenterMeasure::from_char_width`'s empty-label handling.
+#[test]
+fn build_command_center_view_label_is_empty_for_empty_title() {
+    for gui in [true, false] {
+        let prev = crate::icons::is_gui_backend();
+        crate::icons::set_gui_backend(gui);
+        let cc = build_command_center_view(true, true, "");
+        crate::icons::set_gui_backend(prev);
+        assert_eq!(cc.search_label, "", "gui_backend={gui}");
+    }
+}

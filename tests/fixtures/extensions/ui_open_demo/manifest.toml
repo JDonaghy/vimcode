@@ -1,0 +1,8 @@
+name = "ui-open-demo"
+display_name = "UI Open Demo"
+description = "Fixture extension exercising vimcode.ui.open's four placements (panel/tab/split/float), for tests/test_extension_harness.rs."
+version = "0.1.0"
+scripts = ["init.lua"]
+
+[ui]
+kinds = ["status_bar"]

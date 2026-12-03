@@ -894,8 +894,8 @@ mod win_driver_tests {
     #[cfg_attr(target_os = "windows", test)]
     fn command_center_paints_on_a_window_chrome_backend() {
         let mut engine = plain_engine();
-        // A distinctive, non-default `cwd` so the Command Center's "🔍
-        // <project>" search label is unmistakable in `painted_texts()` —
+        // A distinctive, non-default `cwd` so the Command Center's
+        // `<project>` search label is unmistakable in `painted_texts()` —
         // mirrors the GTK/macOS sibling tests' identical fixture shape.
         engine.cwd = PathBuf::from("omnibar-fixture-1629");
 

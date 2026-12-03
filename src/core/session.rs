@@ -362,9 +362,19 @@ pub struct SessionState {
     #[serde(default)]
     pub explorer_visible: bool,
 
-    /// Sidebar panel width in pixels (GTK only, default 300)
-    #[serde(default = "default_sidebar_width")]
-    pub sidebar_width: i32,
+    /// Saved sidebar width, in the same unit `quadraui::ShellView::sidebar_width()`
+    /// works in (a line-height multiple, shared across every backend — see
+    /// `UnitProfile::sidebar_width_lh`'s doc). `None` means "use the
+    /// backend's default width".
+    ///
+    /// Renamed from a dead `sidebar_width: i32` field that stored raw GTK
+    /// pixels and nothing ever read: reusing that key under the new
+    /// `Option<f32>` type would have let an old session's pixel value
+    /// (wrong unit entirely) silently resolve into `Some(_)` here. The new
+    /// key simply doesn't match the old one, so an old session file (with
+    /// or without that dead field) always deserializes this as `None`.
+    #[serde(default)]
+    pub sidebar_width_lh: Option<f32>,
 
     /// Last opened files (future: cursor positions)
     #[serde(default)]
@@ -475,10 +485,6 @@ impl WindowGeometry {
     }
 }
 
-fn default_sidebar_width() -> i32 {
-    260
-}
-
 fn default_terminal_rows() -> u16 {
     12
 }
@@ -498,7 +504,7 @@ impl Default for SessionState {
                 maximized: false,
             },
             explorer_visible: false,
-            sidebar_width: default_sidebar_width(),
+            sidebar_width_lh: None,
             recent_files: Vec::new(),
             file_positions: HashMap::new(),
             open_files: Vec::new(),
@@ -1025,6 +1031,9 @@ mod tests {
     #[test]
     fn test_session_group_layout_backward_compat() {
         // Old session JSON (no group_layout field) should deserialize with group_layout = None.
+        // Also carries the dead `sidebar_width` *pixel* field (a different
+        // key/unit than the current `sidebar_width_lh`) — this must be ignored
+        // rather than misread as a line-height multiple.
         let json = r#"{
             "window": {"width": 800, "height": 600, "maximized": false},
             "explorer_visible": false,
@@ -1042,5 +1051,29 @@ mod tests {
         let session: SessionState = serde_json::from_str(json).unwrap();
         assert!(session.group_layout.is_none());
         assert_eq!(session.open_files, vec![PathBuf::from("/tmp/x.rs")]);
+        assert_eq!(
+            session.sidebar_width_lh, None,
+            "an old session file's dead `sidebar_width` pixel field must not \
+             be misread as the new `sidebar_width_lh` line-height multiple"
+        );
+    }
+
+    #[test]
+    fn test_sidebar_width_lh_round_trips() {
+        let mut session = SessionState::default();
+        session.sidebar_width_lh = Some(42.5);
+        let json = serde_json::to_string(&session).unwrap();
+        let restored: SessionState = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.sidebar_width_lh, Some(42.5));
+    }
+
+    #[test]
+    fn test_sidebar_width_lh_absent_field_loads_as_none() {
+        // A session file predating this field has no `sidebar_width_lh` key at all.
+        let json = r#"{
+            "window": {"width": 800, "height": 600, "maximized": false}
+        }"#;
+        let session: SessionState = serde_json::from_str(json).unwrap();
+        assert_eq!(session.sidebar_width_lh, None);
     }
 }

@@ -17927,7 +17927,13 @@ fn test_command_mode_return_executes_command_with_no_open_workspace() {
 /// directly.
 #[test]
 fn open_folder_does_not_leak_the_process_cwd() {
-    let before = std::env::current_dir().expect("test process must have a cwd");
+    // Both cwd reads take a shared claim on `CWD_LOCK`, so a concurrent
+    // `CwdGuard` holder in another test cannot be observed mid-chdir.
+    let read_cwd = || {
+        let _read = crate::test_cwd::CwdReadGuard::acquire();
+        std::env::current_dir().ok()
+    };
+    let before = read_cwd().expect("test process must have a cwd");
     let dir = test_temp_path("vimcode_test_cwd_guard");
     std::fs::create_dir_all(&dir).unwrap();
 
@@ -17945,7 +17951,7 @@ fn open_folder_does_not_leak_the_process_cwd() {
     }
 
     assert_eq!(
-        std::env::current_dir().ok(),
+        read_cwd(),
         Some(before),
         "dropping CwdGuard must put the process working directory back; a \
          leak here reaches every later test in the run, including the GTK \
@@ -17982,6 +17988,82 @@ fn test_plugin_loads_and_command_runs() {
     let action = engine.execute_command("TestHello world");
     assert_eq!(action, EngineAction::None);
     assert_eq!(engine.message, "hi:world");
+}
+
+/// `Engine::dispatch_ui_event` installs the same `EngineLoan` every other
+/// plugin dispatch does before handing the event to `PluginManager::
+/// dispatch_ui_event`, so a `handle:on` callback's `vimcode.buffer.*` calls
+/// reach this live engine, not just the `PluginCallContext` the bare-`PluginManager`
+/// unit tests in `core::plugin` exercise.
+#[test]
+fn test_engine_dispatch_ui_event_reaches_live_buffer_api() {
+    let dir = write_plugin_lua(
+        "test_ui_event_buffer",
+        r#"
+        local h = ui.widget("switch", { id = "sw:engine", value = false })
+        h:on("SwitchToggled", function(event)
+            local buf = vimcode.buffer.current()
+            vimcode.buffer.set_lines(buf, 0, -1, { "toggled:" .. tostring(event.value) })
+        end)
+        "#,
+    );
+    let mut engine = Engine::new_for_test();
+    match plugin::PluginManager::new() {
+        Ok(mut mgr) => {
+            mgr.load_plugins_dir(&dir, &[]);
+            engine.set_plugin_manager(mgr);
+        }
+        Err(_) => return,
+    }
+    engine.buffer_mut().insert(0, "original\n");
+
+    engine.dispatch_ui_event(&quadraui::UiEvent::SwitchToggled {
+        widget: quadraui::WidgetId::new("sw:engine"),
+        value: true,
+    });
+
+    let buf = engine.active_buffer_id();
+    assert_eq!(
+        engine.plugin_api_get_lines(buf, 0, -1),
+        vec!["toggled:true".to_string()],
+        "the handle:on callback's vimcode.buffer.set_lines must mutate the \
+         live engine's buffer, proving the EngineLoan the Engine-level \
+         dispatch installs actually reaches the callback"
+    );
+}
+
+/// An error raised inside a `handle:on` callback is caught by
+/// `quadraui_lua`, queued through `PluginManager::take_ui_errors`, and
+/// drained into `engine.message` by `Engine::dispatch_ui_event` — the same
+/// place every other plugin-dispatch error surfaces.
+#[test]
+fn test_engine_dispatch_ui_event_surfaces_callback_error_in_message() {
+    let dir = write_plugin_lua(
+        "test_ui_event_error",
+        r#"
+        local h = ui.widget("switch", { id = "sw:err", value = false })
+        h:on("SwitchToggled", function(event) error("boom") end)
+        "#,
+    );
+    let mut engine = Engine::new_for_test();
+    match plugin::PluginManager::new() {
+        Ok(mut mgr) => {
+            mgr.load_plugins_dir(&dir, &[]);
+            engine.set_plugin_manager(mgr);
+        }
+        Err(_) => return,
+    }
+
+    engine.dispatch_ui_event(&quadraui::UiEvent::SwitchToggled {
+        widget: quadraui::WidgetId::new("sw:err"),
+        value: true,
+    });
+
+    assert!(
+        engine.message.contains("boom"),
+        "a callback error must land in engine.message: {:?}",
+        engine.message
+    );
 }
 
 #[test]
@@ -22566,188 +22648,6 @@ fn test_git_branch_picker_filter_typing() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// ── Inline new file/folder in explorer ──────────────────────────────────────
-
-#[test]
-fn test_explorer_new_file_start() {
-    let mut engine = Engine::new();
-    let dir = test_temp_path("vimcode_test_new_file_start");
-    let _ = std::fs::create_dir_all(&dir);
-    engine.start_explorer_new_file(dir.clone());
-    assert!(engine.explorer_new_entry.is_some());
-    let entry = engine.explorer_new_entry.as_ref().unwrap();
-    assert_eq!(entry.parent_dir, dir);
-    assert!(!entry.is_folder);
-    assert!(entry.input.is_empty());
-    assert_eq!(entry.cursor, 0);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn test_explorer_new_folder_start() {
-    let mut engine = Engine::new();
-    let dir = test_temp_path("vimcode_test_new_folder_start");
-    let _ = std::fs::create_dir_all(&dir);
-    engine.start_explorer_new_folder(dir.clone());
-    assert!(engine.explorer_new_entry.is_some());
-    let entry = engine.explorer_new_entry.as_ref().unwrap();
-    assert_eq!(entry.parent_dir, dir);
-    assert!(entry.is_folder);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn test_explorer_new_entry_typing() {
-    let mut engine = Engine::new();
-    let dir = test_temp_path("vimcode_test_new_entry_typing");
-    let _ = std::fs::create_dir_all(&dir);
-    engine.start_explorer_new_file(dir.clone());
-
-    // Type "hello.rs"
-    for ch in "hello.rs".chars() {
-        engine.handle_explorer_new_entry_key(&ch.to_string(), Some(ch), false);
-    }
-    let entry = engine.explorer_new_entry.as_ref().unwrap();
-    assert_eq!(entry.input, "hello.rs");
-    assert_eq!(entry.cursor, "hello.rs".len());
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn test_explorer_new_entry_escape_cancels() {
-    let mut engine = Engine::new();
-    let dir = test_temp_path("vimcode_test_new_entry_escape");
-    let _ = std::fs::create_dir_all(&dir);
-    engine.start_explorer_new_file(dir.clone());
-    engine.handle_explorer_new_entry_key("a", Some('a'), false);
-    engine.handle_explorer_new_entry_key("Escape", None, false);
-    assert!(engine.explorer_new_entry.is_none());
-    assert!(!engine.explorer_needs_refresh);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn test_explorer_new_file_enter_creates() {
-    let mut engine = Engine::new();
-    let dir = test_temp_path("vimcode_test_new_file_enter");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    engine.start_explorer_new_file(dir.clone());
-
-    for ch in "newfile.txt".chars() {
-        engine.handle_explorer_new_entry_key(&ch.to_string(), Some(ch), false);
-    }
-    engine.handle_explorer_new_entry_key("Return", None, false);
-
-    assert!(engine.explorer_new_entry.is_none());
-    assert!(engine.explorer_needs_refresh);
-    assert!(dir.join("newfile.txt").exists());
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn test_explorer_new_folder_enter_creates() {
-    let mut engine = Engine::new();
-    let dir = test_temp_path("vimcode_test_new_folder_enter");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    engine.start_explorer_new_folder(dir.clone());
-
-    for ch in "subdir".chars() {
-        engine.handle_explorer_new_entry_key(&ch.to_string(), Some(ch), false);
-    }
-    engine.handle_explorer_new_entry_key("Return", None, false);
-
-    assert!(engine.explorer_new_entry.is_none());
-    assert!(engine.explorer_needs_refresh);
-    assert!(dir.join("subdir").is_dir());
-    assert!(engine.message.contains("Created folder"));
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn test_explorer_new_entry_empty_name_silent_cancel() {
-    let mut engine = Engine::new();
-    let dir = test_temp_path("vimcode_test_new_entry_empty");
-    let _ = std::fs::create_dir_all(&dir);
-    engine.start_explorer_new_file(dir.clone());
-    // Press Enter with empty input
-    engine.handle_explorer_new_entry_key("Return", None, false);
-    assert!(engine.explorer_new_entry.is_none());
-    assert!(!engine.explorer_needs_refresh);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn test_explorer_new_entry_duplicate_shows_error() {
-    let mut engine = Engine::new();
-    let dir = test_temp_path("vimcode_test_new_entry_dup");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    // Create existing file
-    std::fs::write(dir.join("exists.txt"), "").unwrap();
-
-    engine.start_explorer_new_file(dir.clone());
-    for ch in "exists.txt".chars() {
-        engine.handle_explorer_new_entry_key(&ch.to_string(), Some(ch), false);
-    }
-    engine.handle_explorer_new_entry_key("Return", None, false);
-
-    assert!(engine.explorer_new_entry.is_none());
-    assert!(!engine.explorer_needs_refresh);
-    assert!(engine.message.contains("already exists"));
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn test_explorer_new_entry_backspace() {
-    let mut engine = Engine::new();
-    let dir = test_temp_path("vimcode_test_new_entry_bs");
-    let _ = std::fs::create_dir_all(&dir);
-    engine.start_explorer_new_file(dir.clone());
-
-    for ch in "abc".chars() {
-        engine.handle_explorer_new_entry_key(&ch.to_string(), Some(ch), false);
-    }
-    engine.handle_explorer_new_entry_key("BackSpace", None, false);
-    let entry = engine.explorer_new_entry.as_ref().unwrap();
-    assert_eq!(entry.input, "ab");
-    assert_eq!(entry.cursor, 2);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn test_explorer_new_entry_cursor_movement() {
-    let mut engine = Engine::new();
-    let dir = test_temp_path("vimcode_test_new_entry_cursor");
-    let _ = std::fs::create_dir_all(&dir);
-    engine.start_explorer_new_file(dir.clone());
-
-    for ch in "test".chars() {
-        engine.handle_explorer_new_entry_key(&ch.to_string(), Some(ch), false);
-    }
-    // Cursor at end (4)
-    assert_eq!(engine.explorer_new_entry.as_ref().unwrap().cursor, 4);
-
-    // Move left
-    engine.handle_explorer_new_entry_key("Left", None, false);
-    assert_eq!(engine.explorer_new_entry.as_ref().unwrap().cursor, 3);
-
-    // Home
-    engine.handle_explorer_new_entry_key("Home", None, false);
-    assert_eq!(engine.explorer_new_entry.as_ref().unwrap().cursor, 0);
-
-    // End
-    engine.handle_explorer_new_entry_key("End", None, false);
-    assert_eq!(engine.explorer_new_entry.as_ref().unwrap().cursor, 4);
-
-    // Right at end stays
-    engine.handle_explorer_new_entry_key("Right", None, false);
-    assert_eq!(engine.explorer_new_entry.as_ref().unwrap().cursor, 4);
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 // ─── Dialog-based delete confirmation tests ──────────────────────────────────
 
 #[test]
@@ -25678,128 +25578,6 @@ fn test_explorer_panel_context_menu_collapse_all() {
 
 // ── Explorer inline rename improvements ──────────────────────────────────────
 
-#[test]
-fn test_explorer_rename_preselects_stem() {
-    let mut e = Engine::new();
-    e.start_explorer_rename(PathBuf::from("/tmp/hello.rs"));
-    let rename = e.explorer_rename.as_ref().unwrap();
-    assert_eq!(rename.input, "hello.rs");
-    // Stem "hello" is selected (anchor=0, cursor=5)
-    assert_eq!(rename.selection_anchor, Some(0));
-    assert_eq!(rename.cursor, 5);
-}
-
-#[test]
-fn test_explorer_rename_preselects_dotfile_fully() {
-    let mut e = Engine::new();
-    e.start_explorer_rename(PathBuf::from("/tmp/.gitignore"));
-    let rename = e.explorer_rename.as_ref().unwrap();
-    assert_eq!(rename.input, ".gitignore");
-    // Dotfiles: '.' at pos 0, so rfind('.') returns 0 which is filtered out
-    // → selects entire name
-    assert_eq!(rename.selection_anchor, Some(0));
-    assert_eq!(rename.cursor, ".gitignore".len());
-}
-
-#[test]
-fn test_explorer_rename_preselects_no_extension() {
-    let mut e = Engine::new();
-    e.start_explorer_rename(PathBuf::from("/tmp/Makefile"));
-    let rename = e.explorer_rename.as_ref().unwrap();
-    assert_eq!(rename.input, "Makefile");
-    // No extension → selects entire name
-    assert_eq!(rename.selection_anchor, Some(0));
-    assert_eq!(rename.cursor, "Makefile".len());
-}
-
-#[test]
-fn test_explorer_rename_backspace_deletes_selection() {
-    let mut e = Engine::new();
-    e.start_explorer_rename(PathBuf::from("/tmp/hello.rs"));
-    // Pre-selected: "hello" (anchor=0, cursor=5)
-    e.handle_explorer_rename_key("BackSpace", None, false);
-    let rename = e.explorer_rename.as_ref().unwrap();
-    // Selection deleted, only ".rs" remains
-    assert_eq!(rename.input, ".rs");
-    assert_eq!(rename.cursor, 0);
-    assert_eq!(rename.selection_anchor, None);
-}
-
-#[test]
-fn test_explorer_rename_typing_replaces_selection() {
-    let mut e = Engine::new();
-    e.start_explorer_rename(PathBuf::from("/tmp/hello.rs"));
-    // Type 'w' — should replace the selected "hello" with "w"
-    e.handle_explorer_rename_key("w", Some('w'), false);
-    let rename = e.explorer_rename.as_ref().unwrap();
-    assert_eq!(rename.input, "w.rs");
-    assert_eq!(rename.cursor, 1);
-    assert_eq!(rename.selection_anchor, None);
-}
-
-#[test]
-fn test_explorer_rename_escape_cancels_immediately() {
-    let mut e = Engine::new();
-    e.start_explorer_rename(PathBuf::from("/tmp/hello.rs"));
-    // Escape cancels rename immediately, even with active selection
-    assert!(e
-        .explorer_rename
-        .as_ref()
-        .unwrap()
-        .selection_anchor
-        .is_some());
-    e.handle_explorer_rename_key("Escape", None, false);
-    assert!(e.explorer_rename.is_none(), "Escape should cancel rename");
-}
-
-#[test]
-fn test_explorer_rename_ctrl_a_selects_all() {
-    let mut e = Engine::new();
-    e.start_explorer_rename(PathBuf::from("/tmp/hello.rs"));
-    // Clear initial selection first
-    e.handle_explorer_rename_key("Right", None, false);
-    // Ctrl-A selects all
-    e.handle_explorer_rename_key("a", Some('a'), true);
-    let rename = e.explorer_rename.as_ref().unwrap();
-    assert_eq!(rename.selection_anchor, Some(0));
-    assert_eq!(rename.cursor, "hello.rs".len());
-}
-
-#[test]
-fn test_explorer_rename_ctrl_v_paste() {
-    use std::sync::{Arc, Mutex};
-    let mut e = Engine::new();
-    let clipboard_content = Arc::new(Mutex::new("pasted_name".to_string()));
-    let cc = clipboard_content.clone();
-    e.clipboard_read = Some(Box::new(move || Ok(cc.lock().unwrap().clone())));
-
-    e.start_explorer_rename(PathBuf::from("/tmp/hello.rs"));
-    // Selection is "hello" (anchor=0, cursor=5). Ctrl-V should replace it.
-    e.handle_explorer_rename_key("v", Some('v'), true);
-    let rename = e.explorer_rename.as_ref().unwrap();
-    assert_eq!(rename.input, "pasted_name.rs");
-}
-
-/// `UiEvent::ClipboardPaste` (delivered by quadraui's GTK runner when
-/// it intercepts Ctrl+V, and by TUI's crossterm bracketed-paste) reaches the
-/// engine as a call to `route_paste`, not a raw `KeyPressed("v", ctrl)` —
-/// so the explorer-rename ctrl+v branch in `handle_explorer_rename_key`
-/// (exercised by `test_explorer_rename_ctrl_v_paste` above) never fires for
-/// it. `route_paste` needs its own explorer-rename arm, checked before this
-/// fix landed: it fell through to the mode-based dispatch at the bottom of
-/// `route_paste` and did nothing, since `start_explorer_rename` doesn't
-/// change `engine.mode`.
-#[test]
-fn test_explorer_rename_route_paste() {
-    let mut e = Engine::new();
-    e.start_explorer_rename(PathBuf::from("/tmp/hello.rs"));
-    // Selection is "hello" (anchor=0, cursor=5) — route_paste must replace it,
-    // same as the ctrl+v key path does.
-    e.route_paste("pasted_name");
-    let rename = e.explorer_rename.as_ref().unwrap();
-    assert_eq!(rename.input, "pasted_name.rs");
-}
-
 /// Ctrl+V in the settings panel must paste into the search input. Before the
 /// quadraui bump, TUI's own dispatch caught raw `Ctrl+V` ahead of `route_paste`,
 /// and GTK had no equivalent fallback at all. Now every Ctrl+V arrives as
@@ -25814,46 +25592,6 @@ fn test_settings_panel_route_paste() {
         "route_paste must reach the settings search input while \
          settings_input_active is set"
     );
-}
-
-#[test]
-fn test_explorer_rename_ctrl_c_copies_selection() {
-    use std::sync::{Arc, Mutex};
-    let mut e = Engine::new();
-    let clipboard_content = Arc::new(Mutex::new(String::new()));
-    let cc = clipboard_content.clone();
-    e.clipboard_write = Some(Box::new(move |text: &str| {
-        *cc.lock().unwrap() = text.to_string();
-        Ok(())
-    }));
-
-    e.start_explorer_rename(PathBuf::from("/tmp/hello.rs"));
-    // Selection is "hello". Ctrl-C should copy it.
-    e.handle_explorer_rename_key("c", Some('c'), true);
-    assert_eq!(*clipboard_content.lock().unwrap(), "hello");
-    // Input unchanged
-    let rename = e.explorer_rename.as_ref().unwrap();
-    assert_eq!(rename.input, "hello.rs");
-}
-
-#[test]
-fn test_explorer_rename_ctrl_x_cuts_selection() {
-    use std::sync::{Arc, Mutex};
-    let mut e = Engine::new();
-    let clipboard_content = Arc::new(Mutex::new(String::new()));
-    let cc = clipboard_content.clone();
-    e.clipboard_write = Some(Box::new(move |text: &str| {
-        *cc.lock().unwrap() = text.to_string();
-        Ok(())
-    }));
-
-    e.start_explorer_rename(PathBuf::from("/tmp/hello.rs"));
-    // Selection is "hello". Ctrl-X should cut it.
-    e.handle_explorer_rename_key("x", Some('x'), true);
-    assert_eq!(*clipboard_content.lock().unwrap(), "hello");
-    let rename = e.explorer_rename.as_ref().unwrap();
-    assert_eq!(rename.input, ".rs");
-    assert_eq!(rename.cursor, 0);
 }
 
 // ─── Layout toggle button tests ─────────────────────────────────────────────

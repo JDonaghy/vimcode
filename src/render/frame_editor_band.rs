@@ -1,5 +1,4 @@
 use super::*;
-use crate::core::engine::PluginViewHost;
 
 // ─── Frame composition: the editor band ────────────────
 //
@@ -1016,79 +1015,21 @@ pub fn paint_bottom_panel_rung(
             if content_h <= 0.0 {
                 return;
             }
-            // A `vimcode.ui.open_view(name, { location = "dock" })` result:
-            // same one-line-below-the-tab-strip body as `Problems`/`Output`/
+            // A `vimcode.ui.open(tree, {placement = "panel"})` widget: same
+            // one-line-below-the-tab-strip body as `Problems`/`Output`/
             // `DebugOutput` (no toolbar row of its own). The dock never
-            // holds keyboard focus, so `has_focus` is always `false`; body
-            // kinds dispatch the same way `App::paint_editor_windows_rung`
-            // dispatches a tab-hosted view, with `PluginViewHost::Dock` in
-            // place of `PluginViewHost::Tab`. Only `text_view` and the `Form`
-            // default are implemented for the dock host today: List/Tree/
-            // Table-kind bodies paint nothing here rather than falling into
-            // the `Form` default (which would render the view's likely-empty
-            // field list instead). `paint_plugin_view_list`/
-            // `paint_plugin_view_table` are not called for the dock host —
-            // both functions paint their widget before reaching their own
-            // `PluginViewHost::Dock => return false` cache-selection arm, so
-            // calling them here would paint content with no corresponding
-            // cached hit-test layout, leaving a click over it to fall through
-            // to the terminal pane underneath.
+            // holds keyboard focus. Decodes the view's current retained
+            // descriptor and paints it full-bleed into the dock body.
             let body =
                 quadraui::Rect::new(rect.x, rect.y + lh, rect.width, (rect.height - lh).max(0.0));
-            engine.plugin_view_dock_form_rect.set(body);
-            // `PluginView::is_form()` is the one predicate this match and
-            // `render::route_bottom_panel_click`'s click router both key off,
-            // so a future fifth `ViewBody` variant can't make painting and
-            // click-routing silently disagree about which views are
-            // `Form`-shaped. An unrecognized single-widget kind paints
-            // nothing rather than falling into the `Form` default, which
-            // would otherwise render the view's likely-empty field list.
-            let view = engine.plugin_views.get(name.as_str());
-            match view.and_then(|v| v.body.as_ref()) {
-                None => {
-                    if populate_plugin_view_dock_form_controller(engine, name, false) {
-                        engine
-                            .plugin_view_dock_form_controller
-                            .borrow_mut()
-                            .paint(b, body);
-                        paint_plugin_view_combo_box_dropdown(
-                            engine,
-                            name.as_str(),
-                            &engine.plugin_view_dock_form_controller.borrow(),
-                            body,
-                            b,
-                        );
-                    }
-                }
-                Some(view_body) => match view_body.kind_name() {
-                    // List-kind bodies have no dock-hosted layout cache yet
-                    // (`plugin_view_body.rs`'s `paint_plugin_view_list`'s
-                    // `Dock => return false` arm) — see the comment above.
-                    "list" => {}
-                    // Tree-kind bodies have no dock-hosted `TreeView`
-                    // (deferred, like List/Table above).
-                    "tree" => {}
-                    // Table-kind bodies have no dock-hosted layout cache yet
-                    // (`plugin_view_body.rs`'s `paint_plugin_view_table`'s
-                    // `Dock => return false` arm) — see the comment above.
-                    "table" => {}
-                    // Chart-kind bodies have no dock-hosted layout cache yet
-                    // (`plugin_view_body.rs`'s `paint_plugin_view_chart`'s
-                    // `Dock => return false` arm) — see the comment above.
-                    "chart" => {}
-                    "text_view" => {
-                        paint_plugin_view_text(engine, name, PluginViewHost::Dock, false, body, b);
-                        engine
-                            .scroll_surfaces
-                            .borrow_mut()
-                            .push(quadraui::ScrollSurface {
-                                id: quadraui::WidgetId::new("plugin_dock"),
-                                bounds: body,
-                                scrollbar: None,
-                            });
-                    }
-                    _ => {}
-                },
+            if matches!(
+                engine
+                    .plugin_views
+                    .get(name.as_str())
+                    .and_then(|v| v.body.as_ref()),
+                Some(crate::core::plugin_ui::ViewBody::Widget { .. })
+            ) {
+                paint_plugin_view_widget(engine, name, body, b);
             }
         }
     }
@@ -1268,7 +1209,6 @@ pub(crate) mod tests {
                 FrameOp::ContextMenu,
                 FrameOp::ChangeReview,
                 FrameOp::SettingsModal,
-                FrameOp::PluginViewModal,
                 FrameOp::Dialog,
                 FrameOp::ToastStack,
             ],
@@ -1363,7 +1303,6 @@ pub(crate) mod tests {
                     | FrameOp::FolderPicker
                     | FrameOp::ChangeReview
                     | FrameOp::SettingsModal
-                    | FrameOp::PluginViewModal
             );
             assert_eq!(
                 arbitrated, !routed_elsewhere,
@@ -1425,7 +1364,6 @@ pub(crate) mod tests {
             context_menu: true,
             change_review: true,
             settings_modal: true,
-            plugin_view_modal: true,
             dialog: true,
             toast_stack: true,
         };

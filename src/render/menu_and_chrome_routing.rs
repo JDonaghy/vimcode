@@ -624,6 +624,72 @@ pub fn sync_runner_sidebar_visibility(engine: &Engine, ctx: &quadraui::ShellCont
     }
 }
 
+/// Keep the runner `ShellView`'s sidebar *width* in sync with the shadow
+/// `engine.app_shell`'s. The shadow is the only thing [`Engine::
+/// apply_saved_sidebar_width`] can mutate when a workspace switch restores a
+/// different saved width, or resets to the per-backend default — the
+/// runner's own live `ShellView` (reachable only through `ctx`) never learns
+/// either change on its own, the same gap `sync_runner_sidebar_visibility`
+/// closes for visibility: `ShellView::compute_layout` lays out from the
+/// runner's own width, not the shadow's, so without this the sidebar keeps
+/// painting whatever width it had before the switch.
+///
+/// Every resize path that *isn't* a workspace switch (mouse drag, Alt-resize)
+/// already sets both copies together at the source — see those call sites'
+/// own docs — so this is a no-op on every frame except the one right after
+/// `Engine::open_folder`/`restore_session_files` actually changed the width.
+pub fn sync_runner_sidebar_width(engine: &Engine, ctx: &quadraui::ShellContext<'_>) {
+    let shadow_width = engine.app_shell.sidebar_width();
+    if (ctx.shell().sidebar_width() - shadow_width).abs() > f32::EPSILON {
+        ctx.shell_mut().set_sidebar_width(shadow_width);
+    }
+}
+
+/// Keep the runner `ShellView`'s activity-bar keyboard-cursor highlight in
+/// sync with `Engine::activity_bar_focused`/`Engine::activity_bar_selected`.
+///
+/// `ShellView::render` paints the keyboard-selection highlight
+/// (`ActivityItem::is_keyboard_selected`) from the runner's own live
+/// `activity_cursor`/`activity_cursor_visible` state — not from the shadow
+/// `engine.app_shell` that `Engine::activity_bar_move_up`/`_down`/
+/// `activity_bar_focus_in_at`/`activity_bar_focus_out` mutate (via
+/// `Engine::sync_activity_cursor_to_app_shell`). Nothing pushed that state
+/// across, so every `j`/`k` toolbar move and every Ctrl-W hop into or out of
+/// the toolbar silently painted no highlight at all — the only feedback was
+/// mouse hover, which the backends drive independently.
+///
+/// `set_activity_cursor_visible`, never `set_activity_keyboard_focused`:
+/// vimcode routes every activity-bar key itself
+/// (`FocusKeyRoute::ActivityBar`/`route_sidebar_chord_key`/
+/// `activity_bar_key_action`), so it must not opt into quadraui's own
+/// `UiEvent::ActivityBar(_, KeyPressed)` key-event redirect — see that
+/// method's own doc on `quadraui::ShellView`.
+pub fn sync_runner_activity_bar_keyboard_state(engine: &Engine, ctx: &quadraui::ShellContext<'_>) {
+    let mut shell = ctx.shell_mut();
+    shell.set_activity_cursor_visible(engine.activity_bar_focused);
+    if !engine.activity_bar_focused {
+        return;
+    }
+    let Some(id) = engine.activity_bar_selected_item_id() else {
+        return;
+    };
+    let np = shell.panels().len();
+    let idx = shell
+        .panels()
+        .iter()
+        .position(|p| p.id.as_str() == id)
+        .or_else(|| {
+            shell
+                .bottom_items()
+                .iter()
+                .position(|p| p.id.as_str() == id)
+                .map(|i| np + i)
+        });
+    if let Some(idx) = idx {
+        shell.activity_set_cursor(idx);
+    }
+}
+
 // ─── Shared tick-chore rung ──────────────────────────────────────────────────
 //
 // [`run_shared_tick_chores`] is the one function both backends' tick()

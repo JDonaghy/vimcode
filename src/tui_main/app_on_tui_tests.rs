@@ -687,6 +687,318 @@ mod tests {
         );
     }
 
+    /// General regression guard — not #2245-specific (see
+    /// `blame_hover_dwell_single_click_on_scrolled_command_link_opens_the_insights_panel_via_shell_app`
+    /// below for that issue's real-shape twin of the GTK acceptance test).
+    /// TUI twin of `gtk::testing::editor_mouse_rungs::
+    /// single_click_on_blame_hover_command_link_opens_the_commit_on_gtk`: a
+    /// simple annotation hover whose body is a single `command:` link to a
+    /// real, loaded Lua plugin command. A single left click on the painted
+    /// link must reach the plugin command, proven by a message the command
+    /// itself sets, not merely by the popup closing. Both backends dispatch
+    /// through the one shared `route_editor_hover_popup_click` /
+    /// `apply_editor_hover_popup_route` rung (`src/render/editor_hover_rung.
+    /// rs`), so this is a regression guard pinning the behaviour on this
+    /// backend too.
+    #[test]
+    fn single_click_on_blame_hover_command_link_opens_the_commit_via_shell_app() {
+        let dir = std::env::temp_dir().join(format!(
+            "vimcode_test_2245_tui_blame_hover_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("git_insights.lua"),
+            r#"
+            vimcode.command("git_insights_show_commit", function(args)
+                vimcode.message("INSIGHTS_OPENED:" .. args)
+            end)
+            "#,
+        )
+        .unwrap();
+        let mut mgr =
+            crate::core::plugin::PluginManager::new().expect("PluginManager::new must succeed");
+        mgr.load_plugins_dir(&dir, &[]);
+        assert!(
+            mgr.plugins[0].error.is_none(),
+            "fixture plugin must load cleanly: {:?}",
+            mgr.plugins[0].error
+        );
+
+        let mut engine = plain_engine();
+        engine.set_plugin_manager(mgr);
+        engine.buffer_mut().insert(0, "fn main() {}\n");
+        engine.show_editor_hover(
+            0,
+            3,
+            "sha2245ab — Alice, 2 days ago\n\n\
+             [Open in Git Insights](command:git_insights_show_commit?sha2245ab)",
+            crate::core::engine::EditorHoverSource::Annotation,
+            false,
+            false,
+        );
+        let mut h = harness_no_sidebar(engine);
+        let driver = &mut h.driver;
+
+        assert!(
+            driver.screen_has("sha2245ab"),
+            "precondition: the blame annotation hover body must paint; \
+             screen:\n{}",
+            driver.screen()
+        );
+
+        let (x, y) = driver
+            .find("Open in Git Insights")
+            .expect("the hover popup's command link must be painted");
+        driver.click(x, y);
+
+        assert!(
+            driver.screen_has("INSIGHTS_OPENED:sha2245ab"),
+            "a single left click on the blame hover's `command:` link must \
+             reach the Git Insights plugin command — opening the matching \
+             commit — not be a no-op; screen:\n{}",
+            driver.screen()
+        );
+        assert!(
+            !driver.screen_has("Alice, 2 days ago"),
+            "the hover popup itself must be dismissed once its link has \
+             navigated; screen:\n{}",
+            driver.screen()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TUI twin of `gtk::testing::editor_mouse_rungs::
+    /// blame_hover_dwell_single_click_on_scrolled_command_link_opens_the_insights_panel_2245`
+    /// — see that test's doc for the full #2245 real-shape rationale (two
+    /// `command:` links on one action line, a 12-line code block pushing
+    /// the popup past its visible-row cap, shown through the real dwell
+    /// path rather than a direct `Engine::show_editor_hover` call, `GitShow`
+    /// a real loaded plugin command rather than a message-setting stub).
+    /// Pure regression parity, not a TUI-side fix: `editor_hover_popup_paint`'s
+    /// row-pitch correction in `src/render/window_and_popups.rs` is a no-op
+    /// on TUI (`TuiBackend::measure_text` ignores `role` and always returns
+    /// `1.0`, exactly what TUI already passed), so this cannot have been
+    /// broken here — it exists so the two backends keep one shared
+    /// real-shape scenario instead of the GTK-only one risking silent
+    /// TUI drift later.
+    #[test]
+    fn blame_hover_dwell_single_click_on_scrolled_command_link_opens_the_insights_panel_via_shell_app(
+    ) {
+        let dir = std::env::temp_dir().join(format!(
+            "vimcode_test_2245_tui_real_shape_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("git_insights.lua"),
+            r#"
+            vimcode.on("panel_focus", function(name)
+                if name ~= "git_log" then return end
+                vimcode.panel.set_items("git_log", "Log", {
+                    {
+                        text = "ZQXW2245 fix the blame hover",
+                        hint = "sha2245ab",
+                        id = "sha2245ab",
+                    },
+                })
+            end)
+
+            vimcode.command("GitShow", function(hash)
+                vimcode.panel.reveal("git_log", "Log", hash)
+            end)
+
+            vimcode.command("GitCopyHash", function(hash)
+                vimcode.message("Copied " .. hash)
+            end)
+
+            local function actions_md()
+                return "[Open Commit](command:GitShow?sha2245ab)   |   " ..
+                    "[Copy Hash](command:GitCopyHash?sha2245ab)"
+            end
+
+            vimcode.on("cursor_move", function(_)
+                vimcode.editor.set_hover(1,
+                    "`sha2245ab` \u{2022} Alice \u{2022} 2 days ago\n\n" ..
+                    "Fix the blame hover\n\n---\n\n" .. actions_md())
+            end)
+
+            vimcode.on("blame_diff_result", function(_)
+                local changed = {}
+                for i = 1, 12 do
+                    table.insert(changed, "+ changed line " .. i)
+                end
+                vimcode.editor.set_hover(1,
+                    "`sha2245ab` \u{2022} Alice \u{2022} 2 days ago\n\n" ..
+                    "Fix the blame hover\n\n---\n\n**Changes**\n\n```\n" ..
+                    table.concat(changed, "\n") .. "\n```\n\n---\n\n" ..
+                    actions_md() ..
+                    "\n\n[`sha2245ab`](https://example.com/commit/sha2245ab)")
+            end)
+            "#,
+        )
+        .unwrap();
+        let mut mgr =
+            crate::core::plugin::PluginManager::new().expect("PluginManager::new must succeed");
+        mgr.load_plugins_dir(&dir, &[]);
+        assert!(
+            mgr.plugins[0].error.is_none(),
+            "fixture plugin must load cleanly: {:?}",
+            mgr.plugins[0].error
+        );
+
+        let mut engine = plain_engine();
+        engine.set_plugin_manager(mgr);
+        // See the GTK twin's identical comment: the real top-level
+        // `vimcode.panel.register` call only harvests into `Engine::
+        // ext_panels` through the higher-level extension-loading path,
+        // which a bare `set_plugin_manager` here doesn't reach.
+        engine.ext_panels.insert(
+            "git_log".to_string(),
+            crate::core::plugin::PanelRegistration {
+                name: "git_log".to_string(),
+                title: "GIT LOG".to_string(),
+                icon: '\u{f1d3}',
+                fallback_icon: Some('L'),
+                sections: vec!["Log".to_string()],
+                toolbar: Vec::new(),
+            },
+        );
+        engine
+            .ext_panel_sections_expanded
+            .insert("git_log".to_string(), vec![true]);
+        if !engine.app_shell.sidebar_visible() {
+            engine.app_shell.toggle_sidebar();
+        }
+
+        let mut h = crate::tui_main::testing::conformance_harness(engine, 120, 50);
+        let driver = &mut h.driver;
+
+        // A fresh `Engine`'s first idle tick reloads settings from disk,
+        // clobbering `hover_delay` below if set beforehand — see the
+        // `editor_hover_dwell_1750` module's identical comment.
+        driver.tick();
+        {
+            let mut engine = h.engine.borrow_mut();
+            engine.settings.hover_delay = 1;
+            // The real plugin's own event order: `cursor_move` sets the
+            // basic hover first, the async diff result replaces it with
+            // the fuller one — both complete well before the user's mouse
+            // ever reaches the annotation.
+            engine.fire_cursor_move_hook_now();
+            engine.plugin_event("blame_diff_result", "");
+            assert!(
+                engine
+                    .editor_hover_content
+                    .get(&0)
+                    .is_some_and(|md| md.contains("**Changes**")),
+                "precondition: the async blame_diff_result hook must have \
+                 replaced the basic hover with the fuller one, {:?}",
+                engine.editor_hover_content.get(&0)
+            );
+        }
+        driver.render();
+        assert!(
+            !driver.screen_has("Fix the blame hover"),
+            "precondition: no hover is visible before the mouse dwells \
+             over the annotation; screen:\n{}",
+            driver.screen()
+        );
+
+        // The buffer's single line is empty, so hovering anywhere on its
+        // row is "past the end of the real text" — the annotation/
+        // ghost-text condition `Engine::editor_hover_mouse_move` requires
+        // for plugin hover content — with no real word to `find` instead.
+        // The sidebar is open in this fixture (to show the Insights panel
+        // later), so the editor window does not start at column 0 — read
+        // its real painted origin rather than guessing a fixed cell.
+        let (text_x, row_y) = {
+            let layout = h.screen_layout.borrow();
+            let win = h.engine.borrow().active_window_id();
+            let rw = layout
+                .as_ref()
+                .expect("a frame must have painted")
+                .windows
+                .iter()
+                .find(|w| w.window_id == win)
+                .expect("the active pane must be in the layout");
+            (
+                (rw.rect.x + rw.gutter_char_width as f64 + 1.0) as f32,
+                rw.rect.y as f32,
+            )
+        };
+        hover_move(driver, text_x, row_y);
+        assert!(
+            !driver.screen_has("Fix the blame hover"),
+            "precondition: the popup must not appear before the dwell \
+             delay elapses and a tick polls it; screen:\n{}",
+            driver.screen()
+        );
+
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        driver.tick();
+        assert!(
+            driver.screen_has("Fix the blame hover"),
+            "dwelling over the blame annotation with no intervening key \
+             press or click must paint the hover popup once the dwell \
+             timer elapses (#2245); screen:\n{}",
+            driver.screen()
+        );
+
+        // The code block pushes the popup past its visible-row cap —
+        // scroll to the bottom so the action links are actually painted,
+        // exactly like a user would have to scroll to reach them.
+        h.engine.borrow_mut().editor_hover_set_scroll(usize::MAX);
+        driver.render();
+
+        let (link_x, link_y) = driver.find("Open Commit").expect(
+            "the painted \"Open Commit\" link must be visible once the \
+             popup is scrolled to its bottom",
+        );
+
+        // The real user gesture: move onto the link from elsewhere before
+        // clicking it — must not be the dwell-dismiss that closes the
+        // popup out from under a pointer travelling towards its own link.
+        hover_move(driver, link_x, link_y);
+        assert!(
+            driver.screen_has("Open Commit"),
+            "moving the pointer onto the popup's own link must not \
+             dismiss it before the click lands; screen:\n{}",
+            driver.screen()
+        );
+
+        driver.click(link_x, link_y);
+
+        assert_eq!(
+            h.engine.borrow().ext_panel_active.as_deref(),
+            Some("git_log"),
+            "a single left click on the blame hover's \"Open Commit\" link \
+             must reach the real `GitShow` plugin command and switch the \
+             sidebar to the Git Insights panel (#2245)"
+        );
+        assert!(
+            // The sidebar's narrow cell width truncates the row's `text`
+            // field (`ZQXW2245 fix the blame hover` → `ZQXW2…`) — its
+            // `hint` (the full hash) survives, so check that instead of
+            // the GTK twin's untruncated label.
+            driver.screen_has("sha2245ab"),
+            "the Insights panel must paint the commit the hover's link \
+             pointed at, not just some panel; screen:\n{}",
+            driver.screen()
+        );
+        assert!(
+            !driver.screen_has("Open Commit"),
+            "the hover popup itself must be dismissed once its link has \
+             navigated; screen:\n{}",
+            driver.screen()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// TUI twin of `gtk::testing::editor_popups::editor_hover_popup_
     /// registers_every_bare_url_as_its_own_click_region_on_gtk`. That GTK
     /// test needs a pixel-colour scan to locate each link independently
@@ -1924,6 +2236,202 @@ mod tests {
             );
         }
 
+        /// Moving the activity-bar keyboard cursor with `j`/`k` (or entering
+        /// the toolbar at all via Ctrl-W) painted no visual feedback -- only
+        /// mouse hover changed anything, which the backends drive
+        /// independently of keyboard state.
+        ///
+        /// Root cause: `quadraui::ShellView::build_activity_bar` sets
+        /// `ActivityItem::is_keyboard_selected` from its *own*
+        /// `activity_cursor`/`activity_cursor_visible` fields -- not from
+        /// `engine.app_shell`, the shadow copy `Engine::activity_bar_move_
+        /// down`/`_up`/`activity_bar_focus_in_at` actually mutate (via
+        /// `Engine::sync_activity_cursor_to_app_shell`). Nothing pushed that
+        /// state onto the runner's live `ShellView`, the same class of gap
+        /// `sync_runner_sidebar_visibility` exists for on the sidebar-
+        /// visibility side.
+        ///
+        /// **Verified RED against unfixed `develop`:** before
+        /// `render::sync_runner_activity_bar_keyboard_state` existed, the
+        /// runner's `ShellView::activity_cursor_visible` stayed `false` for
+        /// the whole test, so `search_style.bg` below painted the plain
+        /// chrome background and this assertion failed. Confirmed again
+        /// after adding the function but calling it only from `App::
+        /// run_post_key_epilogue`: still red, because `App::handle_key_
+        /// press`'s `FocusKeyRoute::ActivityBar` arm (the one `j`/`k`
+        /// actually dispatches through) returns before ever reaching that
+        /// epilogue — the fix needs its own call sites in both of that arm's
+        /// branches, not just the shared epilogue.
+        #[test]
+        fn activity_bar_keyboard_cursor_paints_selection_highlight_via_shell_app() {
+            use crate::core::engine::sidebar::{PANEL_EXPLORER, PANEL_SEARCH};
+
+            let mut engine = plain_engine();
+            let colorscheme = engine.settings.colorscheme.clone();
+            let explorer_idx = engine
+                .activity_bar_idx_for_item_id(PANEL_EXPLORER)
+                .expect("Explorer must have a keyboard (toolbar) index");
+            engine.activity_bar_focus_in_at(explorer_idx);
+            let mut h = harness(engine);
+            let driver = &mut h.driver;
+
+            let zone_bounds = |driver: &quadraui::tui::testing::TuiDriver<_>, id: &str| {
+                driver
+                    .inventory()
+                    .zones()
+                    .iter()
+                    .find(|z| z.id.as_str() == id)
+                    .map(|z| z.bounds)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{id} icon must register a chrome zone; screen:\n{}",
+                            driver.screen()
+                        )
+                    })
+            };
+
+            let theme = crate::render::Theme::from_name(&colorscheme);
+            let expected_bg = quadraui::tui::ratatui_color(theme.cursor);
+
+            // Precondition only: the runner's `ShellView` never learns about
+            // `engine.activity_bar_focus_in_at`'s pre-set state above until a
+            // real `UiEvent` dispatches through `App::run_post_key_epilogue`
+            // — the same "until a real click/event lands" construction-time
+            // gap `App::paint_active_accent`'s own doc already lives with.
+            // So the highlight is *not* expected yet on this very first
+            // frame; the `j` dispatch below is what exercises the fix.
+            let explorer_bounds = zone_bounds(driver, PANEL_EXPLORER);
+            let baseline_explorer = driver
+                .style_at(explorer_bounds.x as u16, explorer_bounds.y as u16)
+                .expect("Explorer icon cell must paint a style");
+            assert_ne!(
+                baseline_explorer.bg,
+                expected_bg,
+                "precondition: before any real `UiEvent` dispatches, the \
+                 runner's `ShellView` must not yet show the highlight; \
+                 screen:\n{}",
+                driver.screen()
+            );
+
+            driver.dispatch(quadraui::UiEvent::KeyPressed {
+                key: quadraui::Key::Char('j'),
+                modifiers: quadraui::Modifiers::default(),
+                repeat: false,
+            });
+
+            let search_bounds = zone_bounds(driver, PANEL_SEARCH);
+            let search_style = driver
+                .style_at(search_bounds.x as u16, search_bounds.y as u16)
+                .expect("Search icon cell must paint a style");
+            assert_eq!(
+                search_style.bg,
+                expected_bg,
+                "moving the toolbar cursor to Search with `j` must paint \
+                 Search's row with the keyboard-selection highlight \
+                 (ActivityBar::selection_bg, theme.cursor); screen:\n{}",
+                driver.screen()
+            );
+
+            let explorer_bounds = zone_bounds(driver, PANEL_EXPLORER);
+            let explorer_style = driver
+                .style_at(explorer_bounds.x as u16, explorer_bounds.y as u16)
+                .expect("Explorer icon cell must paint a style");
+            assert_ne!(
+                explorer_style.bg,
+                expected_bg,
+                "Explorer is no longer under the toolbar cursor, so its row \
+                 must not keep the keyboard-selection highlight; screen:\n{}",
+                driver.screen()
+            );
+        }
+
+        /// The other half of the same bug: entering the toolbar from a
+        /// focused sidebar panel via the real `Ctrl-W h` chord (not a
+        /// pre-set `activity_bar_focus_in_at` call, the previous test's
+        /// shortcut) must paint the highlight on the panel's own icon
+        /// *immediately* -- without a follow-up `j`/`k` -- because
+        /// `resolve_chord_direction`'s panel-to-toolbar branch calls
+        /// `Engine::activity_bar_focus_in_at` from `App::handle_key_press`'s
+        /// *sidebar*-focus-route rung, a different early return than the
+        /// one `FocusKeyRoute::ActivityBar`'s own rung takes.
+        ///
+        /// **Verified RED against unfixed `develop`:** before this rung's
+        /// own call to `render::sync_runner_activity_bar_keyboard_state`
+        /// existed, `explorer_style.bg` below painted the plain chrome
+        /// background right after the chord — the highlight only appeared
+        /// once a subsequent `j`/`k` routed through
+        /// `FocusKeyRoute::ActivityBar`'s own (already-fixed) rung instead.
+        #[test]
+        fn activity_bar_entered_via_ctrl_w_from_panel_paints_selection_highlight_immediately_via_shell_app(
+        ) {
+            use crate::core::engine::sidebar::PANEL_EXPLORER;
+
+            let mut engine = plain_engine();
+            let colorscheme = engine.settings.colorscheme.clone();
+            engine.focus_sidebar_panel(PANEL_EXPLORER);
+            let mut h = harness(engine);
+            let driver = &mut h.driver;
+
+            // `App::shell_config`'s own frame-1 seed only covers sidebar
+            // *visibility*, not *which panel* -- the runner's `ShellView`
+            // starts on `ShellConfig::new`'s own default (the hamburger
+            // panel, "Menu") until a real `UiEvent` dispatches and
+            // `ShellApp::take_requested_panel` syncs it to the shadow's
+            // actual active panel. A mouse move is the one event every
+            // `ShellApp::handle` dispatch runs `take_requested_panel` after
+            // (its own doc: "once immediately after every `Self::handle`
+            // dispatch") that cannot itself be interpreted as a key by any
+            // focus-owner rung -- a key, even `Escape`, risks being read as
+            // "leave the panel" by whichever rung currently owns the
+            // keyboard, undoing the very focus this test depends on.
+            driver.dispatch(quadraui::mouse_moved(
+                0.0,
+                0.0,
+                quadraui::ButtonMask::default(),
+            ));
+
+            assert!(
+                driver.screen_has("EXPLORER"),
+                "precondition: Explorer must be the focused, visible panel; \
+                 screen:\n{}",
+                driver.screen()
+            );
+
+            driver.ctrl_char('w');
+            driver.type_char('h');
+
+            let zone_bounds = |driver: &quadraui::tui::testing::TuiDriver<_>, id: &str| {
+                driver
+                    .inventory()
+                    .zones()
+                    .iter()
+                    .find(|z| z.id.as_str() == id)
+                    .map(|z| z.bounds)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{id} icon must register a chrome zone; screen:\n{}",
+                            driver.screen()
+                        )
+                    })
+            };
+            let theme = crate::render::Theme::from_name(&colorscheme);
+            let expected_bg = quadraui::tui::ratatui_color(theme.cursor);
+
+            let explorer_bounds = zone_bounds(driver, PANEL_EXPLORER);
+            let explorer_style = driver
+                .style_at(explorer_bounds.x as u16, explorer_bounds.y as u16)
+                .expect("Explorer icon cell must paint a style");
+            assert_eq!(
+                explorer_style.bg,
+                expected_bg,
+                "entering the toolbar via `Ctrl-W h` from a focused Explorer \
+                 panel must immediately paint Explorer's own row with the \
+                 keyboard-selection highlight, with no `j`/`k` needed first; \
+                 screen:\n{}",
+                driver.screen()
+            );
+        }
+
         /// `tests/smoke-spec/tui.yaml`'s header comment claimed the real-terminal
         /// activity-bar row order is Explorer/Search/Debug/Source-Control/Extensions/
         /// AI/Board. The *actual* order — `sidebar::FIXED_ACTIVITY_PANEL_IDS`,
@@ -2381,6 +2889,187 @@ mod tests {
                 "an unfocused Explorer's selected row must paint with \
                  `sidebar_sel_bg_inactive`, not quadraui's own dark default; \
                  screen:\n{}",
+                driver.screen()
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// `j`/`Down` on a focused Explorer tree must move the painted
+        /// selection highlight to the next row — the keyboard half of
+        /// `TreeHost::handle`'s `Interactive` routing
+        /// (`Engine::dispatch_explorer_key`'s `"j" | "Down"` arm, driving
+        /// `TreeNavCore::move_selection_by` underneath), exercised through
+        /// the real `App` keyboard-focus ladder rather than a direct
+        /// `Engine` method call.
+        #[test]
+        fn explorer_j_key_moves_the_selection_highlight_to_the_next_row_via_shell_app() {
+            let dir = std::env::temp_dir().join(format!(
+                "vc2177explnav_{}_{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("aa2177.txt"), b"").unwrap();
+            std::fs::write(dir.join("bb2177.txt"), b"").unwrap();
+
+            let mut engine = plain_engine();
+            engine.settings.colorscheme = "vscode-light".to_string();
+            engine.cwd = dir.clone();
+            engine.explorer_reveal_path(&dir.join("aa2177.txt"));
+            engine.app_shell.show_panel(&quadraui::WidgetId::new(
+                crate::core::engine::sidebar::PANEL_EXPLORER,
+            ));
+            engine.session.explorer_visible = true;
+            let mut h = harness(engine);
+            let driver = &mut h.driver;
+
+            // The tab bar also paints "aa2177.txt" (the file `explorer_
+            // reveal_path` already opened), so every needle below is
+            // prefixed with the ASCII fallback file-icon glyph
+            // (`icons::file_icon_for_name`'s `"."`  — see
+            // `sidebar_tree_population::populate_explorer_tree_controller`)
+            // to land on the tree row specifically, not the tab.
+            let row_aa = ". aa2177.txt";
+            let row_bb = ". bb2177.txt";
+
+            // A real click, not a direct `explorer_has_focus` poke, so the
+            // test exercises the same keyboard-focus grant every other
+            // scenario in this module relies on.
+            driver.click_text(row_aa);
+
+            // Not `theme.sidebar_sel_bg` (unused by any paint path, since
+            // `TreeStyle::default()` carries the selection colour):
+            // `to_quadraui_theme_chrome` maps the quadraui `Theme`'s
+            // generic `selected_bg`/`inactive_selected_bg` from `theme.
+            // fuzzy_selected_bg`/`theme.sidebar_sel_bg_inactive`
+            // respectively, and `TreeView` paints from those.
+            let focused_bg =
+                quadraui::tui::ratatui_color(crate::render::Theme::light().fuzzy_selected_bg);
+            let plain_bg = quadraui::tui::ratatui_color(crate::render::Theme::light().tab_bar_bg);
+
+            let (ax, ay) = driver
+                .find(row_aa)
+                .expect("aa2177.txt must paint its own row in the explorer sidebar");
+            assert_eq!(
+                driver.style_at(ax as u16, ay as u16).map(|s| s.bg),
+                Some(focused_bg),
+                "clicking aa2177.txt's row must select and focus it; \
+                 screen:\n{}",
+                driver.screen()
+            );
+
+            driver.type_text("j");
+
+            let (bx, by) = driver
+                .find(row_bb)
+                .expect("bb2177.txt must paint its own row in the explorer sidebar");
+            assert_eq!(
+                driver.style_at(bx as u16, by as u16).map(|s| s.bg),
+                Some(focused_bg),
+                "'j' must move the Explorer's selection highlight down to \
+                 bb2177.txt; screen:\n{}",
+                driver.screen()
+            );
+
+            let (ax, ay) = driver
+                .find(row_aa)
+                .expect("aa2177.txt's row must still paint after the selection moved");
+            assert_eq!(
+                driver.style_at(ax as u16, ay as u16).map(|s| s.bg),
+                Some(plain_bg),
+                "aa2177.txt must lose its highlight once the selection \
+                 moves off it; screen:\n{}",
+                driver.screen()
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// The Source Control panel's file-list rows never painted a
+        /// selection highlight the moment the panel gained keyboard focus
+        /// -- only mouse hover changed anything, and a `j`/`k` was needed
+        /// before any row visibly lit up.
+        ///
+        /// Root cause: `populate_sc_sidebar_system` set `sidebar.
+        /// active_section = Some(..)` on first focus, but
+        /// `SidebarAction::HeaderActivated`'s own doc is explicit that
+        /// activating a section selects no row -- so the underlying
+        /// `TreeView::selected_path` stayed `None` until the first
+        /// navigation key issued a real `RowSelected`. Explorer never hits
+        /// this because its own tree's selection is a persistent, already-
+        /// set field by the time focus lands on it.
+        ///
+        /// **Verified RED against unfixed `develop`:** before `populate_
+        /// sc_sidebar_system` pre-selected the first row of the first
+        /// non-empty section on that same first-focus transition,
+        /// `file1_style.bg` below painted the plain chrome background,
+        /// identical to `file2_style.bg`.
+        #[test]
+        fn sc_panel_selects_first_row_on_initial_focus_via_shell_app() {
+            use crate::harness::{RoleClick, UiRole};
+
+            let dir = std::env::temp_dir().join(format!(
+                "vc_sc_initial_focus_{}_{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("file1.txt"), "a\n").unwrap();
+            std::fs::write(dir.join("file2.txt"), "b\n").unwrap();
+            let run_git = |args: &[&str]| {
+                std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(&dir)
+                    .output()
+                    .unwrap();
+            };
+            run_git(&["init"]);
+
+            let mut engine = plain_engine();
+            engine.cwd = dir.clone();
+            engine.sc_refresh();
+            let mut h = harness(engine);
+            let driver = &mut h.driver;
+
+            driver.click_role(UiRole::SourceControl);
+            assert!(
+                driver.screen_has("file1.txt") && driver.screen_has("file2.txt"),
+                "precondition: both untracked files must be listed; screen:\n{}",
+                driver.screen()
+            );
+
+            let (x1, y1) = driver
+                .find("file1.txt")
+                .expect("file1.txt must paint in the Source Control panel");
+            let file1_bg = driver
+                .style_at(x1 as u16, y1 as u16)
+                .expect("file1.txt's row must paint a styled cell")
+                .bg;
+
+            let (x2, y2) = driver
+                .find("file2.txt")
+                .expect("file2.txt must paint in the Source Control panel");
+            let file2_bg = driver
+                .style_at(x2 as u16, y2 as u16)
+                .expect("file2.txt's row must paint a styled cell")
+                .bg;
+
+            // Not an exact-colour match against a named theme token: the
+            // selected row's painted background is quadraui's own
+            // focused-selection blend over the base row colour, an opaque
+            // rendering detail rather than a flat theme field. The
+            // behaviour under test is which row is selected, so compare
+            // the two rows against each other instead.
+            assert_ne!(
+                file1_bg,
+                file2_bg,
+                "the first file in display order must paint selected the \
+                 moment the panel gains keyboard focus (differently from \
+                 the unselected second file), with no `j`/`k` needed \
+                 first; screen:\n{}",
                 driver.screen()
             );
 
@@ -3766,6 +4455,372 @@ mod tests {
                     );
                 },
             );
+        }
+
+        /// A per-workspace session remembers the sidebar's resized width
+        /// across a restart.
+        ///
+        /// Drives the full lifecycle through the real production path —
+        /// `Engine::open_folder` / `Engine::apply_saved_sidebar_width`, not a
+        /// direct call into either — and asserts on the painted editor
+        /// marker's column, the same proof
+        /// `alt_right_widens_the_painted_sidebar_via_shell_app` above uses
+        /// (CLAUDE.md rule 1: rendered output, not state):
+        ///
+        /// 1. Open workspace A, widen the sidebar 10 columns with Alt+Right.
+        /// 2. "Save and close": write the session file
+        ///    `SessionState::save_for_workspace` would have produced —
+        ///    that save path is a no-op under `#[cfg(test)]` (see its own
+        ///    doc), so this writes it directly, the same pattern
+        ///    `core::engine::tests::test_startup_without_session_restore_
+        ///    ignores_workspace_session` uses.
+        /// 3. Re-open A in a fresh `Engine`/driver: the sidebar must still
+        ///    paint at the widened width.
+        /// 4. Open a different workspace B: it must paint at the default
+        ///    width, untouched by A's saved session.
+        #[test]
+        fn sidebar_width_persists_per_workspace_across_reopen_2227() {
+            let dir_a = crate::harness::scratch_dir("vc2227_sidebar_persist_a");
+            let dir_b = crate::harness::scratch_dir("vc2227_sidebar_persist_b");
+            let _ = std::fs::remove_dir_all(&dir_a);
+            let _ = std::fs::remove_dir_all(&dir_b);
+            std::fs::create_dir_all(&dir_a).unwrap();
+            std::fs::create_dir_all(&dir_b).unwrap();
+            let _ = std::fs::remove_file(
+                crate::core::session::SessionState::session_path_for_workspace(&dir_a),
+            );
+            let _ = std::fs::remove_file(
+                crate::core::session::SessionState::session_path_for_workspace(&dir_b),
+            );
+
+            // Builds the engine for `dir` through the real `open_folder`
+            // chdir path, inside its own `CwdGuard` scope — mirrors
+            // `tab_bar_click_reveals_and_highlights_active_file_in_explorer_1903`
+            // above: the guard must drop *before* `conformance_harness`
+            // takes its `CwdReadGuard`, or the two self-deadlock on this
+            // thread (see `crate::test_cwd`'s module doc).
+            fn open_workspace_engine(dir: &std::path::Path) -> crate::core::Engine {
+                let _cwd = crate::test_cwd::CwdGuard::new();
+                let mut engine = plain_engine();
+                engine.open_folder(dir);
+                engine.app_shell.show_panel(&quadraui::WidgetId::new(
+                    crate::core::engine::sidebar::PANEL_EXPLORER,
+                ));
+                engine.session.explorer_visible = true;
+                engine.buffer_mut().insert(0, "ZQXW2227");
+                engine
+            }
+
+            fn marker_x(
+                driver: &mut quadraui::tui::testing::TuiDriver<impl quadraui::AppLogic>,
+            ) -> f32 {
+                driver
+                    .find_bounds("ZQXW2227")
+                    .expect("the editor marker must paint")
+                    .x
+            }
+
+            fn alt_right(driver: &mut quadraui::tui::testing::TuiDriver<impl quadraui::AppLogic>) {
+                driver.dispatch(quadraui::UiEvent::KeyPressed {
+                    key: quadraui::Key::Named(quadraui::NamedKey::Right),
+                    modifiers: quadraui::Modifiers {
+                        alt: true,
+                        ..Default::default()
+                    },
+                    repeat: false,
+                });
+            }
+
+            // 1. Open workspace A, widen the sidebar with Alt-resize.
+            let mut h = crate::tui_main::testing::conformance_harness(
+                open_workspace_engine(&dir_a),
+                120,
+                24,
+            );
+            let default_x = marker_x(&mut h.driver);
+            for _ in 0..10 {
+                alt_right(&mut h.driver);
+            }
+            let widened_x = marker_x(&mut h.driver);
+            assert_eq!(
+                widened_x,
+                default_x + 10.0,
+                "precondition: 10x Alt+Right must widen the painted sidebar \
+                 by 10 columns; screen:\n{}",
+                h.driver.screen()
+            );
+            let widened_width = h.engine.borrow().app_shell.sidebar_width();
+            // `h` holds a `CwdReadGuard` for its whole lifetime (see
+            // `crate::test_cwd`'s module doc) — drop it now, before the next
+            // `open_workspace_engine` call takes a `CwdGuard` *write* lock on
+            // this same thread, or the two deadlock.
+            drop(h);
+
+            // 2. "Save and close": write the fixture session file the real
+            // save path would have produced.
+            let mut ws_session = crate::core::session::SessionState::default();
+            ws_session.sidebar_width_lh = Some(widened_width);
+            let session_path =
+                crate::core::session::SessionState::session_path_for_workspace(&dir_a);
+            std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+            std::fs::write(
+                &session_path,
+                serde_json::to_string_pretty(&ws_session).unwrap(),
+            )
+            .unwrap();
+
+            // 3. Re-open A: the sidebar paints at the widened width.
+            let mut h2 = crate::tui_main::testing::conformance_harness(
+                open_workspace_engine(&dir_a),
+                120,
+                24,
+            );
+            let reopened_x = marker_x(&mut h2.driver);
+            assert_eq!(
+                reopened_x,
+                widened_x,
+                "re-opening a workspace with a saved sidebar width must \
+                 paint at that width, not the default; screen:\n{}",
+                h2.driver.screen()
+            );
+            drop(h2);
+
+            // 4. Open workspace B: it paints at the default width.
+            let mut h3 = crate::tui_main::testing::conformance_harness(
+                open_workspace_engine(&dir_b),
+                120,
+                24,
+            );
+            let other_x = marker_x(&mut h3.driver);
+            assert_eq!(
+                other_x,
+                default_x,
+                "a different workspace that never saved a sidebar width \
+                 must open at the default width; screen:\n{}",
+                h3.driver.screen()
+            );
+        }
+
+        /// A workspace that is never resized must still save — and later
+        /// reopen at — the real per-backend default width, not
+        /// `quadraui::ShellView::new`'s construction-time placeholder. Pins
+        /// the regression where that gap grew a TUI sidebar from 20 to 30
+        /// columns on the very first quit-with-no-resize/restart cycle: the
+        /// shadow `engine.app_shell` the save path reads was never corrected
+        /// away from the placeholder until `App::shell_config` learned the
+        /// real `UnitProfile`, which happens *after* `Engine::startup`'s own
+        /// `open_folder` call already ran.
+        ///
+        /// Opens through [`crate::tui_main::testing::conformance_harness`],
+        /// the same way this module's other 2227 tests above do — so
+        /// `h.engine` stays a plain, non-type-erased `Rc<RefCell<Engine>>`
+        /// this test can call `Engine::save_session_for_workspace` on
+        /// directly — but, unlike those tests' own `open_workspace_engine`
+        /// helper, measures `default_x` *before* writing anything, and saves
+        /// through the real save method rather than a hand-built fixture.
+        /// `App::shell_config` (called by `conformance_harness` right after
+        /// `Engine::open_folder` here) is exactly where the regression this
+        /// guards lived: the shadow `engine.app_shell` the save method reads
+        /// is only corrected away from its construction-time placeholder
+        /// there, so measuring the save *before* that correction ran would
+        /// miss the bug entirely.
+        ///
+        /// Observed RED against unfixed `develop`: reverting `App::
+        /// shell_config`'s shadow-correction `else` branch and `Engine::
+        /// apply_saved_sidebar_width`'s reset-to-default `None` arm makes
+        /// `reopened_x` paint 10 columns wider than `default_x` (30 vs 20),
+        /// failing the assertion below.
+        #[test]
+        fn never_resized_workspace_reopens_at_the_same_default_width_2227() {
+            let dir = crate::harness::scratch_dir("vc2227_never_resized_default");
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let _ = std::fs::remove_file(
+                crate::core::session::SessionState::session_path_for_workspace(&dir),
+            );
+
+            fn open_workspace_engine(dir: &std::path::Path) -> crate::core::Engine {
+                let _cwd = crate::test_cwd::CwdGuard::new();
+                let mut engine = plain_engine();
+                engine.open_folder(dir);
+                engine.app_shell.show_panel(&quadraui::WidgetId::new(
+                    crate::core::engine::sidebar::PANEL_EXPLORER,
+                ));
+                engine.session.explorer_visible = true;
+                engine.buffer_mut().insert(0, "ZQXW2227D");
+                engine
+            }
+
+            fn marker_x(
+                driver: &mut quadraui::tui::testing::TuiDriver<impl quadraui::AppLogic>,
+            ) -> f32 {
+                driver
+                    .find_bounds("ZQXW2227D")
+                    .expect("the editor marker must paint")
+                    .x
+            }
+
+            // 1. First-ever launch: no session file exists at all. The
+            //    painted column here is the ground truth for "the real
+            //    per-backend default", independent of anything saved below.
+            let mut h =
+                crate::tui_main::testing::conformance_harness(open_workspace_engine(&dir), 120, 24);
+            let default_x = marker_x(&mut h.driver);
+
+            // 2. "Save and close" without ever touching Alt-resize, through
+            //    the real `Engine::save_session_for_workspace` — not a
+            //    hand-built fixture, so the regression this guards (the
+            //    shadow still sitting at its placeholder when this runs)
+            //    can actually reproduce. `SessionState::save_for_workspace`
+            //    is a no-op under `#[cfg(test)]`, so the fixture file still
+            //    has to be written by hand afterward, but the *value* going
+            //    into it is whatever that real save call actually computed.
+            h.engine.borrow().save_session_for_workspace(&dir);
+            let saved_width = h.engine.borrow().app_shell.sidebar_width();
+            // `h` holds a `CwdReadGuard` for its whole lifetime (see
+            // `crate::test_cwd`'s module doc) — drop it now, before the next
+            // `open_workspace_engine` call takes a `CwdGuard` *write* lock on
+            // this same thread, or the two deadlock.
+            drop(h);
+
+            let mut ws_session = crate::core::session::SessionState::default();
+            ws_session.sidebar_width_lh = Some(saved_width);
+            let session_path = crate::core::session::SessionState::session_path_for_workspace(&dir);
+            std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+            std::fs::write(
+                &session_path,
+                serde_json::to_string_pretty(&ws_session).unwrap(),
+            )
+            .unwrap();
+
+            // 3. Re-open the same workspace: it must paint at exactly the
+            //    same column as the untouched first launch, not wider.
+            let mut h2 =
+                crate::tui_main::testing::conformance_harness(open_workspace_engine(&dir), 120, 24);
+            let reopened_x = marker_x(&mut h2.driver);
+            assert_eq!(
+                reopened_x,
+                default_x,
+                "a workspace that was never actually resized must reopen \
+                 at the same default column on the second launch, not \
+                 wider; screen:\n{}",
+                h2.driver.screen()
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// Opening a different workspace while already running — not a
+        /// fresh relaunch — must repaint the sidebar at that workspace's own
+        /// width immediately: a never-resized workspace must not inherit
+        /// whatever a previously open, resized workspace left painted, and
+        /// the live runner `ShellView` (not just the shadow `engine.
+        /// app_shell`) must actually move.
+        ///
+        /// Drives the switch through `:cd <dir>`, the ex-command
+        /// `Engine::execute_command` routes straight into `Engine::
+        /// open_folder` — a real key-dispatch path (not a direct engine
+        /// call), so `App::run_post_key_epilogue`'s choke point, which
+        /// re-syncs the live runner's `ShellView` from the shadow, actually
+        /// runs the same way it would for any other keystroke.
+        #[test]
+        fn switching_workspace_live_resyncs_the_painted_sidebar_width_2227() {
+            let dir_a = crate::harness::scratch_dir("vc2227_live_switch_a");
+            let dir_b = crate::harness::scratch_dir("vc2227_live_switch_b");
+            let _ = std::fs::remove_dir_all(&dir_a);
+            let _ = std::fs::remove_dir_all(&dir_b);
+            std::fs::create_dir_all(&dir_a).unwrap();
+            std::fs::create_dir_all(&dir_b).unwrap();
+            let _ = std::fs::remove_file(
+                crate::core::session::SessionState::session_path_for_workspace(&dir_a),
+            );
+            let _ = std::fs::remove_file(
+                crate::core::session::SessionState::session_path_for_workspace(&dir_b),
+            );
+
+            fn open_workspace_engine(dir: &std::path::Path) -> crate::core::Engine {
+                let _cwd = crate::test_cwd::CwdGuard::new();
+                let mut engine = plain_engine();
+                engine.open_folder(dir);
+                engine.app_shell.show_panel(&quadraui::WidgetId::new(
+                    crate::core::engine::sidebar::PANEL_EXPLORER,
+                ));
+                engine.session.explorer_visible = true;
+                engine.buffer_mut().insert(0, "ZQXW2227S");
+                engine
+            }
+
+            let mut h = crate::tui_main::testing::conformance_harness(
+                open_workspace_engine(&dir_a),
+                120,
+                24,
+            );
+            let driver = &mut h.driver;
+            let default_x = driver
+                .find_bounds("ZQXW2227S")
+                .expect("the editor marker must paint")
+                .x;
+
+            for _ in 0..10 {
+                driver.dispatch(quadraui::UiEvent::KeyPressed {
+                    key: quadraui::Key::Named(quadraui::NamedKey::Right),
+                    modifiers: quadraui::Modifiers {
+                        alt: true,
+                        ..Default::default()
+                    },
+                    repeat: false,
+                });
+            }
+            let widened_x = driver
+                .find_bounds("ZQXW2227S")
+                .expect("the editor marker must still paint after widening")
+                .x;
+            assert_eq!(
+                widened_x,
+                default_x + 10.0,
+                "precondition: 10x Alt+Right must widen the painted \
+                 sidebar by 10 columns; screen:\n{}",
+                driver.screen()
+            );
+
+            // Switch workspaces live, through the same `:cd` ex-command
+            // `Engine::execute_command` routes straight into `Engine::
+            // open_folder` — a real key-dispatch path, not a direct engine
+            // call, so `App::run_post_key_epilogue`'s choke point, which
+            // re-syncs the live runner's `ShellView` from the shadow,
+            // actually runs.
+            driver.type_char(':');
+            for c in format!("cd {}", dir_b.display()).chars() {
+                driver.type_char(c);
+            }
+            driver.press_named(quadraui::NamedKey::Enter);
+            driver.render();
+
+            // `:cd` clears all buffers/tabs, so the previous marker is
+            // gone — type a fresh one into the new, empty buffer to locate
+            // the editor column in workspace B.
+            driver.type_char('i');
+            for c in "ZQXW2227T".chars() {
+                driver.type_char(c);
+            }
+            driver.render();
+
+            let switched_x = driver
+                .find_bounds("ZQXW2227T")
+                .expect("the editor marker must paint in the new workspace")
+                .x;
+            assert_eq!(
+                switched_x,
+                default_x,
+                "opening a different, never-resized workspace while \
+                 already running must repaint the live sidebar at the \
+                 default width immediately, not keep painting the previous \
+                 workspace's resized width; screen:\n{}",
+                driver.screen()
+            );
+
+            let _ = std::fs::remove_dir_all(&dir_a);
+            let _ = std::fs::remove_dir_all(&dir_b);
         }
     }
 
@@ -5378,7 +6433,7 @@ mod tests {
             );
         }
 
-        /// A `vimcode.ui.open_view(name, {location = "float"})` overlay is
+        /// A `vimcode.ui.open(tree, {placement = "float"})` overlay is
         /// closed by a left-click outside every open float — the
         /// dismiss-and-fall-through half of `render::
         /// route_plugin_view_float_click`'s contract
@@ -5393,12 +6448,9 @@ mod tests {
         #[test]
         fn click_outside_an_open_plugin_view_float_closes_it_via_shell_app() {
             let mut engine = plain_engine();
-            engine.plugin_views.insert(
-                "hint".to_string(),
-                crate::core::plugin_ui::PluginView::default(),
-            );
-            engine.open_plugin_view_float(
+            engine.open_plugin_ui_float(
                 "hint",
+                "w1".to_string(),
                 crate::core::plugin_ui::PluginViewFloatSpec::new(
                     crate::core::plugin_ui::PluginViewFloatAnchor::Cell { row: 0, col: 0 },
                 ),
@@ -5424,12 +6476,9 @@ mod tests {
         #[test]
         fn escape_closes_the_topmost_open_plugin_view_float_via_shell_app() {
             let mut engine = plain_engine();
-            engine.plugin_views.insert(
-                "hint".to_string(),
-                crate::core::plugin_ui::PluginView::default(),
-            );
-            engine.open_plugin_view_float(
+            engine.open_plugin_ui_float(
                 "hint",
+                "w1".to_string(),
                 crate::core::plugin_ui::PluginViewFloatSpec::new(
                     crate::core::plugin_ui::PluginViewFloatAnchor::Cell { row: 0, col: 0 },
                 ),
@@ -5477,12 +6526,9 @@ mod tests {
         #[test]
         fn non_focusable_float_does_not_steal_keys_from_the_editor_underneath() {
             let mut engine = plain_engine();
-            engine.plugin_views.insert(
-                "hint".to_string(),
-                crate::core::plugin_ui::PluginView::default(),
-            );
-            engine.open_plugin_view_float(
+            engine.open_plugin_ui_float(
                 "hint",
+                "w1".to_string(),
                 crate::core::plugin_ui::PluginViewFloatSpec::new(
                     crate::core::plugin_ui::PluginViewFloatAnchor::Cell { row: 15, col: 40 },
                 ),
@@ -5519,12 +6565,9 @@ mod tests {
         #[test]
         fn focusable_float_swallows_keys_meant_for_the_editor_underneath() {
             let mut engine = plain_engine();
-            engine.plugin_views.insert(
-                "hint".to_string(),
-                crate::core::plugin_ui::PluginView::default(),
-            );
-            engine.open_plugin_view_float(
+            engine.open_plugin_ui_float(
                 "hint",
+                "w1".to_string(),
                 crate::core::plugin_ui::PluginViewFloatSpec::new(
                     crate::core::plugin_ui::PluginViewFloatAnchor::Cell { row: 0, col: 0 },
                 ),
@@ -5793,11 +6836,11 @@ mod tests {
                 b"fn main() {\n    let s = \"ZQX_MARK\";\n}\n",
             )
             .unwrap();
-            // The popup's height tracks the result count, and the preview
-            // pane is only as tall as the list beside it — so the fixture
-            // needs enough entries for the marker on the file's second line
-            // to be painted. `hello.rs` sorts first, so it stays selected
-            // and its preview is the one shown.
+            // The file finder's popup claims a fixed height regardless of
+            // result count, but these extra entries keep the fixture
+            // realistic — the one assertion that actually needs them is
+            // "`hello.rs` sorts first, so it stays selected and its preview
+            // is the one shown".
             for i in 0..6 {
                 std::fs::write(dir.join(format!("zpad{i}.txt")), b"pad\n").unwrap();
             }
@@ -5878,8 +6921,8 @@ mod tests {
                 b"fn f(s: &mut String) {\ns.push_str(\"a\\nEM\");\n}\n",
             )
             .unwrap();
-            // Pad the result list so the popup is tall enough to paint the
-            // second preview line. `hello.rs` sorts first and stays selected.
+            // `hello.rs` sorts first among these, so it stays selected and
+            // its preview (not some padding file's) is the one painted.
             for i in 0..6 {
                 std::fs::write(dir.join(format!("zpad{i}.txt")), b"pad\n").unwrap();
             }
@@ -5910,6 +6953,195 @@ mod tests {
                 "`push_str` must appear exactly once in its preview row, not \
                  duplicated by overlapping highlight spans; got:\n{call_line}\n\
                  full screen:\n{screen}"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Fixed-height preview pickers: grep and the file finder both
+    // resolve a result to a single file location and paint a preview pane
+    // beside the result list, so their popup must claim the full row
+    // budget regardless of `item_count` — never shrink the preview to a
+    // handful of lines just because the result list is short.
+    // ─────────────────────────────────────────────────────────────────────────
+    mod fixed_height_preview_pickers {
+        use super::*;
+
+        /// Terminal size for every scenario below — large enough that
+        /// `TUI_PICKER_SIZING`'s row/width budgets are governed by their own
+        /// ratios rather than `min_popup_h`/`width_clamp`, mirroring
+        /// `popups::picker_popup_sizes_to_90_percent_of_the_editor_area_via_shell_app`.
+        const WIDTH: u16 = 220;
+        const HEIGHT: u16 = 60;
+
+        /// A workspace with one file whose single matching line sits amid
+        /// 59 other, distinguishable "context" lines, plus 20 sibling files
+        /// that each match a different marker — lets a test drive the grep
+        /// picker to either a one-result or a many-result state from the
+        /// same fixture. Caller must remove the returned directory.
+        fn grep_fixture(tag: &str) -> std::path::PathBuf {
+            let dir = std::env::temp_dir().join(format!(
+                "vimcode_test_2226_grep_{tag}_{}_{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+
+            let mut lines: Vec<String> = (0..60).map(|i| format!("ctxline2226_{i}")).collect();
+            lines[30] = "zqxw2226only".to_string();
+            std::fs::write(dir.join("one.txt"), lines.join("\n") + "\n").unwrap();
+
+            for i in 0..20 {
+                std::fs::write(dir.join(format!("many{i}.txt")), "zqxw2226many\n").unwrap();
+            }
+            dir
+        }
+
+        /// Open the grep picker on `dir` and type `query`, with the sidebar
+        /// collapsed for the widest possible editor area.
+        fn harness_with_grep_query(
+            dir: std::path::PathBuf,
+            query: &str,
+        ) -> crate::harness::ConformanceHarness<
+            quadraui::tui::testing::TuiDriver<impl quadraui::AppLogic>,
+        > {
+            let mut engine = plain_engine();
+            engine.cwd = dir;
+            engine.open_picker(crate::core::engine::PickerSource::Grep);
+            let mut h = crate::tui_main::testing::conformance_harness(engine, WIDTH, HEIGHT);
+            collapse_sidebar(&mut h.driver);
+            for c in query.chars() {
+                h.driver.type_char(c);
+            }
+            h
+        }
+
+        /// A grep query matching exactly one line must paint a popup as
+        /// tall as one matching many lines, at least ~85% of the terminal,
+        /// with more than a handful of preview context lines around the
+        /// match — never the few-row popup a content-sized list would give
+        /// a single result.
+        #[test]
+        fn grep_picker_single_match_paints_the_same_height_as_many_matches_via_shell_app() {
+            let dir = grep_fixture("one_vs_many");
+
+            let h_one = harness_with_grep_query(dir.clone(), "zqxw2226only");
+            let (_, _, _, one_h) = h_one
+                .picker_popup()
+                .expect("the grep picker must paint with a single result");
+
+            let h_many = harness_with_grep_query(dir.clone(), "zqxw2226many");
+            let (_, _, _, many_h) = h_many
+                .picker_popup()
+                .expect("the grep picker must paint with many results");
+
+            assert_eq!(
+                one_h, many_h,
+                "a one-result grep popup ({one_h}) must be exactly as tall \
+                 as a many-result grep popup ({many_h})"
+            );
+            let height_ratio = one_h / HEIGHT as f32;
+            assert!(
+                height_ratio >= 0.75,
+                "grep's popup must claim the full row budget (~90% of the \
+                 editor area) even with a single result -- got ratio \
+                 {height_ratio} ({one_h} of {HEIGHT} terminal rows)"
+            );
+
+            let screen = h_one.driver.screen();
+            let context_lines = screen
+                .lines()
+                .filter(|l| l.contains("ctxline2226_"))
+                .count();
+            assert!(
+                context_lines > 5,
+                "the preview pane must show more than a handful of \
+                 context lines around the single match, got \
+                 {context_lines}; screen:\n{screen}"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// Opening the grep picker — before any query is typed, with zero
+        /// results — must already paint at full height, matching a
+        /// many-result popup. The popup's size must come from the picker
+        /// *source*, not from whether a preview happens to exist yet.
+        #[test]
+        fn grep_picker_paints_full_height_before_any_query_via_shell_app() {
+            let dir = grep_fixture("before_query");
+
+            let mut engine = plain_engine();
+            engine.cwd = dir.clone();
+            engine.open_picker(crate::core::engine::PickerSource::Grep);
+            let mut h = crate::tui_main::testing::conformance_harness(engine, WIDTH, HEIGHT);
+            collapse_sidebar(&mut h.driver);
+            let (_, _, _, empty_h) = h
+                .picker_popup()
+                .expect("the grep picker must paint before any query is typed");
+
+            let h_many = harness_with_grep_query(dir.clone(), "zqxw2226many");
+            let (_, _, _, many_h) = h_many
+                .picker_popup()
+                .expect("the grep picker must paint with many results");
+
+            assert_eq!(
+                empty_h, many_h,
+                "the grep popup must already be at full height before any \
+                 query or result exists ({empty_h}), same as a \
+                 many-result popup ({many_h})"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// Narrowing the file finder to a query matching exactly one file
+        /// must not shrink its popup — same contract as grep, since both
+        /// sources show a preview pane.
+        #[test]
+        fn file_finder_narrowed_to_one_file_paints_full_height_via_shell_app() {
+            let dir = std::env::temp_dir().join(format!(
+                "vimcode_test_2226_files_{}_{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("zqxw2226_unique.txt"), "needle\n").unwrap();
+            for i in 0..20 {
+                std::fs::write(dir.join(format!("pad{i}.txt")), "pad\n").unwrap();
+            }
+
+            let mut engine = plain_engine();
+            engine.cwd = dir.clone();
+            engine.open_picker(crate::core::engine::PickerSource::Files);
+            let mut h = crate::tui_main::testing::conformance_harness(engine, WIDTH, HEIGHT);
+            collapse_sidebar(&mut h.driver);
+
+            let (_, _, _, full_h) = h
+                .picker_popup()
+                .expect("the file finder must paint with every file listed");
+
+            for c in "zqxw2226_unique".chars() {
+                h.driver.type_char(c);
+            }
+            assert_eq!(
+                h.engine.borrow().picker_items.len(),
+                1,
+                "the query must narrow the file finder to exactly one match"
+            );
+            let (_, _, _, narrowed_h) = h
+                .picker_popup()
+                .expect("the file finder must still paint with one result");
+
+            assert_eq!(
+                full_h, narrowed_h,
+                "narrowing the file finder to a single match must not \
+                 shrink its popup height (full list: {full_h}, narrowed: \
+                 {narrowed_h})"
             );
 
             let _ = std::fs::remove_dir_all(&dir);
@@ -9519,6 +10751,181 @@ mod tests {
                  now fails, one pane's chrome height changed without the \
                  other's; see this test's doc comment before changing the \
                  asserted relationship. screen:\n{screen}"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Explorer rename / new-entry paste (#2243): `UiEvent::ClipboardPaste`
+    // must reach the tree's inline edit session through `Engine::route_paste`,
+    // not fall through to mode-based dispatch at the bottom of that function.
+    // ─────────────────────────────────────────────────────────────────────────
+    mod explorer_inline_edit_paste {
+        use super::*;
+        use quadraui::UiEvent;
+
+        /// One scratch directory containing one file, with the Explorer
+        /// sidebar open and showing it. `file_name` has no extension so a
+        /// rename's stem pre-selection (`Engine::dispatch_explorer_crud`'s
+        /// `ExplorerAction::Rename` arm) selects the entire name, letting a
+        /// paste fully replace it rather than only the stem.
+        fn engine_with_file(
+            tag: &str,
+            file_name: &str,
+        ) -> (crate::core::Engine, std::path::PathBuf) {
+            let dir = std::env::temp_dir().join(format!(
+                "vimcode_test_2243_{tag}_{}_{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(file_name), b"hello").unwrap();
+
+            let mut engine = plain_engine();
+            engine.cwd = dir.clone();
+            engine.explorer_expanded.insert(dir.clone());
+            engine.explorer_rebuild_rows();
+            engine.session.explorer_visible = true;
+            engine.app_shell.show_panel(&quadraui::WidgetId::new(
+                crate::core::engine::sidebar::PANEL_EXPLORER,
+            ));
+            (engine, dir)
+        }
+
+        /// A paste delivered while an inline rename is active must replace
+        /// the tree's selection and rename the file on Enter — the real
+        /// bracketed-paste path on TUI, not a raw `Ctrl+V` keypress. Also
+        /// asserts the editor buffer is untouched: `route_paste` must stop
+        /// at the tree's `is_editing()` check rather than reach its
+        /// mode-based dispatch, which for the default `Mode::Normal`
+        /// performs a `p` paste into the active buffer instead.
+        #[test]
+        fn clipboard_paste_during_rename_renames_the_file_via_shell_app() {
+            let (engine, dir) = engine_with_file("rename", "rn2243");
+            let mut h = harness(engine);
+
+            // The click itself previews `rn2243`'s own content into the
+            // active buffer (a single left-click on a file row opens a
+            // preview — see `Engine::handle_explorer_mouse_event`), so
+            // `buffer_before` is captured after it, not before, to isolate
+            // what the *paste* does to the buffer rather than the click.
+            h.driver.click_text("rn2243");
+            h.driver.type_text("r");
+            assert!(
+                h.engine.borrow().explorer_tree.borrow().is_editing(),
+                "'r' must start the tree's inline rename; screen:\n{}",
+                h.driver.screen()
+            );
+            let buffer_before = h
+                .engine
+                .borrow()
+                .active_buffer_state()
+                .buffer
+                .content
+                .to_string();
+
+            h.driver
+                .dispatch(UiEvent::ClipboardPaste("pasted-name2243".to_string()));
+            h.driver.press_named(quadraui::NamedKey::Enter);
+
+            let entries: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert!(
+                dir.join("pasted-name2243").is_file(),
+                "the pasted text must become the new file name; dir contains \
+                 {entries:?}; screen:\n{}",
+                h.driver.screen()
+            );
+            assert!(
+                !dir.join("rn2243").exists(),
+                "the old name must no longer exist after the rename; dir \
+                 contains {entries:?}"
+            );
+
+            let buffer_after = h
+                .engine
+                .borrow()
+                .active_buffer_state()
+                .buffer
+                .content
+                .to_string();
+            assert_eq!(
+                buffer_after, buffer_before,
+                "the paste must reach the Explorer's inline rename, not the \
+                 editor buffer"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// New File, paste, Enter must create a file named from the
+        /// clipboard — the inline new-entry edit shares the same tree edit
+        /// session as rename, so it needs the same `route_paste` arm.
+        #[test]
+        fn clipboard_paste_during_new_file_creates_file_named_from_clipboard_via_shell_app() {
+            let (engine, dir) = engine_with_file("newfile", "nf2243");
+            let mut h = harness(engine);
+
+            h.driver.click_text("nf2243");
+            h.driver.type_text("a");
+            assert!(
+                h.engine.borrow().explorer_tree.borrow().is_editing(),
+                "'a' must start the tree's inline new-file edit; screen:\n{}",
+                h.driver.screen()
+            );
+
+            h.driver
+                .dispatch(UiEvent::ClipboardPaste("pasted-new2243".to_string()));
+            h.driver.press_named(quadraui::NamedKey::Enter);
+
+            let entries: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert!(
+                dir.join("pasted-new2243").is_file(),
+                "pasting a name into New File and confirming must create \
+                 that file; dir contains {entries:?}; screen:\n{}",
+                h.driver.screen()
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// A paste containing a newline must use only its first line as the
+        /// new name — `route_paste`'s own `first_line` extraction, exercised
+        /// end-to-end through the tree's rename session.
+        #[test]
+        fn clipboard_paste_with_newline_during_rename_uses_only_the_first_line_via_shell_app() {
+            let (engine, dir) = engine_with_file("multiline", "rm2243");
+            let mut h = harness(engine);
+
+            h.driver.click_text("rm2243");
+            h.driver.type_text("r");
+            h.driver.dispatch(UiEvent::ClipboardPaste(
+                "firstline2243\nsecondline2243".to_string(),
+            ));
+            h.driver.press_named(quadraui::NamedKey::Enter);
+
+            let entries: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert!(
+                dir.join("firstline2243").is_file(),
+                "a multi-line paste must use only its first line as the new \
+                 name; dir contains {entries:?}; screen:\n{}",
+                h.driver.screen()
+            );
+            assert!(
+                !dir.join("secondline2243").exists(),
+                "the paste's second line must not leak into the new name; \
+                 dir contains {entries:?}"
             );
 
             let _ = std::fs::remove_dir_all(&dir);
@@ -18373,498 +19780,83 @@ mod tests {
             );
         }
 
-        // ─────────────────────────────────────────────────────────────────
-        // Async requests via `vimcode.http`, delivered via the callback
-        // registry, driving a plugin view's painted output.
-        // ─────────────────────────────────────────────────────────────────
-
-        /// A minimal one-shot loopback HTTP fixture: binds an ephemeral port,
-        /// answers exactly one request with a fixed 200 response and `body`,
-        /// then exits. Mirrors `tests/extensions.rs`'s
-        /// `spawn_http_fixture_server` — this file compiles into the library
-        /// crate, not the `tests/` integration binary, so it can't reuse that
-        /// helper directly — trimmed to what this single scenario needs: no
-        /// method/path/header/body echoing, since the plugin here only ever
-        /// issues one GET.
-        fn spawn_one_shot_http_fixture(body: &'static str) -> String {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0")
-                .expect("bind an ephemeral loopback port");
-            let addr = listener.local_addr().expect("resolve bound local_addr");
-            let base_url = format!("http://{addr}");
-            std::thread::spawn(move || {
-                use std::io::{Read as _, Write as _};
-                let Ok((mut stream, _)) = listener.accept() else {
-                    return;
-                };
-                // Drain the request up to the blank line ending its headers
-                // before responding — curl doesn't start reading a response
-                // until it has finished writing the request.
-                let mut chunk = [0u8; 4096];
-                let mut seen = Vec::new();
-                loop {
-                    let Ok(n) = stream.read(&mut chunk) else {
-                        return;
-                    };
-                    if n == 0 {
-                        return;
-                    }
-                    seen.extend_from_slice(&chunk[..n]);
-                    if seen.windows(4).any(|w| w == b"\r\n\r\n") {
-                        break;
-                    }
-                    if seen.len() > 65_536 {
-                        return;
-                    }
-                }
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = stream.write_all(resp.as_bytes());
-                let _ = stream.flush();
-            });
-            base_url
-        }
-
-        /// Acceptance scenario: a plugin view with a button that performs an
-        /// HTTP GET against a local test server and paints the response body
-        /// into the view. Driven through the real event loop end to end: a
-        /// `:`-command opens the view as an editor tab (`vimcode.ui.open_view`),
-        /// `Enter` on the (only, already-focused) button field fires
-        /// `vimcode.http.request` against the fixture server on a background
-        /// thread, and the response callback's `vimcode.ui.refresh()` re-renders
-        /// the view once `Engine::poll_plugin_http` (drained by `driver.tick()`).
-        /// delivers the result.
+        /// `Engine::split_window(SplitDirection::Horizontal, ...)` must place
+        /// the new window as a horizontal (stacked) sibling split of the
+        /// active window, with both windows' own buffer content fully
+        /// visible — neither replaced by a new tab, nor clipped by the
+        /// divider painted between them.
         #[test]
-        fn plugin_view_button_http_get_paints_response_body_via_shell_app() {
-            use std::time::{Duration, Instant};
+        fn horizontal_split_paints_both_windows_content_without_an_overwritten_row() {
+            let dir = std::env::temp_dir().join(format!(
+                "vimcode_test_2009_stacked_split_{}_{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            std::fs::create_dir_all(&dir).expect("create fixture dir");
+            let path_a = dir.join("top_2009.rs");
+            let path_b = dir.join("bottom_2009.rs");
+            std::fs::write(&path_a, "ZQ_TOP_WINDOW_TEXT\n").expect("write top fixture");
+            std::fs::write(&path_b, "ZQ_BOTTOM_WINDOW_TEXT\n").expect("write bottom fixture");
 
-            let base_url = spawn_one_shot_http_fixture("ZQ_HTTP_1632_PROOF_BODY");
-
-            let engine = engine_with_plugin(
-                "http_view_1632",
-                &format!(
-                    r#"
-                    _G.status_text = "idle"
-                    vimcode.ui.register_view("http_demo_1632", {{
-                        title = "HTTP Demo",
-                        render = function()
-                            return {{
-                                fields = {{
-                                    {{ type = "label", id = "status", label = _G.status_text }},
-                                    {{ type = "button", id = "go", label = "Go" }},
-                                }},
-                            }}
-                        end,
-                        on_event = function(_ctx, ev)
-                            if ev.widget_id == "go" then
-                                vimcode.http.request(
-                                    {{ method = "GET", url = "{base_url}/proof" }},
-                                    function(resp)
-                                        _G.status_text = resp.body
-                                            or ("ERR:" .. tostring(resp.error))
-                                        vimcode.ui.refresh("http_demo_1632")
-                                    end
-                                )
-                            end
-                        end,
-                    }})
-                    vimcode.command("ZqOpenHttpView", function(_)
-                        vimcode.ui.open_view("http_demo_1632")
-                    end)
-                    "#
-                ),
-            );
-            let mut h = harness_no_sidebar(engine);
-            let driver = &mut h.driver;
-
-            driver.type_char(':');
-            for c in "ZqOpenHttpView".chars() {
-                driver.type_char(c);
-            }
-            driver.press_named(quadraui::NamedKey::Enter);
-            driver.render();
-
-            let before = driver.screen();
-            assert!(
-                before.contains("Go") && before.contains("idle"),
-                "the view must paint its button and initial label before \
-                 the request fires; screen:\n{before}"
-            );
-
-            // The button is the only focusable field — Enter activates it,
-            // dispatching `ButtonClicked` to the Lua `on_event` handler,
-            // which fires the real HTTP request.
-            driver.press_named(quadraui::NamedKey::Enter);
-            driver.render();
-
-            let deadline = Instant::now() + Duration::from_secs(10);
-            let mut screen = driver.screen();
-            while !screen.contains("ZQ_HTTP_1632_PROOF_BODY") && Instant::now() < deadline {
-                driver.tick();
-                std::thread::sleep(Duration::from_millis(10));
-                screen = driver.screen();
-            }
-            assert!(
-                screen.contains("ZQ_HTTP_1632_PROOF_BODY"),
-                "the fixture server's response body must be painted into \
-                 the view within 10s of the button click; screen:\n{screen}"
-            );
-        }
-
-        /// `vimcode.ui.open_view(name, { location = "vsplit" })` must place
-        /// the view as a sibling window split of the active window, not as
-        /// a new tab: the original buffer's own text and the view's own
-        /// painted label must both be visible on screen at once, and the
-        /// tab bar must still show exactly one tab.
-        #[test]
-        fn open_view_vsplit_places_view_as_sibling_split_not_new_tab_via_shell_app() {
-            let mut engine = engine_with_plugin(
-                "open_view_vsplit_2009",
-                r#"
-                vimcode.ui.register_view("split_demo_2009", {
-                    title = "Split Demo",
-                    render = function()
-                        return {
-                            fields = {
-                                { type = "label", id = "lbl", label = "ZQ_SPLIT_VIEW_LABEL" },
-                            },
-                        }
-                    end,
-                })
-                vimcode.command("ZqOpenSplitView", function(_)
-                    vimcode.ui.open_view("split_demo_2009", { location = "vsplit" })
-                end)
-                "#,
-            );
-            engine.buffer_mut().insert(0, "ZQ_ORIGINAL_FILE_TEXT\n");
+            let mut engine = plain_engine();
+            engine.settings.lsp_enabled = false;
             engine.settings.breadcrumbs = false; // one-row tab bar, simplest geometry
-            let active_group = engine.active_group;
+            engine.settings.splitbelow = true; // the new window lands below, not above
+            engine.new_tab(Some(&path_a));
+            engine.split_window(SplitDirection::Horizontal, Some(&path_b));
+
             let mut h = harness_no_sidebar(engine);
             let driver = &mut h.driver;
-
-            driver.type_char(':');
-            for c in "ZqOpenSplitView".chars() {
-                driver.type_char(c);
-            }
-            driver.press_named(quadraui::NamedKey::Enter);
-            driver.render();
-            driver.mouse_up(1.0, 1.0); // settle the layout, as Ctrl-W v's own test does
-
-            let screen = driver.screen();
-            // Two tabs would only ever paint *one* tab's content at a
-            // time (the active one); both markers visible together is
-            // only possible if the view shares the window group as a
-            // split, not a swapped-in tab.
-            assert!(
-                screen.contains("ZQ_ORIGINAL_FILE_TEXT") && screen.contains("ZQ_SPLIT_VIEW_LABEL"),
-                "a vsplit-placed view must paint alongside the original \
-                 window's own buffer text, not replace it with a new tab; \
-                 screen:\n{screen}"
-            );
-
-            // Locate the tab bar via its own layout-registered bounds
-            // (`active_group_tab_bar_row`), not by assuming it's the
-            // screen's first row or by content: the view window becomes
-            // the active window, so the tab label itself reflects the
-            // view's title, not the original buffer's "[No Name]". Each
-            // open tab paints its own close button ('×'), so counting them
-            // directly rules out a second tab having opened alongside the
-            // split.
-            let tab_bar_row = super::tab_bar::active_group_tab_bar_row(&h, active_group);
-            assert_eq!(
-                tab_bar_row.matches('×').count(),
-                1,
-                "a vsplit-placed view must share the active window's tab, \
-                 not open a second tab; tab bar row:\n{tab_bar_row}"
-            );
-
-            let content_row = screen
-                .lines()
-                .find(|line| {
-                    line.contains("ZQ_ORIGINAL_FILE_TEXT") && line.contains("ZQ_SPLIT_VIEW_LABEL")
-                })
-                .unwrap_or_else(|| {
-                    panic!("expected a row with both panes' content painted; screen:\n{screen}")
-                });
-            // `splitright` defaults to false, so the new (view) window
-            // lands first/left of the original window — don't assume
-            // which marker comes first in the row.
-            let original_at = content_row.find("ZQ_ORIGINAL_FILE_TEXT").unwrap();
-            let view_at = content_row.find("ZQ_SPLIT_VIEW_LABEL").unwrap();
-            let (first_end, second_start) = if original_at < view_at {
-                (original_at + "ZQ_ORIGINAL_FILE_TEXT".len(), view_at)
-            } else {
-                (view_at + "ZQ_SPLIT_VIEW_LABEL".len(), original_at)
-            };
-            let between = &content_row[first_end..second_start];
-            assert_eq!(
-                between.matches('\u{2502}').count(),
-                1,
-                "a vsplit must reserve exactly one column for the divider \
-                 between the two panes; between-text: {between:?}; \
-                 row:\n{content_row}"
-            );
-        }
-
-        /// `vimcode.ui.open_view(name, { location = "float", anchor = {...}
-        /// })` must paint as an overlay — the original window's own buffer
-        /// text stays on screen alongside the float's own content, unlike
-        /// `tab`/`split`, which replace or share the window. Closing it via
-        /// `vimcode.ui.close_view` must make the painted content disappear
-        /// again on the very next frame.
-        #[test]
-        fn open_view_float_paints_as_an_overlay_and_disappears_on_close_via_shell_app() {
-            let mut engine = engine_with_plugin(
-                "open_view_float_2162",
-                r#"
-                vimcode.ui.register_view("float_demo_2162", {
-                    title = "Float Demo",
-                    render = function()
-                        return {
-                            fields = {
-                                { type = "label", id = "lbl", label = "ZQ_FLOAT_VIEW_LABEL" },
-                            },
-                        }
-                    end,
-                })
-                vimcode.command("ZqOpenFloatView", function(_)
-                    vimcode.ui.open_view("float_demo_2162", {
-                        location = "float",
-                        anchor = { type = "cell", row = 10, col = 0 },
-                    })
-                end)
-                vimcode.command("ZqCloseFloatView", function(_)
-                    vimcode.ui.close_view("float_demo_2162")
-                end)
-                "#,
-            );
-            engine.buffer_mut().insert(0, "ZQ_ORIGINAL_FILE_TEXT\n");
-            let mut h = harness_no_sidebar(engine);
-            let driver = &mut h.driver;
-
-            let before = driver.screen();
-            assert!(
-                !before.contains("ZQ_FLOAT_VIEW_LABEL"),
-                "precondition: the float isn't open yet; screen:\n{before}"
-            );
-
-            driver.type_char(':');
-            for c in "ZqOpenFloatView".chars() {
-                driver.type_char(c);
-            }
-            driver.press_named(quadraui::NamedKey::Enter);
-            driver.render();
-
-            let opened = driver.screen();
-            assert!(
-                opened.contains("ZQ_FLOAT_VIEW_LABEL"),
-                "opening the float must paint its declared-widget content; \
-                 screen:\n{opened}"
-            );
-            assert!(
-                opened.contains("ZQ_ORIGINAL_FILE_TEXT"),
-                "a float must overlay the window, not replace its content \
-                 (unlike a tab/split); screen:\n{opened}"
-            );
-
-            driver.type_char(':');
-            for c in "ZqCloseFloatView".chars() {
-                driver.type_char(c);
-            }
-            driver.press_named(quadraui::NamedKey::Enter);
-            driver.render();
-
-            let closed = driver.screen();
-            assert!(
-                !closed.contains("ZQ_FLOAT_VIEW_LABEL"),
-                "closing the float must stop painting its content on the \
-                 very next frame; screen:\n{closed}"
-            );
-        }
-
-        /// `vimcode.ui.open_view(name, { location = "split" })` must place
-        /// the view as a horizontal (stacked) sibling split of the active
-        /// window rather than a vertical (side-by-side) one or a new tab.
-        ///
-        /// Reproduces a pre-existing, feature-independent rendering bug that
-        /// is not specific to plugin views: `screen.window_dividers` is
-        /// painted unconditionally by `draw_dividers_as_splits` at
-        /// `src/app/paint.rs`'s `EditorOp::Windows` rung, with no
-        /// `Horizontal`-direction filter analogous to
-        /// `painted_group_dividers` (`src/render/frame_editor_band.rs`). A
-        /// stacked window divider's `position` sits exactly on the bottom
-        /// window's own first content row (see
-        /// `WindowLayout::layout_snapped`'s `Horizontal` arm in
-        /// `src/core/window.rs`, and `calculate_window_dividers` in
-        /// `src/core/engine/windows.rs`), so that row's painted text is
-        /// overwritten. Fixing this requires editing `src/render/*` and
-        /// `src/app/paint.rs`, which are out of scope for this change.
-        #[ignore = "reproduces a pre-existing window-divider paint-order bug \
-                    in src/render/frame_editor_band.rs + src/app/paint.rs; \
-                    tracked for a follow-up fix outside this change's scope"]
-        #[test]
-        fn open_view_split_stacks_view_below_active_window_via_shell_app() {
-            let mut engine = engine_with_plugin(
-                "open_view_split_2009",
-                r#"
-                vimcode.ui.register_view("stack_demo_2009", {
-                    title = "Stack Demo",
-                    render = function()
-                        return {
-                            fields = {
-                                { type = "label", id = "lbl", label = "ZQ_STACK_VIEW_LABEL" },
-                            },
-                        }
-                    end,
-                })
-                vimcode.command("ZqOpenStackView", function(_)
-                    vimcode.ui.open_view("stack_demo_2009", { location = "split" })
-                end)
-                "#,
-            );
-            engine.buffer_mut().insert(0, "ZQ_ORIGINAL_FILE_TEXT\n");
-            engine.settings.breadcrumbs = false; // one-row tab bar, simplest geometry
-            let active_group = engine.active_group;
-            let mut h = harness_no_sidebar(engine);
-            let driver = &mut h.driver;
-
-            driver.type_char(':');
-            for c in "ZqOpenStackView".chars() {
-                driver.type_char(c);
-            }
-            driver.press_named(quadraui::NamedKey::Enter);
             driver.render();
             driver.mouse_up(1.0, 1.0); // settle the layout
 
             let screen = driver.screen();
-            // Two tabs would only ever paint *one* tab's content at a
-            // time; both markers visible together is only possible if
-            // the view shares the window group as a split.
             assert!(
-                screen.contains("ZQ_ORIGINAL_FILE_TEXT") && screen.contains("ZQ_STACK_VIEW_LABEL"),
-                "a split-placed view must paint alongside the original \
-                 window's own buffer text, not replace it with a new tab; \
-                 screen:\n{screen}"
+                screen.contains("ZQ_TOP_WINDOW_TEXT") && screen.contains("ZQ_BOTTOM_WINDOW_TEXT"),
+                "a horizontal split must paint both windows' own buffer \
+                 text, not replace one with the other; screen:\n{screen}"
             );
 
-            // Locate the tab bar via its own layout-registered bounds
-            // (`active_group_tab_bar_row`), not by assuming it's the
-            // screen's first row or by content: the view window becomes
-            // the active window, so the tab label itself reflects the
-            // view's title, not the original buffer's "[No Name]". Each
-            // open tab paints its own close button ('×'), so counting them
-            // directly rules out a second tab having opened alongside the
-            // split.
-            let tab_bar_row = super::tab_bar::active_group_tab_bar_row(&h, active_group);
-            assert_eq!(
-                tab_bar_row.matches('×').count(),
-                1,
-                "a split-placed view must share the active window's tab, \
-                 not open a second tab; tab bar row:\n{tab_bar_row}"
-            );
-
-            // A horizontal (stacked) split means the two panes occupy
+            // A horizontal (stacked) split means the two windows occupy
             // disjoint rows, unlike a vsplit where both markers share a
             // row — so no single row may contain both markers.
-            let original_row = screen
+            let top_row = screen
                 .lines()
                 .enumerate()
-                .find(|(_, line)| line.contains("ZQ_ORIGINAL_FILE_TEXT"))
+                .find(|(_, line)| line.contains("ZQ_TOP_WINDOW_TEXT"))
                 .unwrap_or_else(|| {
-                    panic!("expected a row painting \"ZQ_ORIGINAL_FILE_TEXT\"; screen:\n{screen}")
+                    panic!("expected a row painting \"ZQ_TOP_WINDOW_TEXT\"; screen:\n{screen}")
                 });
-            let view_row = screen
+            let bottom_row = screen
                 .lines()
                 .enumerate()
-                .find(|(_, line)| line.contains("ZQ_STACK_VIEW_LABEL"))
+                .find(|(_, line)| line.contains("ZQ_BOTTOM_WINDOW_TEXT"))
                 .unwrap_or_else(|| {
-                    panic!("expected a row painting \"ZQ_STACK_VIEW_LABEL\"; screen:\n{screen}")
+                    panic!("expected a row painting \"ZQ_BOTTOM_WINDOW_TEXT\"; screen:\n{screen}")
                 });
             assert_ne!(
-                original_row.0, view_row.0,
-                "'location = \"split\"' must stack the panes on separate \
-                 rows (horizontal split), not place them side by side on \
-                 the same row; screen:\n{screen}"
+                top_row.0, bottom_row.0,
+                "a horizontal split must stack the panes on separate rows, \
+                 not place them side by side on the same row; screen:\n{screen}"
+            );
+            assert!(
+                top_row.0 < bottom_row.0,
+                "the window opened via `split_window` must land below the \
+                 original window; screen:\n{screen}"
             );
 
-            // The horizontal divider between the two stacked panes paints
-            // a row of '─' strictly between their two content rows; a
-            // vsplit or a missing split would not produce one there.
-            let (top_row, bottom_row) = if original_row.0 < view_row.0 {
-                (original_row.0, view_row.0)
-            } else {
-                (view_row.0, original_row.0)
-            };
+            // The horizontal divider between the two stacked panes paints a
+            // row of '─' strictly between their two content rows; a missing
+            // split would not produce one there.
             let lines: Vec<&str> = screen.lines().collect();
             assert!(
-                lines[(top_row + 1)..bottom_row]
+                lines[(top_row.0 + 1)..bottom_row.0]
                     .iter()
                     .any(|line| line.contains('\u{2500}')),
-                "'location = \"split\"' must paint a horizontal divider \
-                 row between the two stacked panes' content rows ({top_row} \
-                 and {bottom_row}); screen:\n{screen}"
-            );
-        }
-
-        /// `vimcode.ui.open_view(name, { location = "vsplit", side = "right"
-        /// })` must pin the view window on the right, overriding
-        /// `splitbelow`/`splitright`'s own default placement (which would
-        /// otherwise put it on the left — see the sibling vsplit test's
-        /// comment). This is the one assertion that distinguishes `side`
-        /// from the default path.
-        #[test]
-        fn open_view_vsplit_side_right_overrides_default_placement_via_shell_app() {
-            let mut engine = engine_with_plugin(
-                "open_view_vsplit_side_2009",
-                r#"
-                vimcode.ui.register_view("side_demo_2009", {
-                    title = "Side Demo",
-                    render = function()
-                        return {
-                            fields = {
-                                { type = "label", id = "lbl", label = "ZQ_SIDE_VIEW_LABEL" },
-                            },
-                        }
-                    end,
-                })
-                vimcode.command("ZqOpenSideView", function(_)
-                    vimcode.ui.open_view("side_demo_2009", { location = "vsplit", side = "right" })
-                end)
-                "#,
-            );
-            engine.buffer_mut().insert(0, "ZQ_ORIGINAL_FILE_TEXT\n");
-            // `splitright` stays at its default `false`; `side = "right"`
-            // must still land the view window on the right.
-            assert!(!engine.settings.splitright);
-            let mut h = harness_no_sidebar(engine);
-            let driver = &mut h.driver;
-
-            driver.type_char(':');
-            for c in "ZqOpenSideView".chars() {
-                driver.type_char(c);
-            }
-            driver.press_named(quadraui::NamedKey::Enter);
-            driver.render();
-            driver.mouse_up(1.0, 1.0); // settle the layout, as Ctrl-W v's own test does
-
-            let screen = driver.screen();
-            let content_row = screen
-                .lines()
-                .find(|line| {
-                    line.contains("ZQ_ORIGINAL_FILE_TEXT") && line.contains("ZQ_SIDE_VIEW_LABEL")
-                })
-                .unwrap_or_else(|| {
-                    panic!("expected a row with both panes' content painted; screen:\n{screen}")
-                });
-            let original_at = content_row.find("ZQ_ORIGINAL_FILE_TEXT").unwrap();
-            let view_at = content_row.find("ZQ_SIDE_VIEW_LABEL").unwrap();
-            assert!(
-                original_at < view_at,
-                "'side = \"right\"' must place the view window to the \
-                 right of the original window regardless of 'splitright''s \
-                 own default; row:\n{content_row}"
+                "a horizontal split must paint a divider row between the \
+                 two stacked panes' content rows ({} and {}); screen:\n{screen}",
+                top_row.0,
+                bottom_row.0
             );
         }
 
@@ -19520,137 +20512,111 @@ mod tests {
             );
         }
 
-        /// A `vimcode.command(name, fn, { context_menu = view_name })`
-        /// registration appears in the right-click context menu for a row
-        /// in that `vimcode.ui.register_view` view's body, and selecting it
-        /// there runs the Lua callback through
-        /// `Engine::open_plugin_view_context_menu` /
-        /// `Engine::execute_command` — the same dispatch chain the
-        /// command palette and menu bar (above) use.
+        // ─────────────────────────────────────────────────────────────────
+        // `vimcode.ui.open` (v3) lifecycle, focus and keymap-layering —
+        // through the real `:`-command dispatch path and asserted on
+        // `TuiDriver::screen()` (painted output), not `Engine` fields
+        // directly. The sibling `src/core/engine/plugins.rs::
+        // v3_ui_open_lifecycle_tests` module covers the same scenarios at
+        // the white-box level (exact `plugin_views`/`windows` bookkeeping);
+        // this is the black-box half CLAUDE.md's testing rule requires for
+        // a behaviour-changing PR.
+        // ─────────────────────────────────────────────────────────────────
+
+        /// Reloading the plugin (`Engine::set_plugin_manager`) must close a
+        /// `vimcode.ui.open` tab the outgoing manager left open, and its
+        /// `handle:on` callback must never fire again — proven by driving
+        /// the real `:OpenTab` command through the driver, reading the
+        /// painted tab title before/after reload, and re-dispatching the
+        /// same `SwitchToggled` event afterwards to prove its message no
+        /// longer paints.
         #[test]
-        fn plugin_registered_command_appears_in_and_runs_from_a_view_row_context_menu_via_shell_app(
-        ) {
-            let view_name = "zq_ctx_view_2103";
-            let mut engine = engine_with_plugin(
-                "ctx_menu_command_2103",
+        fn reloading_the_plugin_closes_its_ui_open_tab_and_drops_the_callback_via_shell_app() {
+            let engine = engine_with_plugin(
+                "v3_lifecycle_shell_app",
                 r#"
-                vimcode.ui.register_view("zq_ctx_view_2103", {
-                    render = function()
-                        return {
-                            kind = "list",
-                            items = {
-                                { id = "r1", text = "ZQ Row One" },
-                            },
-                        }
-                    end,
-                })
-                vimcode.command("ZqCtxMenuCmd2103", function(_)
-                    vimcode.message("ZQ_CTXMENU_RAN")
-                end, { title = "Do ZQ Thing", context_menu = "zq_ctx_view_2103" })
+                vimcode.command("OpenTab", function()
+                    local h = ui.widget("switch", { id = "sw:lifecycle_shell_app", value = false })
+                    h:on("SwitchToggled", function(event)
+                        vimcode.message("ZQ_TOGGLED_2222:" .. tostring(event.value))
+                    end)
+                    vimcode.ui.open(h, { placement = "tab", title = "ZQ_LIFECYCLE_TAB_2222" })
+                end)
                 "#,
             );
-            crate::render::apply_activity_panel_switch(&mut engine, &format!("ext:{view_name}"));
-            let mut h = harness(engine);
+            let mut h = harness_no_sidebar(engine);
             let driver = &mut h.driver;
 
-            let (rx, ry) = driver
-                .find("ZQ Row One")
-                .expect("the registered view's list body must paint its row");
-            assert!(
-                !driver.screen_has("Do ZQ Thing"),
-                "precondition: no context menu is open yet; screen:\n{}",
-                driver.screen()
-            );
-            driver.right_click(rx, ry);
-            let (ix, iy) = driver.find("Do ZQ Thing").unwrap_or_else(|| {
-                panic!(
-                    "right-clicking the view's row must open a context menu \
-                     offering the command registered with \
-                     `context_menu = \"{view_name}\"`, labelled by its \
-                     `title`; screen:\n{}",
-                    driver.screen()
-                )
-            });
-            driver.click(ix, iy);
+            driver.type_char(':');
+            for c in "OpenTab".chars() {
+                driver.type_char(c);
+            }
+            driver.press_named(quadraui::NamedKey::Enter);
+            driver.render();
 
             let screen = driver.screen();
             assert!(
-                !screen.contains("Do ZQ Thing"),
-                "selecting the item must close the context menu; screen:\n{screen}"
+                screen.contains("ZQ_LIFECYCLE_TAB_2222"),
+                "setup: opening the widget as a tab must paint its title; \
+                 screen:\n{screen}"
             );
+
+            h.engine
+                .borrow_mut()
+                .dispatch_ui_event(&quadraui::UiEvent::SwitchToggled {
+                    widget: quadraui::WidgetId::new("sw:lifecycle_shell_app"),
+                    value: true,
+                });
+            driver.render();
+            let screen = driver.screen();
             assert!(
-                screen.contains("ZQ_CTXMENU_RAN"),
-                "selecting the extension-contributed context-menu item \
-                 must run its registered Lua callback; screen:\n{screen}"
+                screen.contains("ZQ_TOGGLED_2222:true"),
+                "setup: the handle:on callback must paint its message \
+                 before reload; screen:\n{screen}"
+            );
+
+            let fresh = crate::core::plugin::PluginManager::new().unwrap();
+            h.engine.borrow_mut().set_plugin_manager(fresh);
+            driver.render();
+
+            let screen = driver.screen();
+            assert!(
+                !screen.contains("ZQ_LIFECYCLE_TAB_2222"),
+                "reloading the plugin must close the tab the outgoing \
+                 manager opened — no stale widget may stay painted; \
+                 screen:\n{screen}"
+            );
+
+            h.engine.borrow_mut().message = "ZQ_SENTINEL_2222".to_string();
+            h.engine
+                .borrow_mut()
+                .dispatch_ui_event(&quadraui::UiEvent::SwitchToggled {
+                    widget: quadraui::WidgetId::new("sw:lifecycle_shell_app"),
+                    value: true,
+                });
+            driver.render();
+            let screen = driver.screen();
+            assert!(
+                !screen.contains("ZQ_TOGGLED_2222"),
+                "no handle:on callback belonging to the unloaded plugin \
+                 may fire (and paint its message) after reload; \
+                 screen:\n{screen}"
             );
         }
-    }
 
-    // ─────────────────────────────────────────────────────────────────────────
-    // A `buttons`/`toggles` row's keyboard sub-focus. `Left`/`Right`
-    // move within the row, skipping disabled items; `Enter`/`Space` activates
-    // whichever item is sub-focused rather than always the row's first one.
-    // ─────────────────────────────────────────────────────────────────────────
-    mod issue_2146_plugin_ui_row_sub_focus {
-        use super::*;
-
-        /// An engine with one Lua plugin loaded from a temp dir, named so
-        /// concurrent runs cannot collide — mirrors `live_plugin_api`'s own
-        /// identically-shaped helper above.
-        fn engine_with_plugin(unique: &str, code: &str) -> crate::core::Engine {
-            let dir = std::env::temp_dir().join(format!(
-                "vc_app_on_tui_2146_row_focus_{unique}_{}",
-                std::process::id()
-            ));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join(format!("{unique}.lua")), code).unwrap();
-            let mut engine = plain_engine();
-            let mut mgr =
-                crate::core::plugin::PluginManager::new().expect("PluginManager::new must succeed");
-            mgr.load_plugins_dir(&dir, &[]);
-            assert!(
-                mgr.plugins[0].error.is_none(),
-                "plugin must load cleanly: {:?}",
-                mgr.plugins[0].error
-            );
-            engine.set_plugin_manager(mgr);
-            let _ = std::fs::remove_dir_all(&dir);
-            engine
-        }
-
-        /// A `buttons` row of two enabled buttons: `Right` moves the
-        /// sub-focus from the first (`Cancel`) to the second (`Connect`) —
-        /// painted as that button's own label getting wrapped in `‹…›` —
-        /// and `Enter` then activates `Connect`, not `Cancel`.
+        /// A `{placement = "panel"}` v3 view, like every built-in
+        /// non-Terminal bottom-panel content, never takes keyboard focus:
+        /// ordinary editor keys still reach the editor while the dock is
+        /// open, and `Escape` is the harmless Normal-mode no-op it would be
+        /// anyway — it does not dismiss the dock.
         #[test]
-        fn right_then_enter_on_a_buttons_row_activates_the_second_button_via_shell_app() {
+        fn v3_dock_does_not_steal_keyboard_focus_same_as_a_built_in_panel_via_shell_app() {
             let engine = engine_with_plugin(
-                "rowfocus_buttons",
+                "v3_focus_dock_shell_app",
                 r#"
-                _G.clicked = "none"
-                vimcode.ui.register_view("rowfocus_buttons_2146", {
-                    title = "Row Focus Buttons",
-                    render = function()
-                        return {
-                            fields = {
-                                { type = "label", id = "status", label = "clicked:" .. _G.clicked },
-                                { type = "buttons", id = "actions", buttons = {
-                                    { id = "cancel", label = "Cancel" },
-                                    { id = "connect", label = "Connect" },
-                                } },
-                            },
-                        }
-                    end,
-                    on_event = function(_ctx, ev)
-                        if ev.kind == "ButtonClicked" then
-                            _G.clicked = ev.widget_id
-                            vimcode.ui.refresh("rowfocus_buttons_2146")
-                        end
-                    end,
-                })
-                vimcode.command("ZqOpenRowFocusButtons", function(_)
-                    vimcode.ui.open_view("rowfocus_buttons_2146")
+                vimcode.command("OpenPanel", function()
+                    local h = ui.widget("switch", { id = "sw:focus_dock_shell_app", value = false })
+                    vimcode.ui.open(h, { placement = "panel" })
                 end)
                 "#,
             );
@@ -19658,72 +20624,64 @@ mod tests {
             let driver = &mut h.driver;
 
             driver.type_char(':');
-            for c in "ZqOpenRowFocusButtons".chars() {
+            for c in "OpenPanel".chars() {
                 driver.type_char(c);
             }
             driver.press_named(quadraui::NamedKey::Enter);
             driver.render();
 
-            let before = driver.screen();
             assert!(
-                before.contains("‹Cancel›")
-                    && before.contains("Connect")
-                    && !before.contains("‹Connect›"),
-                "opening the view must seed the row's sub-focus on its \
-                 first button, painted as a `‹…›`-wrapped label; screen:\n{before}"
+                h.engine.borrow().bottom_panel_open,
+                "setup: {{placement = \"panel\"}} must open the bottom \
+                 panel dock"
             );
 
-            driver.press_named(quadraui::NamedKey::Right);
-            driver.render();
-            let mid = driver.screen();
+            driver.type_char('i');
+            for c in "ZQ_DOCK_DOES_NOT_STEAL_FOCUS_2222".chars() {
+                driver.type_char(c);
+            }
+            let screen = driver.screen();
             assert!(
-                mid.contains("‹Connect›") && mid.contains("Cancel") && !mid.contains("‹Cancel›"),
-                "Right must move the row's sub-focus to the second button, \
-                 and off the first; screen:\n{mid}"
+                screen.contains("ZQ_DOCK_DOES_NOT_STEAL_FOCUS_2222"),
+                "a v3 {{placement = \"panel\"}} dock must not steal \
+                 keyboard focus from the editor, matching every built-in \
+                 non-Terminal dock content; screen:\n{screen}"
+            );
+            assert!(
+                matches!(h.engine.borrow().mode, crate::core::Mode::Insert),
+                "the editor itself must have entered Insert mode — proof \
+                 the keys actually reached it rather than being silently \
+                 dropped; mode: {:?}",
+                h.engine.borrow().mode
             );
 
-            driver.press_named(quadraui::NamedKey::Enter);
-            driver.render();
-            let after = driver.screen();
+            driver.press_named(quadraui::NamedKey::Escape);
             assert!(
-                after.contains("clicked:connect"),
-                "Enter must activate the sub-focused button (`connect`), \
-                 not the row's first (`cancel`); screen:\n{after}"
+                h.engine.borrow().bottom_panel_open,
+                "Escape must behave the same way it does with a built-in \
+                 dock open: it must not close the v3 panel dock"
             );
         }
 
-        /// A `buttons` row whose first button is `disabled = true` seeds
-        /// sub-focus on the first *enabled* one instead — `Enter` with no
-        /// `Right` at all must still activate it, not silently no-op the
-        /// way it would if sub-focus stayed on the disabled item.
+        /// A `{placement = "float", focusable = true}` view takes the
+        /// keyboard: typed keys are swallowed rather than reaching the
+        /// editor, and `Escape` dismisses the topmost float regardless,
+        /// after which keys reach the editor again — the same contract
+        /// `escape_closes_the_topmost_open_plugin_view_float_via_shell_app`
+        /// proves by pushing engine/`ModalStack` state directly, exercised
+        /// here through the real `:OpenFloat` command instead.
         #[test]
-        fn a_disabled_first_button_seeds_sub_focus_on_the_first_enabled_one_via_shell_app() {
+        fn focusable_float_swallows_keys_until_escape_dismisses_it_via_shell_app() {
             let engine = engine_with_plugin(
-                "rowfocus_buttons_disabled",
+                "v3_focus_float_shell_app",
                 r#"
-                _G.clicked = "none"
-                vimcode.ui.register_view("rowfocus_buttons_disabled_2146", {
-                    title = "Row Focus Buttons Disabled",
-                    render = function()
-                        return {
-                            fields = {
-                                { type = "label", id = "status", label = "clicked:" .. _G.clicked },
-                                { type = "buttons", id = "actions", buttons = {
-                                    { id = "cancel", label = "Cancel", disabled = true },
-                                    { id = "connect", label = "Connect" },
-                                } },
-                            },
-                        }
-                    end,
-                    on_event = function(_ctx, ev)
-                        if ev.kind == "ButtonClicked" then
-                            _G.clicked = ev.widget_id
-                            vimcode.ui.refresh("rowfocus_buttons_disabled_2146")
-                        end
-                    end,
-                })
-                vimcode.command("ZqOpenRowFocusButtonsDisabled", function(_)
-                    vimcode.ui.open_view("rowfocus_buttons_disabled_2146")
+                vimcode.command("OpenFloat", function()
+                    local h = ui.widget("switch", { id = "sw:focus_float_shell_app", value = false })
+                    vimcode.ui.open(h, {
+                        placement = "float",
+                        anchor = { type = "cell", row = 2, col = 2 },
+                        focusable = true,
+                    })
                 end)
                 "#,
             );
@@ -19731,95 +20689,46 @@ mod tests {
             let driver = &mut h.driver;
 
             driver.type_char(':');
-            for c in "ZqOpenRowFocusButtonsDisabled".chars() {
+            for c in "OpenFloat".chars() {
                 driver.type_char(c);
             }
             driver.press_named(quadraui::NamedKey::Enter);
             driver.render();
 
-            let before = driver.screen();
-            assert!(
-                before.contains("‹Connect›") && !before.contains("‹Cancel›"),
-                "a disabled first button must not take the row's initial \
-                 sub-focus; screen:\n{before}"
+            assert_eq!(
+                h.engine.borrow().plugin_views_float.len(),
+                1,
+                "setup: opening the widget as a float must register one \
+                 open float"
             );
 
-            driver.press_named(quadraui::NamedKey::Enter);
-            driver.render();
-            let after = driver.screen();
-            assert!(
-                after.contains("clicked:connect"),
-                "Enter, with no Right at all, must activate the first \
-                 *enabled* button; screen:\n{after}"
-            );
-        }
-
-        /// A `toggles` row: `Right` moves the sub-focus to the second entry
-        /// and `Space` toggles it, not the first.
-        #[test]
-        fn right_then_space_on_a_toggles_row_toggles_the_second_entry_via_shell_app() {
-            let engine = engine_with_plugin(
-                "rowfocus_toggles",
-                r#"
-                _G.toggled = "none"
-                vimcode.ui.register_view("rowfocus_toggles_2146", {
-                    title = "Row Focus Toggles",
-                    render = function()
-                        return {
-                            fields = {
-                                { type = "label", id = "status", label = "toggled:" .. _G.toggled },
-                                { type = "toggles", id = "opts", toggles = {
-                                    { id = "verbose", label = "Verbose", value = false },
-                                    { id = "strict", label = "Strict", value = false },
-                                } },
-                            },
-                        }
-                    end,
-                    on_event = function(_ctx, ev)
-                        if ev.kind == "ToggleChanged" then
-                            _G.toggled = ev.widget_id
-                            vimcode.ui.refresh("rowfocus_toggles_2146")
-                        end
-                    end,
-                })
-                vimcode.command("ZqOpenRowFocusToggles", function(_)
-                    vimcode.ui.open_view("rowfocus_toggles_2146")
-                end)
-                "#,
-            );
-            let mut h = harness_no_sidebar(engine);
-            let driver = &mut h.driver;
-
-            driver.type_char(':');
-            for c in "ZqOpenRowFocusToggles".chars() {
+            driver.type_char('i');
+            for c in "ZQ_FOCUSABLE_FLOAT_2222".chars() {
                 driver.type_char(c);
             }
-            driver.press_named(quadraui::NamedKey::Enter);
-            driver.render();
-
-            let before = driver.screen();
+            let screen = driver.screen();
             assert!(
-                before.contains("‹Verbose›") && !before.contains("‹Strict›"),
-                "opening the view must seed the toggles row's sub-focus on \
-                 its first entry; screen:\n{before}"
+                !screen.contains("ZQ_FOCUSABLE_FLOAT_2222"),
+                "a focusable float must swallow keys, keeping them from \
+                 reaching the editor; screen:\n{screen}"
             );
 
-            driver.press_named(quadraui::NamedKey::Right);
-            driver.render();
-            let mid = driver.screen();
+            driver.press_named(quadraui::NamedKey::Escape);
+
             assert!(
-                mid.contains("‹Strict›") && !mid.contains("‹Verbose›"),
-                "Right must move the toggles row's sub-focus to the second \
-                 entry; screen:\n{mid}"
+                h.engine.borrow().plugin_views_float.is_empty(),
+                "Escape must dismiss the topmost open float"
             );
 
-            driver.type_char(' ');
-            driver.render();
-            let after = driver.screen();
+            driver.type_char('i');
+            for c in "ZQ_AFTER_ESCAPE_2222".chars() {
+                driver.type_char(c);
+            }
+            let screen = driver.screen();
             assert!(
-                after.contains("toggled:strict"),
-                "Space must toggle the sub-focused entry (`strict`), not \
-                 the row's first (`verbose`); screen:\n{after}"
+                screen.contains("ZQ_AFTER_ESCAPE_2222"),
+                "once the float is dismissed by Escape, keys must \
+                 reach the editor again; screen:\n{screen}"
             );
         }
     }
@@ -21056,159 +21965,6 @@ mod tests {
                     .is_installed(&available_name),
                 "#1739: the extension must still be marked installed"
             );
-        }
-    }
-
-    /// Extensions panel "Provides" listing: selecting an installed
-    /// extension and pressing Enter must paint its commands, keymaps,
-    /// panels and views — not just set engine-internal buffer state. Drives
-    /// the real key-dispatch path (`driver.dispatch` → `App::handle_dispatch`
-    /// → `route_focus_key`/`dispatch_sidebar_panel_key` →
-    /// `Engine::dispatch_ext_sidebar_key_unified` →
-    /// `Engine::ext_open_selected_readme`) and asserts on `driver.screen()`.
-    mod issue_2142_ext_provides_on_readme_key {
-        use super::*;
-        use crate::core::engine::sidebar::PANEL_EXTENSIONS;
-        use crate::core::extensions::ExtensionManifest;
-
-        /// A Lua fixture mirroring sql-tool's real registrations: a
-        /// palette command with a title/category, a leader keymap with a
-        /// desc, an activity-bar panel, and a tab-only view (`sidebar =
-        /// false`, so it shows up under Views and not duplicated into
-        /// Panels).
-        const FIXTURE_LUA: &str = r#"
-            vimcode.command("SqlNewConnection", function(_) end, {
-                title = "New Connection",
-                category = "SQL",
-            })
-            vimcode.keymap.set("n", "<leader>r", function(_) end, {
-                desc = "Run query",
-            })
-            vimcode.panel.register("sql", {
-                title = "SQL",
-                sections = {"Connections"},
-            })
-            vimcode.ui.register_view("sql_conn", {
-                title = "SQL Connection",
-                sidebar = false,
-                render = function() return { fields = {} } end,
-            })
-        "#;
-
-        /// Build an engine with one *installed* extension — real
-        /// `manifest.toml` + `README.md` + Lua script on disk under an
-        /// isolated `$HOME`, loaded for real through `Engine::plugin_init`
-        /// (not a shortcut) — with the Extensions sidebar focused and its
-        /// one INSTALLED row selected.
-        fn harness_with_one_installed_extension(
-            unique: &str,
-        ) -> (
-            crate::harness::ConformanceHarness<
-                quadraui::tui::testing::TuiDriver<impl quadraui::AppLogic>,
-            >,
-            crate::core::paths::TestHomeGuard,
-        ) {
-            let home = std::env::temp_dir().join(format!(
-                "vimcode_test_2142_ext_provides_{unique}_{}_{:?}",
-                std::process::id(),
-                std::thread::current().id()
-            ));
-            let _ = std::fs::remove_dir_all(&home);
-            std::fs::create_dir_all(&home).unwrap();
-            let guard = crate::core::paths::set_test_home(&home);
-
-            let ext_dir = home
-                .join(".config")
-                .join("vimcode")
-                .join("extensions")
-                .join("sql-tool");
-            std::fs::create_dir_all(&ext_dir).unwrap();
-            std::fs::write(
-                ext_dir.join("manifest.toml"),
-                "name = \"sql-tool\"\ndisplay_name = \"SQL Tool\"\n",
-            )
-            .unwrap();
-            std::fs::write(
-                ext_dir.join("README.md"),
-                "# SQL Tool\n\nA database connection tool.",
-            )
-            .unwrap();
-            std::fs::write(ext_dir.join("sql_tool.lua"), FIXTURE_LUA).unwrap();
-
-            let mut engine = plain_engine();
-            // See `harness_with_one_available_extension`'s identical guard
-            // above: without this, `plain_engine()`'s own startup fires a
-            // real background fetch against the default public registry
-            // that can land mid-test and clobber this fixture's
-            // single-entry list.
-            engine.settings.extension_registries = Vec::new();
-            // A visible, non-whitespace leader so the expanded `<leader>r`
-            // lhs is legible on screen (the default leader is a literal
-            // space, which `<leader>r` would otherwise expand to " r").
-            engine.settings.leader = ',';
-            engine.extension_state.mark_installed("sql-tool");
-            engine.ext_registry = Some(vec![ExtensionManifest {
-                name: "sql-tool".to_string(),
-                display_name: "SQL Tool".to_string(),
-                ..Default::default()
-            }]);
-            // Loads `sql_tool.lua` for real through the same
-            // extensions-directory loop `plugin_init` runs at startup,
-            // populating `ext_plugin_names` exactly as a real install
-            // would.
-            engine.plugin_init();
-
-            engine.focus_sidebar_panel(PANEL_EXTENSIONS);
-            engine.ext_sidebar.borrow_mut().sidebar.active_section = Some(0);
-            engine
-                .ext_sidebar
-                .borrow_mut()
-                .sidebar
-                .tree_mut(0)
-                .unwrap()
-                .selected_path = Some(vec![0]);
-
-            let h = harness(engine);
-            (h, guard)
-        }
-
-        /// Pressing Enter on the installed row must paint the extension's
-        /// commands (with palette title/category), its leader keymap, its
-        /// panel and its tab-only view, plus its README — the issue's own
-        /// acceptance scenario, driven end-to-end through real key dispatch
-        /// rather than a direct engine-method call.
-        #[test]
-        fn enter_on_installed_row_paints_its_provides_section_and_readme() {
-            let (mut h, _home_guard) = harness_with_one_installed_extension("enter");
-            let driver = &mut h.driver;
-
-            driver.render();
-            let before = driver.screen();
-            assert!(
-                before.contains("INSTALLED") && before.contains("SQL Tool"),
-                "precondition: the Extensions sidebar must list the \
-                 installed extension; screen:\n{before}"
-            );
-
-            driver.press_named(quadraui::NamedKey::Enter);
-            driver.render();
-            let after = driver.screen();
-
-            for expected in [
-                "SQL: New Connection",      // command, with palette title/category
-                ",r",                       // leader keymap, lhs expanded
-                "Run query",                // keymap desc
-                "SQL",                      // panel title
-                "SQL Connection",           // tab-only view title
-                "database connection tool", // original README body
-            ] {
-                assert!(
-                    after.contains(expected),
-                    "#2142: pressing Enter on the installed row must paint \
-                     {expected:?} via the real key-dispatch path; \
-                     screen:\n{after}"
-                );
-            }
         }
     }
 

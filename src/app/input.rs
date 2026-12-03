@@ -169,40 +169,6 @@ impl App {
         if self.route_and_apply_editor_hover_popup(backend, x, y) {
             return;
         }
-        // ── Editor-tab-hosted plugin view double-click ─────────────────
-        //
-        // Mirrors `handle_mouse_click_msg`'s tab-hosted press routing: a
-        // body-kind view's `List`/`Table` row activates (`ItemActivated`)
-        // rather than just selecting, and a field-stack `Form` falls back
-        // to `render::handle_plugin_view_tab_ui_event` exactly as the press
-        // handler does (that function's own `DoubleClick` arm probes it as
-        // a `MouseDown` for `ScrolledForm`).
-        if let Some((name, rect)) = self.plugin_view_tab_hit(x, y) {
-            let mut engine = self.engine.borrow_mut();
-            engine.clear_sidebar_focus();
-            let event = quadraui::UiEvent::DoubleClick {
-                widget: None,
-                button: quadraui::MouseButton::Left,
-                position: quadraui::Point::new(x as f32, y as f32),
-            };
-            let backend_rc = self.backend.clone();
-            let mut b = backend_rc.borrow_mut();
-            let consumed = render::route_plugin_view_body_event(
-                &mut engine,
-                &name,
-                PluginViewHost::Tab,
-                &event,
-                rect,
-                &mut **b,
-            );
-            drop(b);
-            if consumed.is_none() {
-                render::handle_plugin_view_tab_ui_event(&mut engine, &name, &event, rect);
-            }
-            drop(engine);
-            self.draw_needed.set(true);
-            return;
-        }
         let mut engine = self.engine.borrow_mut();
         if engine.picker_open {
             let in_tree_mode = engine.picker_source
@@ -310,47 +276,6 @@ impl App {
             self.draw_needed.set(true);
             return;
         }
-        // ── Editor-tab-hosted plugin view scroll ───────────────────────
-        //
-        // Mirrors the press/double-click tab routing in
-        // `handle_mouse_click_msg`/`handle_mouse_double_click_msg`: a wheel
-        // notch over a body-kind view's window scrolls its own content
-        // instead of falling through to the generic per-window viewport
-        // scroll below, and a field-stack `Form` falls back to
-        // `render::handle_plugin_view_tab_ui_event` the same way those two
-        // handlers do. `delta_y` is negated back to quadraui's polarity —
-        // see this function's own doc comment — since `route_plugin_view_
-        // body_event`'s `Scroll` arm (shared with the sidebar's already-
-        // quadraui-polarity `UiEvent`s) expects it.
-        if delta_y.abs() > 0.01 {
-            if let Some((px, py)) = self.last_editor_pointer.get() {
-                if let Some((name, rect)) = self.plugin_view_tab_hit(px, py) {
-                    engine.clear_sidebar_focus();
-                    let event = quadraui::UiEvent::Scroll {
-                        widget: None,
-                        position: quadraui::Point::new(px as f32, py as f32),
-                        delta: quadraui::ScrollDelta::new(delta_x as f32, -(delta_y as f32)),
-                    };
-                    let backend_rc = self.backend.clone();
-                    let mut b = backend_rc.borrow_mut();
-                    let consumed = render::route_plugin_view_body_event(
-                        &mut engine,
-                        &name,
-                        PluginViewHost::Tab,
-                        &event,
-                        rect,
-                        &mut **b,
-                    );
-                    drop(b);
-                    if consumed.is_none() {
-                        render::handle_plugin_view_tab_ui_event(&mut engine, &name, &event, rect);
-                    }
-                    drop(engine);
-                    self.draw_needed.set(true);
-                    return;
-                }
-            }
-        }
         // Route scroll through dispatch_scroll using cached scroll surfaces.
         if let Some((px, py)) = self.last_editor_pointer.get() {
             let surfaces = engine.scroll_surfaces.borrow();
@@ -391,12 +316,6 @@ impl App {
                             // down (toward live).  Policy + forwarding
                             // live in Engine::handle_terminal_scroll.
                             engine.handle_terminal_scroll(delta.y);
-                            drop(engine);
-                            self.draw_needed.set(true);
-                            return;
-                        }
-                        "plugin_dock" => {
-                            engine.handle_plugin_view_dock_scroll(delta.y);
                             drop(engine);
                             self.draw_needed.set(true);
                             return;
@@ -641,7 +560,7 @@ impl App {
 
         // ── Shared plugin-view float keyboard rung ──────────────────────────
         //
-        // `vimcode.ui.open_view(name, {location = "float"})` overlays sit on
+        // `vimcode.ui.open(tree, {placement = "float"})` overlays sit on
         // the same `quadraui::ModalStack` as every other modal surface, but
         // — unlike a dialog — a float only owns the keyboard while
         // `focusable: true` was declared for it: `ModalStack::top_focusable`
@@ -686,10 +605,10 @@ impl App {
             .top_focusable()
             .is_some_and(|e| render::plugin_view_float_name_from_widget_id(&e.id).is_some());
         if focusable_float_open {
-            // No per-field key routing exists for this host yet
-            // (`PluginViewHost::Float`'s doc) — swallow every other key so
-            // it can't leak through to the editor/base layer while a
-            // focusable float holds focus.
+            // No key routing exists for a float-hosted widget beyond the
+            // `Escape` handled above — swallow every other key so it can't
+            // leak through to the editor/base layer while a focusable
+            // float holds focus.
             self.draw_needed.set(true);
             return;
         }
@@ -766,6 +685,13 @@ impl App {
             // The toolbar is a stop in the same Ctrl-W window-navigation
             // chain as sidebar panels and editor windows, so the chord is
             // checked before falling back to the toolbar's own key table.
+            //
+            // Both arms below return before reaching `run_post_key_epilogue`
+            // (further down this function), which is where every other
+            // activity-bar-state change gets its runner-sync call — so each
+            // arm needs its own call to keep the toolbar's keyboard-cursor
+            // highlight live for every `j`/`k`/chord hop, not just the ones
+            // that happen to fall through to the shared epilogue.
             if render::route_sidebar_chord_key(
                 &mut self.engine.borrow_mut(),
                 &key_name,
@@ -774,10 +700,12 @@ impl App {
             )
             .is_some()
             {
+                render::sync_runner_activity_bar_keyboard_state(&self.engine.borrow(), ctx);
                 self.draw_needed.set(true);
                 return;
             }
             self.handle_activity_bar_key(&key_name, ctrl);
+            render::sync_runner_activity_bar_keyboard_state(&self.engine.borrow(), ctx);
             self.draw_needed.set(true);
             return;
         }
@@ -822,6 +750,14 @@ impl App {
         // `FocusKeyRoute::ActivityBar`, so this rung only ever sees sidebar
         // panel focus routes; there is nothing else to do here besides
         // redraw.
+        //
+        // A panel's own `Ctrl-W h`/`Left` lands here with `SidebarChordAction::
+        // FocusOut` -- `resolve_chord_direction`'s panel-to-toolbar branch
+        // already called `Engine::activity_bar_focus_in_at`, so the runner
+        // needs the same keyboard-highlight sync every other activity-bar
+        // focus change gets, or the toolbar paints no highlight at all until
+        // the next `j`/`k` (which *does* go through the sync, since that's
+        // `FocusKeyRoute::ActivityBar`'s own rung above).
         if focus_route != render::FocusKeyRoute::None
             && render::route_sidebar_chord_key(
                 &mut self.engine.borrow_mut(),
@@ -831,6 +767,7 @@ impl App {
             )
             .is_some()
         {
+            render::sync_runner_activity_bar_keyboard_state(&self.engine.borrow(), ctx);
             self.draw_needed.set(true);
             return;
         }
@@ -895,6 +832,19 @@ impl App {
                 let current = ctx.shell().sidebar_width().round().max(0.0) as u16;
                 let next = render::alt_resized_sidebar_width(current, delta);
                 ctx.shell_mut().set_sidebar_width(next as f32);
+                // Mirror onto the shadow `engine.app_shell`, same as
+                // `sync_shell_event_shadow`'s `SidebarResized` arm does for a
+                // mouse drag — a mouse drag reports a real `ShellEvent` the
+                // runner dispatches through that function, but this
+                // keyboard-driven resize sets the real, live `ctx.shell_mut()`
+                // directly and never raises one. Without this, the shadow
+                // (which `Engine::save_session_for_workspace` reads to
+                // persist the width) would still hold whatever width the
+                // sidebar opened at, not the one Alt+Left/Right just set.
+                self.engine
+                    .borrow_mut()
+                    .app_shell
+                    .set_sidebar_width(next as f32);
                 self.draw_needed.set(true);
                 return;
             }
@@ -1095,6 +1045,15 @@ impl App {
         render::sync_runner_sidebar_visibility(&self.engine.borrow(), ctx);
     }
 
+    /// Thin wrapper around [`render::sync_runner_sidebar_width`] — see its own
+    /// doc. Called everywhere [`Self::sync_runner_sidebar_visibility`] is, so
+    /// a workspace switch's width change (`Engine::apply_saved_sidebar_width`)
+    /// reaches the live runner `ShellView` the same way a visibility change
+    /// does.
+    pub(crate) fn sync_runner_sidebar_width(&self, ctx: &quadraui::ShellContext<'_>) {
+        render::sync_runner_sidebar_width(&self.engine.borrow(), ctx);
+    }
+
     /// GTK's half of the shared after-every-editor-keypress epilogue.
     /// [`render::post_key_epilogue`] applies everything `Engine` owns; this
     /// applies the residues that need GTK: macro playback (whose
@@ -1150,6 +1109,19 @@ impl App {
         // to report through — so this just reconciles the two copies
         // unconditionally, the same way TUI's `on_shell_event` tail does.
         self.sync_runner_sidebar_visibility(ctx);
+        // ── Runner ↔ shadow sidebar-*width* sync ────────────────────────
+        // A `:cd <dir>`/`:e <dir>` ex-command (any key-driven path that
+        // reaches `Engine::open_folder`) can change the shadow's width via
+        // `Engine::apply_saved_sidebar_width` without this epilogue's caller
+        // ever routing through a dedicated `ShellEvent` — unconditional for
+        // the same reason the visibility sync just above is.
+        self.sync_runner_sidebar_width(ctx);
+        // Same reasoning, for the activity-bar keyboard-cursor highlight:
+        // every `j`/`k`/Ctrl-W hop above mutates `engine.activity_bar_focused`/
+        // `activity_bar_selected` (the shadow), never the runner's own
+        // `ShellView`, which is what `render` actually paints the highlight
+        // from. See `render::sync_runner_activity_bar_keyboard_state`'s doc.
+        render::sync_runner_activity_bar_keyboard_state(&self.engine.borrow(), ctx);
 
         // If a yank just happened, arm a 200 ms deadline; `tick_dispatch` polls it
         // and clears the highlight once it elapses — mirrors TUI's behavior.

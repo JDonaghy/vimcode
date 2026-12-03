@@ -318,7 +318,7 @@ Lua scripts have access to the `vimcode` global object. Scripts run in Lua 5.4.
 applied after it returns. The newer namespaces (`vimcode.buffer.*`, `vimcode.window.*`,
 `vimcode.keymap.set`/`list`, `vimcode.loop.*`, `vimcode.schedule`/`defer`,
 `vimcode.picker.*`, `vimcode.decor.*`, `vimcode.syntax.*`, `vimcode.undo.*`,
-`vimcode.diagnostics.*`, `vimcode.ui.open_view`, `vimcode.ui.close_view`, `vimcode.ui.toast`, `vimcode.http.*`,
+`vimcode.diagnostics.*`, `vimcode.ui.open`, `vimcode.ui.close_view`, `vimcode.ui.toast`, `vimcode.http.*`,
 `vimcode.terminal.*`, `vimcode.fire_event`)
 are **immediate**: they act on the live editor at call time.
 
@@ -1055,510 +1055,194 @@ chosen item's `id`.
 | `"dim"` | Muted/grey text |
 | `"accent"` | Accent colour |
 
-### View API (`vimcode.ui.*`) — declarative widget panels (#146)
+### View API (`vimcode.ui.*`) — placing quadraui widgets (v3)
 
-`vimcode.panel.*` above paints a **tree of rows**. `vimcode.ui.register_view`
-paints a **form of widgets** (text fields, dropdowns, toggles, buttons) or a single
-**list, tree, table or text view**, from a declarative tree your `render` callback
-returns, and routes widget events back to your `on_event` callback. By default a view
-lives in the sidebar (with an activity-bar icon), and `vimcode.ui.open_view` also opens
-it as an editor tab. Pass `sidebar = false` to register a **tab-only** view instead —
-it has no activity-bar icon, and `open_view` is its only entry point.
+Build a widget with `ui.widget(kind, props)` (or a laid-out tree of several
+with `ui.tree(node)`) — both come from the embedded `quadraui_lua` binding,
+not vimcode itself, so the available `kind`s, each field's own event shape,
+and the returned handle's own methods (`handle:on(event_kind, fn)`,
+`handle:set(...)`) are quadraui's API, not documented again here; see the
+`quadraui` version pinned in `Cargo.lock`. Then place it with
+`vimcode.ui.open(tree, opts)`, which puts the widget on screen in one of
+four host surfaces named by the required `opts.placement`:
 
 ```lua
-local method = 1   -- 0-based index into the options list below
-local status = ""
+vimcode.command("ZqOpenConnectForm", function()
+    local h = ui.widget("switch", { id = "sw:tls", value = true })
+    h:on("SwitchToggled", function(event)
+        vimcode.message("verify tls: " .. tostring(event.value))
+    end)
 
-vimcode.ui.register_view("my_view", {
-    title = "My View",             -- sidebar header + activity-bar tooltip
-    icon = "",                    -- single character for the activity bar
-    fallback_icon = "M",           -- used when Nerd Fonts are disabled
-    -- sidebar = false,            -- tab-only: no activity-bar icon (default true);
-                                    -- `icon`/`fallback_icon` are ignored when false
+    -- Keep the handle somewhere you can reach it again later (a module
+    -- upvalue, not a local that goes out of scope) — this is the only way
+    -- to close or re-point the view afterwards.
+    _G.my_view = vimcode.ui.open(h, { placement = "tab", title = "Connect" })
+end)
 
-    -- Called when the panel is focused and after every `on_event`.
-    -- Return the widget tree to paint. `ctx.view` is the view's name.
-    render = function(ctx)
-        return {
-            id = "main",
-            schema_version = 1,
-            fields = {
-                { type = "label",  id = "hdr",    label = "Request" },
-                { type = "text",   id = "url",    label = "URL",
-                  value = "https://example.com", placeholder = "https://" },
-                { type = "dropdown", id = "method", label = "Method",
-                  options = { "GET", "POST" }, selected = method },
-                { type = "toggle", id = "tls",    label = "Verify TLS",
-                  value = true },
-                { type = "button", id = "send",   label = "Send" },
-                { type = "read_only", id = "st",  label = "Status",
-                  value = status },
-            },
-        }
-    end,
-
-    -- Called with the widget the user activated. Plain data — no closures.
-    on_event = function(ctx, event)
-        if event.kind == "ButtonClicked" and event.widget_id == "send" then
-            status = "sent"
-        elseif event.kind == "DropdownChanged" and event.widget_id == "method" then
-            method = event.value          -- 0-based index
-        end
-    end,
-})
-
--- Ask for a re-render from anywhere (e.g. an async_shell callback):
-vimcode.ui.refresh("my_view")
-
--- Open the view as an editor-area tab (from inside a callback):
-vimcode.ui.open_view("my_view", { location = "tab" })
-
--- ...and close it again — a form's Cancel button, or a successful submit
--- that should dismiss its own dialog, calls this:
-vimcode.ui.close_view("my_view")
+vimcode.command("ZqCloseConnectForm", function()
+    _G.my_view:close()
+end)
 ```
 
-`register_view` must be called at **load time** (like `vimcode.command` and
-`vimcode.keymap`). The `render` / `on_event` callbacks are stored and invoked
-later, and may use the whole `vimcode.*` API — including the immediate
-`vimcode.buffer.*` / `vimcode.window.*` API.
+A manifest declaring `[ui]` must also allow `"switch"` for this script to
+load at all — see "The `[ui]` sandbox allow-list" below.
 
-`open_view(name, opts)` is an immediate call. `location` is one of `"tab"` (the
-default), `"split"`/`"vsplit"` (with an optional `side`), `"dock"` (the bottom panel)
-or `"modal"`. An unknown view name or any other location raises an error. The tab
-behaves like any other tab: close it with `:tabclose`, split it or move it between
-groups.
+- `"panel"`: the bottom-panel dock. There is one dock slot; opening a second
+  widget into it replaces whatever was there.
+- `"tab"`: a new editor-area tab (the default shape for most views). The tab
+  behaves like any other: close it with `:tabclose`, split it or move it
+  between groups. `opts.title` names the tab; omitted, it falls back to the
+  widget's own id.
+- `"split"`: a new window split alongside the active window. Horizontal
+  (top-bottom, vim's `:split`) by default; `opts.vertical = true` for a
+  vertical left-right split instead (vim's `:vsplit`). An optional
+  `opts.side` (`"above"`/`"below"` for horizontal, `"left"`/`"right"` for
+  vertical) pins which sibling the new window lands on, overriding
+  `splitbelow`/`splitright`.
+- `"float"`: a floating overlay. `opts.anchor` is required — a table with a
+  `type` of `"cursor"` (optionally `dx`/`dy` cell offsets from the primary
+  cursor), `"cell"` (fixed `row`/`col`, 0-based from the window's own
+  top-left corner) or `"window_edge"` (`edge = "top"/"bottom"/"left"/
+  "right"`). `opts.focusable` (default `false`) lets the float take the
+  keyboard — a purely informational overlay never steals it; `opts.border`
+  and `opts.bg` (both default `true`) control whether it paints a frame and
+  an opaque background.
 
-`{ location = "modal" }` shows the view in a centred dialog over a dimmed editor —
-the shape for a connection form or a confirm-and-submit dialog. There is one modal
-slot: opening the same view again just re-focuses it, and opening another view
-replaces it. The modal takes the keyboard (its first focusable field is focused, so
-a form is typeable straight away) and every click; `Escape` (when the focused field
-doesn't claim it), a click outside the dialog, or `close_view(name)` dismisses it.
-`Form` and `text_view` views paint in a modal; other body kinds open an empty one.
+An unknown `opts.placement`, or a `"float"` with no `anchor`, is a Lua error
+naming the problem rather than a silent no-op. `ui.open` always places a
+*fresh* view, even for an already-placed widget — there is no "reuse by
+name" the way `"panel"`/`"tab"` host slots themselves dedupe internally.
 
-When the *user* abandons the dialog — `Escape`, or a click on the scrim outside it —
-the view's `on_event` fires once with `{ kind = "Dismissed", widget_id = "" }` before
-the modal closes, so a plugin can distinguish "the user walked away" from "nothing has
-happened yet" without owning a Cancel button:
+#### The `[ui]` sandbox allow-list
+
+Every `ui.widget`/`ui.tree` kind an extension's scripts build, and every
+host service (`vimcode.http`, `vimcode.loop.spawn`, `vimcode.terminal`)
+they call through, is checked against a manifest `[ui]` section:
+
+```toml
+[ui]
+kinds = ["form", "data_table", "text_display"]
+services = ["http"]
+```
+
+`kinds` is **conservative by default**: no `[ui]` section at all, or an
+empty `kinds` within one, means *none* — every kind a script builds must be
+listed. `services` defaults the other way, to *every* host service, so an
+extension written before this sandbox existed (no `[ui]` section, calling
+`vimcode.http`/`vimcode.loop.spawn`/`vimcode.terminal.open` freely) keeps
+working unchanged; declaring `services` explicitly switches to the same
+opt-in allow-list `kinds` always uses. Building an undeclared kind or
+calling an undeclared service is a Lua error naming both the offending
+identifier and the manifest field that would allow it — never a silent
+no-op and never a silent allow:
+
+```
+ui kind "switch" is not declared in this extension's [ui] section (add it
+to [ui] kinds in manifest.toml)
+```
+
+This is enforced only for an extension loaded through the real installed-
+extension path (`Engine::plugin_init`, and `vimcode --test-extension`,
+which installs into a scratch config dir the same way) — a `~/.config/
+vimcode/plugins/` script loaded the old, unrestricted way has no `[ui]`
+section to check against and runs with no sandbox at all.
+
+#### Lifecycle: open, update, close
+
+The handle `vimcode.ui.open` returns owns one placed view:
+
+- `view:close()` removes it from whichever host surface placed it and
+  returns `true`, or `false` if it was already closed — each closed window
+  goes through the same path `:q`/`<C-w>c` use, so it can never close the
+  editor's very last window.
+- `view:update(tree)` re-points an already-open view at a different widget
+  (or widget id) and repaints it immediately. Needed after a mutation a
+  host doesn't auto-repaint on its own; **also needed after every event a
+  widget's own callback reacts to if that callback's new state feeds back
+  into the widget's `props`** (see the worked example below) — otherwise
+  the next keystroke's widget state is rebuilt from the stale `props` the
+  previous `ui.widget(...)` call passed, silently discarding what was
+  already typed.
+- `vimcode.ui.close_view(name)` is the same close as `view:close()`,
+  addressed by `view.name` instead of the handle itself, for a callback or
+  a different command that only kept the name around.
+
+A `:Plugin reload` (or disable/uninstall) closes every `vimcode.ui.open`
+view the outgoing `PluginManager` placed and drops its callbacks, the same
+"unload stops it calling back" contract `vimcode.loop.timer`/`loop.spawn`/
+`terminal.open` already have — a script does not need to track and close
+its own views on reload itself.
+
+#### Event callbacks
+
+`handle:on(event_kind, fn)` is how a placed widget talks back: `event_kind`
+is one of quadraui's own event enum names for that widget (`"Form"` for a
+`form`, `"List"` for a `list`, `"Tree"` for a `tree`, `"SwitchToggled"` for
+a bare `switch`, …), and `fn` receives the raw event payload — for a
+multi-field widget like `form` that payload is a two-element array whose
+second element (`payload[2]` in Lua) is a single-key table naming which
+variant fired (`event.TextInputChanged`, `event.ButtonClicked`, …) and
+carrying its own fields (`.id`, `.value`, …). Register the callback once,
+right after building the widget, before the first `vimcode.ui.open` (or
+`view:update`) call that places it — see the worked example below for a
+complete `handle:on("Form", ...)` dispatching on several field ids.
+
+**Keys (when a float has focus):** `Escape` dismisses the topmost open float
+regardless of what else is focused — checked before any keyboard-focus-steal
+gate, so it can dismiss even a non-focusable overlay that would otherwise
+never see a key at all. A click outside every open float's painted bounds
+closes all of them; a click inside one does not fall through to whatever is
+underneath.
+
+#### Worked example: `contrib/extensions/ui-v3-demo`
+
+[`contrib/extensions/ui-v3-demo`](contrib/extensions/ui-v3-demo) is a
+complete, checked-in extension exercising every piece above in one place —
+placement, the `[ui]` allow-list, lifecycle and an event callback — and is
+run through `vimcode --test-extension` by its own
+[`tests/basic_spec.lua`](contrib/extensions/ui-v3-demo/tests/basic_spec.lua)
+(also wired into `tests/test_extension_harness.rs`, so a change to this doc's
+description of it and a change to what actually ships can't silently drift
+apart). Its manifest declares only `[ui] kinds = ["form"]`; a "Try Denied
+Kind" button in the placed form deliberately builds an undeclared `"switch"`
+kind to prove that allow-list is enforced, not just documented. A "Say
+Hello" button reads the form's own `name` text field and calls
+`view:update(render())` to repaint the greeting in place; a "Close This
+View" button closes its own view via `view:close()`, and a separate
+`:UiV3DemoClose` command closes the same view addressed by name via
+`vimcode.ui.close_view`. One `handle:on("Form", ...)` callback drives all
+three:
 
 ```lua
-on_event = function(ctx, event)
-    if event.kind == "Dismissed" then
-        -- drop the half-filled connection form
+-- contrib/extensions/ui-v3-demo/ui_v3_demo.lua (trimmed)
+handle_form_event = function(payload)
+    local event = payload[2]
+    if event == nil then
+        return
+    end
+    if event.TextInputChanged ~= nil and event.TextInputChanged.id == "name" then
+        name = event.TextInputChanged.value
+    elseif event.ButtonClicked ~= nil and event.ButtonClicked.id == "greet" then
+        greeting = (name ~= "" and ("Hello, " .. name .. "!") or "Hello, stranger!")
+    elseif event.ButtonClicked ~= nil and event.ButtonClicked.id == "try_denied" then
+        denied_result = try_denied_kind()
+    elseif event.ButtonClicked ~= nil and event.ButtonClicked.id == "close" then
+        if view ~= nil then
+            view:close()
+        end
+        return
+    else
+        return
+    end
+    if view ~= nil then
+        view:update(render())
     end
 end
 ```
 
-`widget_id` is empty because no field was activated — the modal itself was. A
-`close_view(name)` the plugin issued itself does *not* fire `Dismissed` (the plugin
-already knows), and neither does opening a second view into the modal slot. Focus
-returns to whatever had it when the modal opened — a terminal, a focused sidebar
-panel, or the editor.
-
-`close_view(name) -> bool` is the immediate-call counterpart: it closes every tab,
-split window, dock slot and modal currently showing `name`, returning `false` if `name`
-wasn't open anywhere. An unknown view name raises an error, matching `open_view`.
-Each closed window goes through the same path `:q`/`<C-w>c` use, so it can never
-close the editor's very last window — a plugin cannot use this to quit vimcode.
-`false` is also what comes back in that one case: if `name`'s only remaining
-window is the editor's only window overall, the close is refused and `false`
-means "refused to close", not "wasn't open" — the return value alone cannot
-tell the two apart. Closing a view that isn't the plugin's own active window
-(e.g. tidying up a background tab) restores focus to wherever it was before
-the call.
-
-**Field types:**
-
-| `type` | Extra keys | Emits |
-|--------|-----------|-------|
-| `"label"` | — | nothing (section header) |
-| `"read_only"` | `value` | nothing |
-| `"text"` | `value`, `placeholder` | `TextChanged`, `TextCommitted` (`event.value` = string) |
-| `"password"` | `value`, `placeholder` | `TextChanged`, `TextCommitted` |
-| `"text_area"` | `value`, `placeholder`, `rows` | `TextChanged`, `TextCommitted` |
-| `"toggle"` | `value` | `ToggleChanged` (`event.value` = bool) |
-| `"button"` | `variant`, `icon`, `tooltip` (all optional — see below) | `ButtonClicked` |
-| `"dropdown"` | `options`, `selected` | `DropdownChanged` (`event.value` = 0-based index) |
-| `"combo_box"` | `options`, `value`, `placeholder` (reserved, ignored — see below) | `TextChanged` per filter keystroke, `ComboBoxChanged` on commit (both `event.value` = string) |
-| `"segmented"` | `options`, `selected` | `SegmentedChanged` (`event.value` = 0-based index) |
-| `"buttons"` | `buttons = {{id=,label=,disabled=,variant=,icon=,tooltip=}}` | `ButtonClicked` per button id |
-| `"toggles"` | `toggles = {{id=,label=,value=}}` | `ToggleChanged` per toggle id |
-| `"section"` | `collapsible` (default `true`), `collapsed` | `SectionToggled` (`event.collapsed` = proposed next state), when `collapsible` |
-| `"toolbar"` | `buttons = {{id=,label=,icon=,key_hint=,disabled=,variant=,tooltip=}}` | `ToolbarButtonClicked` per button id |
-
-**Button styling (`variant`/`icon`/`tooltip`).** A `"button"` field, each entry
-of a `"buttons"` row, and each entry of a `"toolbar"` row all accept the same
-three optional keys:
-
-- `variant`: `"primary"`, `"secondary"`, `"icon"`, `"danger"` or `"warning"`
-  — any other string is a Lua error naming the bad value. Omit it for
-  today's plain look. **The intent colour is TUI-only.** The TUI backend
-  tints `"danger"` (`theme.error_fg`) and `"warning"` (`theme.warning_fg`)
-  and paints every other variant, including `"primary"`, the same
-  foreground as no variant at all. GTK, macOS and Windows paint every
-  variant identically (the plain hover/focus button chrome) — `variant` has
-  no visible effect there yet. `"icon"` additionally asks quadraui's
-  `ButtonRow` paint for bracket-less chrome on the TUI's plain `tui::button`
-  path, but the `ButtonRow`/toolbar paint path this vocabulary actually goes
-  through always draws the bracketed `[ label ]` chrome regardless of
-  variant, so `"icon"` is indistinguishable from no variant there too.
-- `icon`: a codicon name (e.g. `"trash"`, `"save"`, `"gear"`) from
-  quadraui's bundled set — an unrecognised *multi-character* name is a Lua
-  error naming the key. A single-character value (e.g. `"⟳"`, `"+"`) is
-  accepted unvalidated as a legacy literal glyph, for a `toolbar` declared
-  before this vocabulary existed. There is no separate fallback text to
-  declare; on every backend the name itself is what paints — there is no
-  nerd-font-aware icon-font swap on this path.
-- `tooltip`: hover text. No backend paints a form-row tooltip today, so this
-  key has no visible effect yet; it exists so plugin code and its target UI
-  don't have to change twice.
-
-A `"button"` field with neither `variant` nor `icon` set keeps rendering
-through quadraui's plain `< label >` chrome exactly as before this
-vocabulary existed. Setting either one switches it to the bracketed
-`[ label ]` chrome a styled `"buttons"` row entry already uses (on the TUI;
-GTK/macOS/Windows paint a filled rect either way), so the intent colour has
-somewhere to paint. Setting only `tooltip` does **not** switch the chrome —
-since no backend shows a row tooltip, there would be nothing to show for the
-layout change.
-
-Every field also accepts `label`, `hint`, `disabled`, `error` and `warning`
-(`error` / `warning` render an indicator plus the message instead of the hint).
-
-**Keyboard navigation within a `"buttons"`/`"toggles"` row.** Tab/Shift-Tab
-move between *fields*, treating a whole row as one stop — they never step
-through its individual buttons/toggles (the alternative, stepping Tab through
-each row item the way a browser form does, was considered and rejected: it
-would make Tab's meaning depend on which field is focused). Once a row has
-field-level focus:
-
-- `Left`/`Right` (and `h`/`l`, for a view that otherwise uses vim-style
-  navigation) move a second, *item-level* sub-focus within the row, skipping
-  any `disabled` button, without wrapping past either end.
-- `Enter`/`Space` activates whichever item the sub-focus is currently on —
-  `ButtonClicked` for that button's own id, `ToggleChanged` for that toggle's
-  own id — not always the row's first item.
-- Tabbing onto a row (or back onto it after leaving) always resets the
-  sub-focus to its first enabled item, regardless of where it was left last
-  time.
-- The sub-focused item's own label paints wrapped in `‹…›` so a keyboard user
-  can see which one `Enter`/`Space` will activate. quadraui 0.9's
-  `FieldKind::ButtonRow`/`ToggleGroup` have no native per-item focus
-  highlight of their own (unlike `FieldKind::Toolbar`'s `focused_index`,
-  which does); `‹…›` is a label-text stand-in for that, deliberately
-  distinct from the `[ label ]` bracket chrome a styled button already
-  paints, so the two don't nest into an ambiguous `[[Label]]`.
-
-**Layout (`label_position`/`label_align`/`label_width`/`control_width`/
-`min_control_width`).** By default every field's label sits to the left of a
-control that stretches to the row's right edge — tightly packed, full-width
-rows. Five keys let you ask for a different layout, either form-wide (on the
-table `render` returns) or per field (overriding the form-wide default for
-that one row):
-
-```lua
-render = function()
-    return {
-        id = "conn",
-        label_position = "top",          -- "left" | "top" | "inline" | "hidden"
-        label_align = "end",             -- "start" | "center" | "end"
-        label_width = 12,                -- surface-native units (cells on TUI,
-                                          -- pixels on GTK/macOS/Windows)
-        control_width = { fixed = 40 },  -- "fill" | "content" | { fixed = n }
-        min_control_width = 20,
-        fields = {
-            { type = "text", id = "name", label = "Name" },
-            -- A per-field override wins over the form-wide default above.
-            { type = "text", id = "email", label = "Email", label_position = "left" },
-        },
-    }
-end,
-```
-
-| Key | Values | Effect |
-|-----|--------|--------|
-| `label_position` | `"left"` (default), `"top"`, `"inline"`, `"hidden"` | Where the label paints relative to its control: beside it, on its own row above it, sharing a line with no reserved label column, or not at all. |
-| `label_align` | `"start"` (default), `"center"`, `"end"` | Horizontal alignment of a `"left"`-positioned label inside its label column. No effect under any other `label_position`. |
-| `label_width` | a number | Fixed label-column width, surface-native units. Omit to size the column to the widest label, as before these keys existed. Only meaningful under `label_position = "left"`. |
-| `control_width` | `"fill"` (default), `"content"`, `{ fixed = n }` | How wide the control itself (the input/checkbox/dropdown, not the label) paints: stretched to the row's right edge, sized to its own content, or an exact width in surface-native units. |
-| `min_control_width` | a number | A floor under which the control's resolved width never shrinks, regardless of `control_width`'s mode. |
-
-Any other string for `label_position`/`label_align`, or a `control_width`
-table missing `fixed`, is a Lua error naming the offending key and value —
-the same fail-loudly convention `variant`/`icon` above use. Omitting a key
-entirely keeps today's behaviour exactly: full-width, left-labelled,
-tightly-packed rows.
-
-**Groups, rows and collapsible sections.** `fields` stays a single flat list —
-there is no separate container type — but a `"section"` field groups every field
-declared after it, up to the next `"section"` or the end of the list:
-
-```lua
-fields = {
-    -- A labelled group with a horizontal row of controls: a non-collapsible
-    -- section header followed by a "buttons" (or "toggles"/"segmented") row.
-    { type = "section", id = "net_hdr", label = "Network", collapsible = false },
-    { type = "buttons", id = "net_actions", buttons = {
-        { id = "ping", label = "Ping" },
-        { id = "trace", label = "Traceroute" },
-    } },
-
-    -- A collapsible section: its header toggles every field below it, up to
-    -- the next "section", hidden from both rendering and Tab navigation
-    -- while collapsed = true.
-    { type = "section", id = "adv_hdr", label = "Advanced", collapsed = true },
-    { type = "toggle", id = "verbose", label = "Verbose logging", value = false },
-},
-
-on_event = function(ctx, event)
-    if event.kind == "SectionToggled" and event.widget_id == "adv_hdr" then
-        -- event.collapsed is the proposed next state; re-render with it to
-        -- actually collapse/expand — vimcode never mutates your declared tree.
-        advanced_collapsed = event.collapsed
-    end
-end,
-```
-
-A collapsible header's painted label is prefixed with a disclosure glyph
-(`▾` expanded, `▸` collapsed). A non-collapsible header (`collapsible = false`)
-is a plain label with no glyph and never emits `SectionToggled`.
-
-**Layout containers (`kind = "row"`/`"column"`).** Instead of a flat `fields`
-list, `render` can return a container tree — padded, spaced fields with a
-button row at the bottom, for example:
-
-```lua
-return {
-  id = "conn", schema_version = 1,
-  kind = "column", padding = 16, gap = 12,
-  children = {
-    { type = "text", id = "name", label = "Name", value = "" },
-    { type = "dropdown", id = "engine", label = "Engine", options = { "SQLite" }, selected = 0 },
-    { type = "text", id = "path", label = "Path", value = "" },
-    { kind = "row", align = "end", gap = 8, children = {
-        { type = "button", id = "cancel",  label = "Cancel" },
-        { type = "button", id = "connect", label = "Connect", variant = "primary" },
-    }},
-  },
-}
-```
-
-This is Lua-authoring sugar, not a new wire shape: vimcode flattens the whole
-tree into the same flat `fields` list a hand-written one would be, in
-declaration order, before your view is stored anywhere — Tab/Shift-Tab focus
-order, mouse clicks, and every `on_event` `widget_id` behave exactly as they
-would for the equivalent flat `fields` list. A plain `fields` render (no
-`kind`) is completely unaffected.
-
-| Key | On | Values | Effect |
-|-----|----|--------|--------|
-| `kind` | container | `"row"` \| `"column"` | `"column"` stacks `children` vertically (today's only direction); `"row"` packs `children` horizontally. |
-| `children` | container | a list of field tables and/or nested containers | Depth-first declaration order becomes the flattened `fields` order. |
-| `padding` | container | a number, or `{top=,right=,bottom=,left=}` | Space between the container's own edge and its children. |
-| `margin` | container | a number, or `{top=,right=,bottom=,left=}` | Space between the container and its siblings. |
-| `gap` | container | a number | Space between each pair of a `column`'s children. |
-| `align` | container | `"start"` (default) \| `"center"` \| `"end"` \| `"stretch"` | Cross-axis alignment for a `column`, main-axis for a `row`. |
-
-A `column`'s children are any field row (`{ type = "text", ... }`, a
-`"section"`, a nested `row`/`column`, ...), spaced vertically by its own
-`gap`/`padding`/`margin` — that is how "space above each label, below each
-input" is expressed; `quadraui::Form` itself still has no padding/gap
-primitive. A `row`'s children must all be `type = "button"` fields today —
-`Form` has exactly one horizontal-packing primitive that isn't single-purpose
-chrome (the `"buttons"` row's own `FieldKind::ButtonRow`), so a `row` of
-buttons becomes one `"buttons"` field; anything else in a `row` is a Lua
-error.
-
-`padding`/`margin`/`gap` are declared in surface-native px (the same
-convention `label_width`/`control_width` use) and only their **vertical**
-component (`top`/`bottom` on a `column`) has a visual effect: each is
-quantized into a whole number of blank rows against a nominal 16px row
-height — `padding`/`gap` round up (so a declared non-zero value never
-disappears; even 1px reserves one full row), `margin` rounds down (so a
-value under one row's worth collapses to 0). Horizontal (`left`/`right`)
-padding/margin, and every `align` value besides the `row` default, are
-accepted and validated but have **no visual effect yet**: `quadraui::Form`
-has no horizontal-indent or content-justification primitive to realise them
-with, and doing it with per-backend text measurement instead would break
-vimcode's platform-neutrality rule. That gap is filed upstream
-(`JDonaghy/quadraui`) rather than hand-rolled here.
-
-An unknown `kind`, an `align` outside the four listed values, or a `row`
-containing anything but `type = "button"` children, is a loud Lua error
-naming the offending container/value — the same fail-loudly convention every
-other unrecognised `kind`/`type` in this API already follows.
-
-**Text entry.** A focused `text`, `password` or `text_area` field takes typing,
-cursor movement (`Left`/`Right`/`Home`/`End`), selection and clipboard (`Ctrl-A`,
-`Ctrl-C`, `Ctrl-X`, `Ctrl-V`). vimcode owns the edit state. Your callback sees
-`TextChanged` on every keystroke and `TextCommitted` when the edit is committed:
-
-- `text` / `password`: `Enter` commits. Leaving the field without `Enter` discards
-  the edit, and the next paint shows your declared `value` again.
-- `text_area`: `Enter` inserts a newline. `Ctrl-Enter`, or leaving the field, commits.
-
-**Combo box (`combo_box`).** An editable free-text field backed by a fixed
-`options` list, with type-ahead filtering — unlike `dropdown` (select-only,
-cycling through `options` on `Enter`/click), `value` can be any string, not
-necessarily one of `options`. While focused:
-
-- Typing filters `options` (case-insensitive substring match); each keystroke
-  reaches your callback as `TextChanged` (`event.value` = the live filter
-  text).
-- `Up`/`Down` move an internal highlighted-option cursor through the
-  filtered list.
-- `Enter` commits — the highlighted option if one is filtered and
-  highlighted, otherwise the typed text verbatim — reaching your callback as
-  `ComboBoxChanged` (`event.value` = the committed string).
-- Clicking a filtered option in the open dropdown commits it the same way,
-  reaching your callback as `ComboBoxChanged` with that option's text.
-- `Escape`, or clicking outside the open dropdown, closes it and reverts the
-  live text back to your declared `value`, with no event.
-
-**Dropdown rendering.** The open dropdown — the list of filtered options, and
-which one is highlighted — is an app-painted overlay anchored to the field's
-own on-screen row, shared by every backend: typing shows which options match,
-and `Up`/`Down`'s highlighted-option cursor is visible as you move it.
-`placeholder` is accepted but ignored — quadraui's `ComboBox` row has no
-placeholder field to paint it into, so it stays reserved.
-
-vimcode owns the live filter/open/highlight state the same way it owns
-`text`/`password` edit state; your declared `value` is what paints whenever
-the field isn't actively being edited.
-
-**View bodies (#1631).** Instead of `fields`, `render` can return a single body with
-`kind` set:
-
-| `kind` | Keys | Events (`event.*`) |
-|--------|------|--------------------|
-| `"list"` | `title`, `items = {{id=, text=, detail=, icon=}}` (`id` required) | `ItemSelected`, `ItemActivated` (`index`, 0-based) |
-| `"tree"` | `nodes = {{id=, label=, expanded=, children={...}, icon=, badge=}}` (`id` required) | `NodeSelected`, `NodeActivated`, `Expanded`, `Collapsed` (`node_id`) |
-| `"table"` | `columns = {{title=, editable=, align=}}` (`title` required; `align` is `"left"`/`"center"`/`"right"`, default `"left"`), `rows = {{id=, cells={...}}}` (`cells` required), `multi_select`, `footer = {...}` (one string per column, same shape as a row's `cells`), `bordered` | `ItemSelected`, `ItemActivated` (`index`, `col`), `CellEdited` (`row`, `col`, both 0-based, and `value`), `SelectionChanged` (`indices`, 0-based, only when `multi_select = true`) |
-| `"text_view"` | `text`, `filetype` | none (scrollable, read-only text) |
-| `"chart"` | `chart_kind` (`"sparkline"`, `"line"`, `"bar"`, `"bar_grouped"`; default `"line"`), `series = {{label=, data=, color=, fill=}}`, `x_label`, `y_label`, `show_legend` | `DataPointClicked` (`series_idx`, `data_idx`), `LegendClicked` (`series_idx`, 0-based) |
-| `"message_list"` | `rows = {{text=, fg=, indent=}}` | `ItemSelected`, `ItemActivated` (`index`, 0-based; `col` is always `nil`) |
-| `"image"` | `path` or `data` (one required; `data` wins if both are given), `width`, `height`, `fit` (`"contain"`, `"cover"`, `"fill"`, `"none"`; default `"contain"`), `fallback_text` | none (display-only) |
-
-"Activated" means `Enter` or a double-click. A view is either a field stack or one
-body, never both.
-
-**`"chart"` bodies.** One or more numeric `series`, each `{label=, data={...}}`
-(a list of numbers), rendered through quadraui's `Chart` primitive. `color` is an
-optional `"#rrggbb"` hex string per series — omit it, or give it a string that
-fails to parse, to fall back to the backend's own per-series palette. `fill`
-shades the area under a `"line"` series. `"sparkline"` ignores `x_label`/`y_label`/
-`show_legend` (no axes or legend). Clicking a legend entry dispatches
-`LegendClicked`; clicking anywhere in the plotted body — a bar, a point on a
-line, or the nearest point to the click when it lands between them — dispatches
-`DataPointClicked` with the series and data index.
-
-**`"message_list"` bodies.** A scrollable chat/transcript body — rows of plain
-styled text, each `{ text =, fg =, indent = }`. `fg` is an optional `"#rrggbb"`
-hex string (omit it, or give a string that fails to parse, to fall back to the
-theme's default foreground); `indent` is a left-indent offset in the host
-surface's own unit (character cells on TUI, pixels on GTK/macOS/Windows),
-useful for aligning a role label flush-left while its content indents.
-Clicking a row dispatches `ItemSelected`/`ItemActivated` with that row's index
-(`event.col` is always `nil` — a message list has no columns). There is no
-persistent row highlight, unlike `"list"`.
-
-**`icon` on `"list"` items and `"tree"` nodes, `badge` on `"tree"` nodes.**
-`icon` is a codicon name (e.g. `"file"`, `"folder"`) — the same vocabulary a
-`"button"` field's own `icon` key accepts; an unknown name is a Lua error
-naming the offending item/node, and omitting `icon` keeps today's rendering
-(no icon column). `badge` is short right-aligned status text on a tree node
-(e.g. a git status letter or item count) — omit it for no badge. Both are
-purely decorative: neither changes `ItemSelected`/`NodeSelected`/etc., which
-still report plain indices/ids.
-
-**`"image"` bodies.** A static raster image (SVG/PNG/JPEG), decoded and
-painted by the backend. Give it `path` (a filesystem path, decoded lazily) or
-`data` (a base64-encoded string of the raw encoded bytes) — at least one is
-required, and `data` wins if both are given. `width`/`height` declare the image's
-natural pixel dimensions, needed for `fit` to preserve aspect ratio; omit both
-to fill the whole view regardless of `fit`. `fallback_text` is what paints in
-place of the image on TUI (which cannot rasterize image content at all) and on
-any backend when decoding fails (bad path, corrupt bytes) — an empty string
-leaves the view blank in that case. `"image"` bodies are display-only: they
-never dispatch any `event.kind`.
-
-**`col` on `ItemSelected`/`ItemActivated`.** For a `"table"` view, `event.col` is
-the 0-based column the mouse click landed in — whichever column was clicked, not
-just an `editable` one, since it reports what was clicked rather than what became
-editable. Keyboard-driven selection (`j`/`k`, `Home`/`End`) has no column to
-report, so `event.col` is `nil` then too. `"list"` and `"message_list"` views
-have no column concept at all, so `event.col` is always `nil` there — not a
-bug, just that their rows have no columns to report.
-
-**Multi-select and footer on `"table"` views.** Declaring `multi_select = true`
-renders a `☐`/`☑` checkbox prefix on column 0 and tracks a selection *set*
-alongside the always-on single-row cursor: a plain click resets it to that one
-row, `Ctrl`/`Cmd`-click toggles a row in or out, and `Shift`-click extends a
-contiguous range from the last plain/`Ctrl` click. Every one of those fires
-`SelectionChanged { indices }` (0-based, into the declared `rows` list, sorted
-ascending) right alongside the unconditional `ItemSelected` — a double-click
-only activates and never changes the set. A declared `footer = { "Total", "1",
-"" }` (one string per column) stays pinned below the scrollable body (excluded
-from scrolling and selection) for a totals/summary row.
-
-**`bordered` on `"table"` views.** `bordered = true` reserves a 1-cell/pixel
-margin on every edge of the table, so its own header/first column/last row
-never share a cell with chrome a host paints around the widget (most notably
-a focus ring). On TUI this margin paints as a rounded `╭─╮ │ ╰─╯` frame; on
-GTK/macOS/Windows it only shrinks the content area today — a frame there is
-future work, and until each backend's rasteriser grows one to match, its own
-paint and the layout's margin can be off by a pixel there. The layout
-translates hit-testing through the margin on every backend, though, so clicks
-and column-divider drags still resolve correctly. Omit it, or set it `false`
-(the default), for today's unbordered rendering.
-
-```lua
-vimcode.ui.register_view("my_list", {
-    title = "Recent",
-    render = function()
-        return { kind = "list", items = {
-            { id = "a", text = "first", detail = "1m ago" },
-            { id = "b", text = "second" },
-        } }
-    end,
-    on_event = function(_, event)
-        if event.kind == "ItemActivated" then
-            vimcode.message("row " .. (event.index + 1))
-        end
-    end,
-})
-```
-
-**Your widget ids are yours.** Internally they are namespaced
-(`plugin:<view>:<id>`) so two extensions can both call a button `"send"`, but
-`event.widget_id` is always the id *you* wrote.
-
-**Your state is yours.** Vimcode never edits the values you declared — it reports
-what the activation implies (`ToggleChanged` carries the *new* value) and paints
-whatever your next `render` returns. Selection and scroll position are vimcode's
-and survive a re-render.
-
-**Keys (when the view has focus):** `Tab`/`Shift-Tab` move between interactive
-fields (labels, read-only and disabled rows are skipped) and always work, even from
-inside a text field. Outside a text field, `j`/`k` also move, `Enter`/`Space` activate
-the focused field, and `g`/`G` jump to the first/last field. In the sidebar,
-`q`/`Escape` unfocus and `h`/`Left` return to the activity bar.
-
-**`schema_version`** declares which vocabulary your tree uses. Omit it for the
-current version (1). A view declaring a version newer than the running vimcode
-understands is refused with a status-line error instead of being half-rendered.
-
-**Adding a field type, body `kind`, or event kind is additive and never bumps
-`schema_version`.** `"date"`, `"slider"`, `"section"`, `"color"`, `"toolbar"` and
-`"combo_box"` all landed this way: every pre-existing tag and field keeps its old wire shape, so
-a `schema_version = 1` tree written before the new kind existed still parses
-byte-for-byte the same, and the new kind only appears in a tree that opts in by
-using it. A version bump is reserved for a change that would make an *existing*
-`type`/`kind` tag mean something different, or make a currently-optional field on
-an existing kind required — never for a new kind added alongside the old ones.
-This means a plugin targeting `schema_version = 1` keeps working unmodified as
-new field/body/event kinds are added; it just doesn't see them until it opts in.
+Read the full file for `render()`, `try_denied_kind()` and the three
+registered commands (`UiV3DemoOpen`/`UiV3DemoClose`/
+`UiV3DemoTryDeniedKind`).
 
 ### Toasts (`vimcode.ui.toast`)
 
@@ -2122,9 +1806,6 @@ t.cell(x, y)             -- { char=, fg=, bg=, bold=, italic=, underline= } at o
 t.click(x, y)            -- A left click at cell (x, y)
 t.click_text(text)       -- Locate the first painted run containing `text` and click its
                           -- center; errors (does not guess coordinates) if not painted
-t.view(id)               -- The widget tree a `vimcode.ui.register_view(id, ...)` view is
-                          -- currently showing, freshly re-rendered — e.g.
-                          -- `t.view("my_view").fields[1].kind.value`; nil if unregistered
 t.stub_command(name, path) -- See "Process stubbing" below
 ```
 
@@ -2177,9 +1858,13 @@ io.write("pod-a   Running\n")
 os.exit(0)
 ```
 
-Two worked examples (one using the View API, one stubbing a command) live under
-`tests/fixtures/extensions/view_demo` and `tests/fixtures/extensions/stub_demo` in the
-vimcode repo itself — `tests/test_extension_harness.rs` runs both in CI.
+Two minimal worked examples (one using the View API, one stubbing a command) live
+under `tests/fixtures/extensions/view_demo` and `tests/fixtures/extensions/stub_demo`
+in the vimcode repo itself — `tests/test_extension_harness.rs` runs both in CI. A
+fuller, real (not test-only) extension exercising the whole View API —
+placement, the `[ui]` allow-list, lifecycle and an event callback — lives under
+`contrib/extensions/ui-v3-demo`; see that section's own worked-example walkthrough
+above.
 
 ---
 

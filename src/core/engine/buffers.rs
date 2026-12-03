@@ -2429,401 +2429,6 @@ impl Engine {
         Ok(())
     }
 
-    /// Start inline rename for the given path in the explorer sidebar.
-    ///
-    /// Pre-fills the input with the current filename and places the cursor
-    /// at the end.  Backends should render an editable text field on the
-    /// matching explorer row while this state is active.
-    #[allow(dead_code)] // used by win-gui backend
-    pub fn start_explorer_rename(&mut self, path: PathBuf) {
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        // Pre-select the stem (filename without extension) so Backspace
-        // removes just the name, preserving the extension.
-        let stem_end = if path.is_dir() {
-            // Directories: select entire name
-            name.len()
-        } else {
-            // Find last '.' that isn't at position 0 (dotfiles like .gitignore)
-            name.rfind('.').filter(|&i| i > 0).unwrap_or(name.len())
-        };
-        self.explorer_rename = Some(ExplorerRenameState {
-            path,
-            cursor: stem_end,
-            selection_anchor: if stem_end > 0 { Some(0) } else { None },
-            input: name,
-        });
-    }
-
-    /// Handle a key press while inline rename is active.
-    ///
-    /// Returns `true` if the key was consumed.  On Enter the rename is
-    /// committed; on Escape it is cancelled.  Sets `explorer_needs_refresh`
-    /// on success so backends rebuild the tree.
-    pub fn handle_explorer_rename_key(
-        &mut self,
-        key_name: &str,
-        unicode: Option<char>,
-        ctrl: bool,
-    ) -> bool {
-        let state = match self.explorer_rename.as_mut() {
-            Some(s) => s,
-            None => return false,
-        };
-
-        // Helper: get sorted selection range (start, end) or None.
-        let sel_range = |s: &ExplorerRenameState| -> Option<(usize, usize)> {
-            s.selection_anchor.map(|a| {
-                let lo = a.min(s.cursor);
-                let hi = a.max(s.cursor);
-                (lo, hi)
-            })
-        };
-
-        // Helper: delete selected text, place cursor at selection start.
-        // Returns true if there was a selection to delete.
-        fn delete_selection(s: &mut ExplorerRenameState) -> bool {
-            if let Some(anchor) = s.selection_anchor.take() {
-                let lo = anchor.min(s.cursor);
-                let hi = anchor.max(s.cursor);
-                if lo != hi {
-                    s.input.drain(lo..hi);
-                    s.cursor = lo;
-                    return true;
-                }
-            }
-            false
-        }
-
-        match key_name {
-            "Escape" => {
-                self.explorer_rename = None;
-                return true;
-            }
-            "Return" => {
-                let path = state.path.clone();
-                let input = state.input.clone();
-                self.explorer_rename = None;
-                let new_name = input.trim();
-                if new_name.is_empty() {
-                    self.message = "Name cannot be empty".to_string();
-                } else {
-                    match self.rename_file(&path, new_name) {
-                        Ok(()) => {
-                            self.explorer_needs_refresh = true;
-                            self.message = format!("Renamed to '{}'", new_name);
-                        }
-                        Err(e) => {
-                            self.message = e;
-                        }
-                    }
-                }
-                return true;
-            }
-            "BackSpace" => {
-                if !delete_selection(state) && state.cursor > 0 {
-                    let prev = state.input[..state.cursor]
-                        .char_indices()
-                        .next_back()
-                        .map(|(i, _)| i)
-                        .unwrap_or(0);
-                    state.input.remove(prev);
-                    state.cursor = prev;
-                }
-                return true;
-            }
-            "Delete" => {
-                if !delete_selection(state) && state.cursor < state.input.len() {
-                    state.input.remove(state.cursor);
-                }
-                return true;
-            }
-            "Left" => {
-                if state.cursor > 0 {
-                    state.cursor = state.input[..state.cursor]
-                        .char_indices()
-                        .next_back()
-                        .map(|(i, _)| i)
-                        .unwrap_or(0);
-                }
-                state.selection_anchor = None;
-                return true;
-            }
-            "Right" => {
-                if state.cursor < state.input.len() {
-                    let rest = &state.input[state.cursor..];
-                    state.cursor = rest
-                        .char_indices()
-                        .nth(1)
-                        .map(|(i, _)| state.cursor + i)
-                        .unwrap_or(state.input.len());
-                }
-                state.selection_anchor = None;
-                return true;
-            }
-            "Home" => {
-                state.cursor = 0;
-                state.selection_anchor = None;
-                return true;
-            }
-            "End" => {
-                state.cursor = state.input.len();
-                state.selection_anchor = None;
-                return true;
-            }
-            _ => {}
-        }
-
-        // Ctrl shortcuts
-        if ctrl {
-            match key_name {
-                "a" => {
-                    // Select all
-                    state.selection_anchor = Some(0);
-                    state.cursor = state.input.len();
-                    return true;
-                }
-                "c" => {
-                    // Copy selection to clipboard
-                    if let Some((lo, hi)) = sel_range(state) {
-                        if lo != hi {
-                            let text = state.input[lo..hi].to_string();
-                            if let Some(ref cb) = self.clipboard_write {
-                                let _ = cb(&text);
-                            }
-                        }
-                    }
-                    return true;
-                }
-                "x" => {
-                    // Cut selection to clipboard
-                    if let Some((lo, hi)) = sel_range(state) {
-                        if lo != hi {
-                            let text = state.input[lo..hi].to_string();
-                            if let Some(ref cb) = self.clipboard_write {
-                                let _ = cb(&text);
-                            }
-                            delete_selection(state);
-                        }
-                    }
-                    return true;
-                }
-                "v" => {
-                    // Paste from clipboard
-                    delete_selection(state);
-                    let paste = if let Some(ref cb) = self.clipboard_read {
-                        cb().unwrap_or_default()
-                    } else {
-                        String::new()
-                    };
-                    // Only use first line
-                    let line = paste.lines().next().unwrap_or("");
-                    state.input.insert_str(state.cursor, line);
-                    state.cursor += line.len();
-                    return true;
-                }
-                _ => {}
-            }
-            // Consume other ctrl combos
-            return true;
-        }
-
-        // Printable character insertion (replaces selection if any)
-        if let Some(ch) = unicode {
-            if !ch.is_control() {
-                delete_selection(state);
-                state.input.insert(state.cursor, ch);
-                state.cursor += ch.len_utf8();
-                return true;
-            }
-        }
-
-        // Consume all other keys while rename is active (don't let them leak)
-        true
-    }
-
-    // ── Inline new file/folder ──────────────────────────────────────────────
-
-    /// Start inline new-file creation in the explorer sidebar.
-    ///
-    /// Creates an empty editable entry under `parent_dir`.  Backends should
-    /// render a temporary row in the tree for this entry.
-    #[allow(dead_code)] // used by win-gui backend
-    pub fn start_explorer_new_file(&mut self, parent_dir: PathBuf) {
-        self.explorer_new_entry = Some(ExplorerNewEntryState {
-            parent_dir,
-            input: String::new(),
-            cursor: 0,
-            is_folder: false,
-        });
-    }
-
-    /// Start inline new-folder creation in the explorer sidebar.
-    #[allow(dead_code)] // used by win-gui backend
-    pub fn start_explorer_new_folder(&mut self, parent_dir: PathBuf) {
-        self.explorer_new_entry = Some(ExplorerNewEntryState {
-            parent_dir,
-            input: String::new(),
-            cursor: 0,
-            is_folder: true,
-        });
-    }
-
-    /// Handle a key press while inline new-entry creation is active.
-    ///
-    /// Returns `true` if the key was consumed.  On Enter the file/folder is
-    /// created; on Escape it is cancelled.  Sets `explorer_needs_refresh`
-    /// on success so backends rebuild the tree.
-    pub fn handle_explorer_new_entry_key(
-        &mut self,
-        key_name: &str,
-        unicode: Option<char>,
-        ctrl: bool,
-    ) -> bool {
-        let state = match self.explorer_new_entry.as_mut() {
-            Some(s) => s,
-            None => return false,
-        };
-
-        match key_name {
-            "Escape" => {
-                self.explorer_new_entry = None;
-                return true;
-            }
-            "Return" => {
-                let parent_dir = state.parent_dir.clone();
-                let input = state.input.clone();
-                let is_folder = state.is_folder;
-                self.explorer_new_entry = None;
-                let name = input.trim();
-                if name.is_empty() {
-                    // Silent cancel on empty name
-                    return true;
-                }
-                let path = parent_dir.join(name);
-                if path.exists() {
-                    self.message = format!("'{}' already exists", name);
-                    return true;
-                }
-                if is_folder {
-                    match std::fs::create_dir_all(&path) {
-                        Ok(()) => {
-                            self.explorer_needs_refresh = true;
-                            self.message = format!("Created folder: {}", name);
-                        }
-                        Err(e) => {
-                            self.message = format!("Error creating folder: {}", e);
-                        }
-                    }
-                } else {
-                    match std::fs::write(&path, "") {
-                        Ok(()) => {
-                            self.explorer_needs_refresh = true;
-                            self.message = format!("Created: {}", name);
-                            if let Err(e) = self.open_file_with_mode(
-                                &path,
-                                crate::core::engine::OpenMode::Permanent,
-                            ) {
-                                self.message = e;
-                            }
-                        }
-                        Err(e) => {
-                            self.message = format!("Error creating file: {}", e);
-                        }
-                    }
-                }
-                return true;
-            }
-            "BackSpace" => {
-                if state.cursor > 0 {
-                    let prev = state.input[..state.cursor]
-                        .char_indices()
-                        .next_back()
-                        .map(|(i, _)| i)
-                        .unwrap_or(0);
-                    state.input.remove(prev);
-                    state.cursor = prev;
-                }
-                return true;
-            }
-            "Delete" => {
-                if state.cursor < state.input.len() {
-                    state.input.remove(state.cursor);
-                }
-                return true;
-            }
-            "Left" => {
-                if state.cursor > 0 {
-                    state.cursor = state.input[..state.cursor]
-                        .char_indices()
-                        .next_back()
-                        .map(|(i, _)| i)
-                        .unwrap_or(0);
-                }
-                return true;
-            }
-            "Right" => {
-                if state.cursor < state.input.len() {
-                    let rest = &state.input[state.cursor..];
-                    state.cursor = rest
-                        .char_indices()
-                        .nth(1)
-                        .map(|(i, _)| state.cursor + i)
-                        .unwrap_or(state.input.len());
-                }
-                return true;
-            }
-            "Home" => {
-                state.cursor = 0;
-                return true;
-            }
-            "End" => {
-                state.cursor = state.input.len();
-                return true;
-            }
-            _ => {}
-        }
-
-        // Ctrl shortcuts for new-entry input
-        if ctrl {
-            match key_name {
-                "v" => {
-                    // Paste from clipboard
-                    let paste = if let Some(ref cb) = self.clipboard_read {
-                        cb().unwrap_or_default()
-                    } else {
-                        String::new()
-                    };
-                    let line = paste.lines().next().unwrap_or("");
-                    state.input.insert_str(state.cursor, line);
-                    state.cursor += line.len();
-                    return true;
-                }
-                "a" => {
-                    // Select all — no selection support in new-entry, just move to end
-                    state.cursor = state.input.len();
-                    return true;
-                }
-                _ => {}
-            }
-            return true;
-        }
-
-        // Printable character insertion
-        if let Some(ch) = unicode {
-            if !ch.is_control() {
-                state.input.insert(state.cursor, ch);
-                state.cursor += ch.len_utf8();
-                return true;
-            }
-        }
-
-        // Consume all other keys while new-entry is active
-        true
-    }
-
     /// Show a confirmation dialog before moving a file/folder.
     ///
     /// Stores the pending move and displays a Yes/No dialog.  The actual
@@ -4061,6 +3666,7 @@ impl Engine {
 
         // Load per-project session (restores open files + positions)
         let ws_session = SessionState::load_for_workspace(&canonical);
+        self.apply_saved_sidebar_width(&ws_session);
         // Restore open files from session
         let open_files: Vec<PathBuf> = ws_session.open_files.clone();
         let active_file = ws_session.active_file.clone();
@@ -4286,6 +3892,54 @@ impl Engine {
         }
     }
 
+    /// Apply a loaded per-workspace [`SessionState`]'s saved sidebar width
+    /// onto the shadow `self.app_shell`, clamped to the shared Alt-resize
+    /// rung's range — or, when the workspace never saved one, reset the
+    /// shadow to [`Self::default_sidebar_width_lh`] instead of leaving
+    /// whichever width is already sitting there. Called from both
+    /// workspace-restore sites — [`Engine::open_folder`] (an explicit "Open
+    /// Folder"/recent-workspace switch, which can run mid-session with a
+    /// different workspace's width still sitting in the shadow) and
+    /// [`Engine::restore_session_files`] (startup with no CLI file argument,
+    /// which reads a per-workspace session independently rather than going
+    /// through `open_folder`) — so a saved width is honoured, or a missing
+    /// one reset, on every path that can restore a workspace at all.
+    ///
+    /// The `None` branch deliberately leaves [`Self::sidebar_width_restored_lh`]
+    /// `None` rather than setting it to the just-applied default: `App::
+    /// shell_config`'s own `None` branch already falls back to `self.units.
+    /// sidebar_width_lh` directly (the correct default at startup, before
+    /// this field has ever been corrected away from its construction-time
+    /// placeholder — see that field's own doc), and setting `Some(default)`
+    /// here would instead pin `shell_config` to whatever this method
+    /// resolved the default to at the time it ran.
+    ///
+    /// `set_sidebar_width` clamps against `self.app_shell`'s own
+    /// `min_sidebar_width`/`max_sidebar_width` (quadraui defaults,
+    /// 8.0..800.0), which is wider than the shared Alt-resize rung's
+    /// `render::ALT_SIDEBAR_WIDTH_MIN`/`MAX` (15..150) every backend's
+    /// `ShellConfig` is actually built with — clamp a saved width to that
+    /// narrower, shared range explicitly first so a width saved outside it
+    /// (a hand-edited session file, or a future narrower rung) can never
+    /// push the editor area off-screen on reopen.
+    pub(crate) fn apply_saved_sidebar_width(&mut self, ws_session: &SessionState) {
+        match ws_session.sidebar_width_lh {
+            Some(width) => {
+                let clamped = width.clamp(
+                    crate::render::ALT_SIDEBAR_WIDTH_MIN as f32,
+                    crate::render::ALT_SIDEBAR_WIDTH_MAX as f32,
+                );
+                self.app_shell.set_sidebar_width(clamped);
+                self.sidebar_width_restored_lh = Some(clamped);
+            }
+            None => {
+                self.app_shell
+                    .set_sidebar_width(self.default_sidebar_width_lh);
+                self.sidebar_width_restored_lh = None;
+            }
+        }
+    }
+
     /// Save per-workspace session state (open files, cursor positions).
     pub fn save_session_for_workspace(&self, root: &Path) {
         let mut ws_session = SessionState::default();
@@ -4339,6 +3993,16 @@ impl Engine {
         }
         // Save the full recursive tree layout (new format).
         ws_session.group_layout = Some(self.build_session_group_layout(&self.group_layout));
+        // `self.app_shell` is the shadow `ShellView` every backend's resize
+        // path (mouse drag via `sync_shell_event_shadow`, Alt-resize via
+        // `App::handle_key_press`) keeps mirrored to the real, live width —
+        // see those call sites' own docs. Saving its current value here is
+        // what makes a resize survive a restart at all. This is also why
+        // `App::shell_config` corrects the shadow away from its
+        // construction-time placeholder up front: a workspace that is never
+        // resized before this runs must still save its real per-backend
+        // default, not that placeholder.
+        ws_session.sidebar_width_lh = Some(self.app_shell.sidebar_width());
         ws_session.save_for_workspace(root).ok();
     }
 
@@ -4540,5 +4204,115 @@ mod netrw_build_listing_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod sidebar_width_restore_tests {
+    use super::{Engine, SessionState};
+    use crate::test_cwd::CwdGuard;
+
+    /// Writes `width` as the per-workspace saved sidebar width for `dir`.
+    /// `SessionState::save_for_workspace` is a no-op under `#[cfg(test)]`
+    /// (see its own doc), so — matching the established pattern in
+    /// `core::engine::tests::test_startup_without_session_restore_ignores_
+    /// workspace_session` — this writes the fixture session file directly.
+    fn write_saved_sidebar_width(dir: &std::path::Path, width: f32) {
+        let mut ws_session = SessionState::default();
+        ws_session.sidebar_width_lh = Some(width);
+        let path = SessionState::session_path_for_workspace(dir);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, serde_json::to_string_pretty(&ws_session).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn open_folder_applies_a_saved_width_within_range() {
+        let _cwd = CwdGuard::new();
+        let dir = crate::harness::scratch_dir("vc2227_sidebar_width_in_range");
+        std::fs::create_dir_all(&dir).unwrap();
+        write_saved_sidebar_width(&dir, 42.0);
+
+        let mut engine = Engine::new();
+        engine.open_folder(&dir);
+
+        assert_eq!(
+            engine.app_shell.sidebar_width(),
+            42.0,
+            "an in-range saved width must be applied verbatim on open_folder"
+        );
+    }
+
+    #[test]
+    fn open_folder_clamps_an_out_of_range_saved_width() {
+        let _cwd = CwdGuard::new();
+        let dir = crate::harness::scratch_dir("vc2227_sidebar_width_too_wide");
+        std::fs::create_dir_all(&dir).unwrap();
+        write_saved_sidebar_width(&dir, 9999.0);
+
+        let mut engine = Engine::new();
+        engine.open_folder(&dir);
+
+        assert_eq!(
+            engine.app_shell.sidebar_width(),
+            crate::render::ALT_SIDEBAR_WIDTH_MAX as f32,
+            "a saved width outside the shared Alt-resize range must be \
+             clamped on open, never pushing the editor area off-screen"
+        );
+    }
+
+    /// Switching (mid-session) to a workspace that never saved a sidebar
+    /// width must reset to the shared default, not inherit whichever width
+    /// another workspace already left the shadow at — otherwise widening A
+    /// and then opening an unrelated, never-resized B would leave B visually
+    /// wide too.
+    #[test]
+    fn open_folder_resets_to_the_default_without_a_saved_session() {
+        let _cwd = CwdGuard::new();
+        let dir = crate::harness::scratch_dir("vc2227_sidebar_width_no_session");
+        std::fs::create_dir_all(&dir).unwrap();
+        let _ = std::fs::remove_file(SessionState::session_path_for_workspace(&dir));
+
+        let mut engine = Engine::new();
+        engine.default_sidebar_width_lh = 20.0;
+        engine.app_shell.set_sidebar_width(77.0);
+        engine.open_folder(&dir);
+
+        assert_eq!(
+            engine.app_shell.sidebar_width(),
+            20.0,
+            "a workspace with no saved width must reset to the per-backend \
+             default, not keep whatever width a previously open workspace \
+             left the shell at"
+        );
+        assert_eq!(
+            engine.sidebar_width_restored_lh, None,
+            "resetting to the default is not the same as a session \
+             restoring one — `App::shell_config`'s own `None` branch still \
+             needs to tell the two apart at startup"
+        );
+    }
+
+    /// Same contract as `open_folder_applies_a_saved_width_within_range`,
+    /// but through [`Engine::restore_session_files`] — the startup path a
+    /// no-CLI-argument launch (`cd workspace && vimcode`) takes instead of
+    /// [`Engine::open_folder`]. Reads `self.cwd` directly rather than
+    /// chdir-ing, so no [`CwdGuard`] is needed here.
+    #[test]
+    fn restore_session_files_applies_a_saved_width() {
+        let dir = crate::harness::scratch_dir("vc2227_sidebar_width_restore_session_files");
+        std::fs::create_dir_all(&dir).unwrap();
+        write_saved_sidebar_width(&dir, 42.0);
+
+        let mut engine = Engine::new_for_test();
+        engine.cwd = dir.clone();
+        engine.workspace_root = Some(dir);
+        engine.restore_session_files();
+
+        assert_eq!(
+            engine.app_shell.sidebar_width(),
+            42.0,
+            "a saved width must also be applied on the no-CLI-argument \
+             startup path, not just an explicit open_folder"
+        );
     }
 }

@@ -120,17 +120,12 @@
 #[cfg(test)]
 pub mod plugin_panel;
 
-/// The plugin-declared **view** (`vimcode.ui.register_view`) fixture +
-/// scenarios. Sibling of [`plugin_panel`], which covers the older
-/// `vimcode.panel.register` tree panels.
-#[cfg(test)]
-pub mod plugin_view;
-
 /// Driver-tier black-box tests for the bundled
 /// `contrib/extensions/rest-client` extension — loads the real on-disk
 /// Lua (not a synthetic fixture) via the same `PluginManager` harvest
-/// [`plugin_view`] uses. See that module's own doc for why `#[cfg(test)]`
-/// is the right (narrower) gate here too.
+/// `Engine::plugin_init` uses. `#[cfg(test)]`, narrower than this module's
+/// own `any(test, feature = "test-support")` gate, for the same reason
+/// [`plugin_panel`] is: built on `Engine::new_for_test`.
 #[cfg(test)]
 pub mod rest_client;
 
