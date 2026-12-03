@@ -14,6 +14,21 @@ no matching section fails the release job before anything is published (see
 `scripts/release_notes.py`).
 
 ## [Unreleased]
+
+## [0.16.1] - 2026-12-03
+### Changed
+- quadraui and quadraui-lua bumped from 0.13 to 0.14.0: adds the
+  `Breadcrumbs` primitive and `TreeTable` `expanded`/`vim_keys`/`sort`
+  controller fields (not yet used by vimcode or its bundled extensions),
+  fixes macOS hover-highlight trailing the pointer under a fast
+  mouse/trackpad, native `Dropdown`/`Select` popups now size to show
+  every option, and the `Editor` inline line annotation (e.g. git blame)
+  now paints after the line's text instead of on top of it.
+- The old v1/v2 declarative plugin View API
+  (`vimcode.ui.register_view`/`open_view`/`refresh_view`) is removed.
+  The bundled REST Client extension, its last user, now runs entirely
+  on the v3 `ui.widget`/`ui.open` API.
+
 ### Fixed
 - Activity-bar toolbar: moving the keyboard cursor with `j`/`k`, or entering
   the toolbar at all via `Ctrl-W`, now paints a visible selection highlight
@@ -25,6 +40,19 @@ no matching section fails the release job before anything is published (see
   first. Activating a section marks it active but selects no row, so
   without an explicit initial selection the panel looked unfocused until
   the first navigation key.
+- Command Center: the search label no longer bakes a colour-emoji
+  magnifier into its text on GUI backends (quadraui already paints one);
+  a GTK host with no system colour-emoji font previously rendered it as
+  tofu.
+- Editor hover popup: command links in a tall, scrolled hover (e.g. the
+  Git Insights blame popup) now open at the right hit region — the
+  popup's hit regions were measured against the editor-font line height
+  instead of the chrome-font row pitch quadraui actually paints it at,
+  so hit regions drifted further from their glyphs the further down a
+  scrolled popup they sat (#2245).
+- Explorer: pasting while renaming or naming a new file/folder now
+  inserts into that inline edit instead of falling through to a Normal-
+  mode `p` paste into the active editor buffer (#2243).
 
 ## [0.16.0] - 2026-11-28
 ### Added
