@@ -2927,6 +2927,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6b4554c1541ba2108d41f8790bb2a320a0b4b19e392eff84a91fe9c928a7f18"
 dependencies = [
  "arboard",
+ "directories",
+ "keyring",
+ "libc",
+ "pkg-config",
+ "ratatui",
+ "regex",
+ "schemars",
+ "serde",
+ "serde_json",
+ "trash",
+ "unicode-width",
+]
+
+[[package]]
+name = "quadraui"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "49c92d136d9bfadbba40fd14d74c810c3febf261ce0b98fcbdaee930013c60c0"
+dependencies = [
+ "arboard",
  "block2",
  "core-foundation 0.9.4",
  "core-graphics",
@@ -2946,7 +2966,6 @@ dependencies = [
  "portable-pty",
  "ratatui",
  "regex",
- "schemars",
  "serde",
  "serde_json",
  "trash",
@@ -2964,7 +2983,7 @@ version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "abf0cdc234d9877c73f8dd5c6ba13cca7866beb01f12fe3b0540883ec314e9e4"
 dependencies = [
- "quadraui",
+ "quadraui 0.14.0",
  "ratatui",
  "schemars",
  "serde",
@@ -2979,7 +2998,7 @@ checksum = "2c4aece25203d346ac7234aedf259e36f273335a09adf09ab45e04795938fafe"
 dependencies = [
  "jsonschema",
  "mlua",
- "quadraui",
+ "quadraui 0.14.0",
  "quadraui-binding-core",
  "serde_json",
 ]
@@ -4365,7 +4384,7 @@ dependencies = [
  "png",
  "portable-pty",
  "pulldown-cmark",
- "quadraui",
+ "quadraui 0.15.0",
  "quadraui-lua",
  "ratatui",
  "regex",
