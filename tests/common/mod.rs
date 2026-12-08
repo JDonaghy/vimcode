@@ -1,6 +1,11 @@
 #![allow(dead_code)]
 use vimcode_core::{Cursor, Engine, EngineAction, Mode, RegType};
 
+/// Engine-neutral Vim-conformance fixture format, [`vim_driver::VimDriver`]
+/// trait, and the [`vim_driver::Builtin`] driver that runs a fixture through
+/// this crate's own `Engine`. See `tests/corpus/README.md`.
+pub mod vim_driver;
+
 // ── Construction ──────────────────────────────────────────────────────────────
 
 /// Create an engine with pre-populated buffer content.

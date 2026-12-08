@@ -187,6 +187,10 @@
 mod common;
 
 use common::engine_with;
+use common::vim_driver::{
+    self, apply_setup, parse_keys, press_char, press_ctrl, press_special, pump, send_keys, KeyUnit,
+    VimDriver,
+};
 use rmpv::Value;
 use serde::Deserialize;
 use std::io::{BufReader, Write};
@@ -1138,84 +1142,6 @@ fn run_in_neovim_message(
 // VimCode runner
 // ---------------------------------------------------------------------------
 
-/// Drain the macro playback queue — the UI pumps this every frame, so a harness
-/// that doesn't will see `@a` do nothing at all.
-fn pump(engine: &mut Engine) {
-    let mut n = 0;
-    while !engine.macro_playback_queue.is_empty() && n < 100_000 {
-        engine.advance_macro_playback();
-        n += 1;
-    }
-}
-
-fn press_char(engine: &mut Engine, ch: char) {
-    engine.handle_key(&ch.to_string(), Some(ch), false);
-    pump(engine);
-}
-
-fn press_special(engine: &mut Engine, name: &str) {
-    engine.handle_key(name, None, false);
-    pump(engine);
-}
-
-fn press_ctrl(engine: &mut Engine, ch: char) {
-    engine.handle_key(&ch.to_string(), Some(ch), true);
-    pump(engine);
-}
-
-/// One tokenized unit of a Vim-style key sequence.
-enum KeyUnit {
-    Char(char),
-    Special(String),
-    Ctrl(char),
-}
-
-/// One token of a key sequence, still in **Neovim's** notation.
-///
-/// Deliberately distinct from [`KeyUnit`], which has already been translated
-/// into vimcode's key names (`<Esc>` → `"Escape"`) and so cannot be turned
-/// back into something `nvim_input` understands.
-#[derive(Debug, PartialEq, Eq)]
-enum KeyToken {
-    /// A literal character.
-    Char(char),
-    /// An angle-bracket key, *without* its brackets: `Esc`, `C-d`, `CR`, …
-    Angle(String),
-}
-
-/// Split a Vim-style key sequence into tokens, without sending them anywhere
-/// or renaming anything.
-///
-/// This is the single place the corpus's `keys` strings are given meaning:
-/// [`parse_keys`] maps these onto vimcode key names for the engine side, and
-/// [`nvim_key_tokens`] renders them straight back out for the oracle side, so
-/// the two sides cannot disagree about where one keystroke ends and the next
-/// begins. Since typing keys individually, a tokenizer split that differs from
-/// vimcode's would silently compare two different key sequences.
-fn tokenize_keys(keys: &str) -> Vec<KeyToken> {
-    let mut tokens = Vec::new();
-    let mut chars = keys.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '<' {
-            let rest: String = chars.clone().collect();
-            let has_closing = rest.contains('>');
-            let starts_special = chars
-                .peek()
-                .map(|&c| c.is_ascii_uppercase() || c == 'C')
-                .unwrap_or(false);
-            if has_closing && starts_special {
-                let name: String = chars.by_ref().take_while(|&c| c != '>').collect();
-                tokens.push(KeyToken::Angle(name));
-            } else {
-                tokens.push(KeyToken::Char('<'));
-            }
-        } else {
-            tokens.push(KeyToken::Char(ch));
-        }
-    }
-    tokens
-}
-
 /// Render each token the way `nvim_input` wants to receive it, one keystroke
 /// per string.
 ///
@@ -1224,286 +1150,14 @@ fn tokenize_keys(keys: &str) -> Vec<KeyToken> {
 /// the rest of it. The corpus really does contain bare `<` — `<<` (shift left)
 /// is two of them.
 fn nvim_key_tokens(keys: &str) -> Vec<String> {
-    tokenize_keys(keys)
+    vim_driver::tokenize_keys(keys)
         .into_iter()
         .map(|t| match t {
-            KeyToken::Char('<') => "<lt>".to_string(),
-            KeyToken::Char(c) => c.to_string(),
-            KeyToken::Angle(name) => format!("<{name}>"),
+            vim_driver::KeyToken::Char('<') => "<lt>".to_string(),
+            vim_driver::KeyToken::Char(c) => c.to_string(),
+            vim_driver::KeyToken::Angle(name) => format!("<{name}>"),
         })
         .collect()
-}
-
-/// Tokenize a key sequence (`<Esc>`, `<CR>`, `<C-x>`, named keys, and literal
-/// characters) into discrete units, without sending them anywhere. Shared by
-/// `send_keys` (single-buffer harness) and `send_keys_multi` (multi-file
-/// harness) so the two harnesses can never drift on what a given `keys`
-/// string means, and sharing its scanner with the oracle via [`tokenize_keys`].
-fn parse_keys(keys: &str) -> Vec<KeyUnit> {
-    tokenize_keys(keys)
-        .into_iter()
-        .map(|token| match token {
-            KeyToken::Char(c) => KeyUnit::Char(c),
-            KeyToken::Angle(name) => match name.as_str() {
-                "Esc" => KeyUnit::Special("Escape".to_string()),
-                "CR" | "Enter" => KeyUnit::Special("Return".to_string()),
-                "BS" => KeyUnit::Special("BackSpace".to_string()),
-                "Tab" => KeyUnit::Special("Tab".to_string()),
-                "Del" | "Delete" => KeyUnit::Special("Delete".to_string()),
-                "Up" => KeyUnit::Special("Up".to_string()),
-                "Down" => KeyUnit::Special("Down".to_string()),
-                "Left" => KeyUnit::Special("Left".to_string()),
-                "Right" => KeyUnit::Special("Right".to_string()),
-                "Home" => KeyUnit::Special("Home".to_string()),
-                "End" => KeyUnit::Special("End".to_string()),
-                n if n.starts_with("C-") => KeyUnit::Ctrl(n.chars().nth(2).unwrap()),
-                other => KeyUnit::Special(other.to_string()),
-            },
-        })
-        .collect()
-}
-
-/// Parse and send a key sequence to the engine.
-/// Supports `<Esc>`, `<CR>`, `<C-x>`, named keys, and literal characters.
-fn send_keys(engine: &mut Engine, keys: &str) {
-    for unit in parse_keys(keys) {
-        match unit {
-            KeyUnit::Char(c) => press_char(engine, c),
-            KeyUnit::Special(name) => press_special(engine, &name),
-            KeyUnit::Ctrl(c) => press_ctrl(engine, c),
-        }
-    }
-}
-
-/// Strip one layer of matching Lua string quotes, if present.
-fn unquote_lua(value: &str) -> Option<&str> {
-    for q in ['"', '\''] {
-        if let Some(inner) = value.strip_prefix(q) {
-            return inner.strip_suffix(q);
-        }
-    }
-    Some(value)
-}
-
-fn parse_lua_bool(name: &str, value: &str) -> Result<bool, String> {
-    match value {
-        "true" => Ok(true),
-        "false" => Ok(false),
-        other => Err(format!(
-            "'{name}' expects a Lua boolean, got {other:?} — extend apply_setup if a \
-             non-boolean form is now needed"
-        )),
-    }
-}
-
-/// Apply a conformance case's Lua `setup` snippet to vimcode's [`Settings`]
-///
-/// Before this, `run_in_vimcode` took no `setup` at all, so every `cs(..)` case
-/// drove a *configured* Neovim against a *default* vimcode — not a Vim-compat
-/// comparison but a comparison of two differently-configured editors.
-///
-/// **No Lua interpreter is involved, and none must be introduced.** The corpus
-/// uses exactly one narrow statement form — `vim.o.<name>=<value>`, one per
-/// line — so this parses that form directly and maps each option onto its
-/// `Settings` field.
-///
-/// Anything unrecognised or unparseable is an `Err`, never a silent fallback to
-/// defaults: that silent fallback *is* the bug this function fixes, and
-/// re-introducing it in the error path would hide the next instance. Adding a
-/// `cs(..)` case that names an option not handled here is therefore a loud
-/// failure telling you to extend this function.
-fn apply_setup(settings: &mut Settings, setup: &str) -> Result<(), String> {
-    for raw in setup.lines() {
-        let stmt = raw.trim();
-        if stmt.is_empty() {
-            continue;
-        }
-        // The `:map` family's oracle cases need two statement shapes
-        // `vim.o.<name>=<value>` can't express — a mapping definition, and
-        // (for `<leader>` cases) the leader itself. Both are real Lua Neovim
-        // needs no help with; only vimcode's side needs a translator, since
-        // it has no Lua interpreter.
-        if let Some(value) = stmt.strip_prefix("vim.g.mapleader") {
-            let value = value.trim().strip_prefix('=').ok_or_else(|| {
-                format!("unparseable setup statement {stmt:?} — expected `vim.g.mapleader = value`")
-            })?;
-            let value = unquote_lua(value.trim())
-                .ok_or_else(|| format!("unterminated string in setup statement {stmt:?}"))?;
-            let ch = value.chars().next().ok_or_else(|| {
-                format!(
-                    "'vim.g.mapleader' must be a single character, got {value:?} (from {stmt:?})"
-                )
-            })?;
-            settings.leader = ch;
-            continue;
-        }
-        if let Some(inner) = stmt
-            .strip_prefix("vim.keymap.set(")
-            .and_then(|s| s.strip_suffix(')'))
-        {
-            apply_keymap_set(settings, stmt, inner)?;
-            continue;
-        }
-        let body = stmt.strip_prefix("vim.o.").ok_or_else(|| {
-            format!("unsupported setup statement {stmt:?} — only `vim.o.<name>=<value>` is parsed")
-        })?;
-        let (name, value) = body.split_once('=').ok_or_else(|| {
-            format!("unparseable setup statement {stmt:?} — expected `name=value`")
-        })?;
-        let name = name.trim();
-        let raw_value = value.trim();
-        let value = unquote_lua(raw_value)
-            .ok_or_else(|| format!("unterminated string in setup statement {stmt:?}"))?;
-        match name {
-            "autoindent" | "ai" => settings.auto_indent = parse_lua_bool(name, value)?,
-            "startofline" | "sol" => settings.startofline = parse_lua_bool(name, value)?,
-            "joinspaces" | "js" => settings.joinspaces = parse_lua_bool(name, value)?,
-            "smarttab" | "sta" => settings.smarttab = parse_lua_bool(name, value)?,
-            "nrformats" | "nf" => {
-                settings.nrformats = value
-                    .split(',')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-            }
-            // 'completeopt' has no vimcode counterpart and deliberately maps to
-            // nothing: vimcode's `<C-n>`/`<C-p>` insert the match inline with no
-            // popup menu, which is exactly what `completeopt=""` makes Neovim do.
-            // The empty value is therefore a *recognised* no-op, not a skip —
-            // and only the empty value, since any non-empty `completeopt`
-            // (`menuone`, `noselect`, …) genuinely changes Neovim's behaviour
-            // and would need real handling here.
-            "completeopt" | "cot" if value.is_empty() => {}
-            "completeopt" | "cot" => {
-                return Err(format!(
-                    "'completeopt' is only handled as the empty string (vimcode has no popup \
-                     menu); {raw_value:?} would change the oracle's behaviour and needs real \
-                     handling in apply_setup"
-                ));
-            }
-            "foldmethod" | "fdm" => {
-                if !matches!(value, "manual" | "indent" | "marker") {
-                    return Err(format!(
-                        "'foldmethod' only 'manual'/'indent'/'marker' are modeled in \
-                         apply_setup; {raw_value:?} needs real handling there"
-                    ));
-                }
-                settings.foldmethod = value.to_string();
-            }
-            "foldlevel" | "fdl" => {
-                settings.foldlevel = value.parse::<usize>().map_err(|_| {
-                    format!("'foldlevel' expects a non-negative integer, got {raw_value:?}")
-                })?;
-            }
-            "foldmarker" | "fmr" => {
-                settings.foldmarker = value.to_string();
-            }
-            "foldnestmax" | "fdn" => {
-                settings.foldnestmax = value.parse::<usize>().map_err(|_| {
-                    format!("'foldnestmax' expects a positive integer, got {raw_value:?}")
-                })?;
-            }
-            "wrapscan" | "ws" => settings.wrapscan = parse_lua_bool(name, value)?,
-            "shiftround" | "sr" => settings.shiftround = parse_lua_bool(name, value)?,
-            "gdefault" | "gd" => settings.gdefault = parse_lua_bool(name, value)?,
-            "softtabstop" | "sts" => {
-                settings.softtabstop = value
-                    .parse::<i32>()
-                    .map_err(|_| format!("'softtabstop' expects an integer, got {raw_value:?}"))?;
-            }
-            "virtualedit" | "ve" => {
-                settings.virtualedit = value.to_string();
-            }
-            "iskeyword" | "isk" => {
-                settings.iskeyword = value.to_string();
-            }
-            "hidden" | "hid" => settings.hidden = parse_lua_bool(name, value)?,
-            "magic" => settings.magic = parse_lua_bool(name, value)?,
-            "smartindent" | "si" => settings.smartindent = parse_lua_bool(name, value)?,
-            "cindent" | "cin" => settings.cindent = parse_lua_bool(name, value)?,
-            "showmatch" | "sm" => settings.showmatch = parse_lua_bool(name, value)?,
-            "whichwrap" | "ww" => settings.whichwrap = value.to_string(),
-            "backspace" | "bs" => settings.backspace = value.to_string(),
-            "scrolljump" | "sj" => {
-                settings.scrolljump = value.parse::<usize>().map_err(|_| {
-                    format!("'scrolljump' expects a non-negative integer, got {raw_value:?}")
-                })?;
-            }
-            "sidescrolloff" | "siso" => {
-                settings.sidescrolloff = value.parse::<usize>().map_err(|_| {
-                    format!("'sidescrolloff' expects a non-negative integer, got {raw_value:?}")
-                })?;
-            }
-            // The six horizontal-scroll z-commands only do anything
-            // with 'wrap' off — with it on they're documented no-ops (the
-            // line soft-wraps to another screen row instead of scrolling).
-            "wrap" | "wr" => settings.wrap = parse_lua_bool(name, value)?,
-            other => {
-                return Err(format!(
-                    "no vimcode Settings mapping for option '{other}' (from {stmt:?}) — add one \
-                     to apply_setup rather than letting the case run with vimcode defaults"
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Parse and apply one `vim.keymap.set('mode', 'lhs', 'rhs' [, {remap = true}])`
-/// setup statement onto vimcode's [`Settings::keymaps`].
-///
-/// Real Neovim's `vim.keymap.set` defaults to **non-recursive** — `opts.remap`
-/// defaults to `false`, the opposite of legacy `:map`'s default — so a call
-/// with no options table is stored `noremap`; only an explicit
-/// `remap = true` makes it recursive (vimcode's `noremap = false`). Getting
-/// this default backwards would make every case using the plain 3-argument
-/// form compare vimcode's `noremap` against Neovim's `map`, silently.
-/// Scan a Lua options-table fragment (e.g. `{ remap = true }` or
-/// `{ noremap = true, silent = true }`) for an exact `key = true` /
-/// `key=true` assignment. A raw substring test would also match inside
-/// `noremap = true`, which would flip `remap` on for the opposite option name.
-/// Scanning comma-separated key=value segments and matching `key` as a whole
-/// token (not a substring) avoids that.
-fn has_true_opt(inner: &str, key: &str) -> bool {
-    inner.split(',').any(|part| {
-        let part = part
-            .trim()
-            .trim_start_matches('{')
-            .trim_end_matches('}')
-            .trim();
-        match part.strip_prefix(key) {
-            Some(rest) => {
-                let rest = rest.trim_start();
-                rest.strip_prefix('=')
-                    .map(|v| v.trim_start().starts_with("true"))
-                    .unwrap_or(false)
-            }
-            None => false,
-        }
-    })
-}
-
-fn apply_keymap_set(settings: &mut Settings, stmt: &str, inner: &str) -> Result<(), String> {
-    let remap = has_true_opt(inner, "remap");
-    // "'i', 'jk', '<Esc>'".split('\'') → ["", "i", ", ", "jk", ", ", "<Esc>", ""],
-    // so the three string arguments sit at indices 1, 3, 5.
-    let quoted: Vec<&str> = inner.split('\'').collect();
-    if quoted.len() < 6 {
-        return Err(format!(
-            "unparseable vim.keymap.set(...) args in {stmt:?} — expected \
-             vim.keymap.set('mode', 'lhs', 'rhs') with single-quoted string args"
-        ));
-    }
-    let (mode, lhs, rhs) = (quoted[1], quoted[3], quoted[5]);
-    if mode.chars().count() != 1 {
-        return Err(format!(
-            "vim.keymap.set mode {mode:?} must be a single letter (from {stmt:?}) — \
-             a table of modes is not supported here"
-        ));
-    }
-    let bang = if remap { "" } else { "!" };
-    settings.keymaps.push(format!("{mode}{bang} {lhs} {rhs}"));
-    Ok(())
 }
 
 fn run_in_vimcode(
@@ -1555,10 +1209,16 @@ fn run_in_vimcode(
     // nvim_win_set_cursor scrolls the window to show the cursor; a raw engine
     // cursor write does not. Mirror that too.
     engine.ensure_cursor_visible();
-    send_keys(&mut engine, keys);
-    let buf = engine.buffer().to_string();
-    let line = engine.view().cursor.line + 1;
-    let col = engine.view().cursor.col + 1;
+    // All the calibration above (shiftwidth/expandtab/tabstop/wrap, viewport
+    // dims, fold application) is specific to *this* harness matching its
+    // Neovim oracle, not part of the generic fixture format — so it runs on
+    // the plain `Engine` before handing control to the shared `Builtin`
+    // driver, via `Builtin::from_engine` rather than `VimDriver::from_fixture`.
+    let mut driver = vim_driver::Builtin::from_engine(engine);
+    driver.feed_keys(keys);
+    let buf = driver.engine().buffer().to_string();
+    let line = driver.engine().cursor().line + 1;
+    let col = driver.engine().cursor().col + 1;
     (buf, line, col)
 }
 
