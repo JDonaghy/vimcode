@@ -16,7 +16,7 @@
 //!
 //! No fixtures are loaded from disk yet — generating `tests/corpus/*.toml`
 //! and the runner that asserts a `Fixture`'s `expect` against either
-//! driver's read-back are later children of #2120.
+//! driver's read-back are not part of this module yet.
 
 use std::collections::HashMap;
 use std::io::{BufReader, Write};
@@ -565,8 +565,7 @@ pub const MESSAGE_SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::fro
 /// *highlight run*, not one per line, so a multi-line listing's own `\n`s are
 /// already inside the triples' text (`:digraphs` arrives as ~2,700 triples).
 ///
-/// **`append` is load-bearing, and ignoring it is what #1635's test stage
-/// tripped over.** Neovim accumulates a message's chunks in `msg_ext_chunks`
+/// **`append` is load-bearing.** Neovim accumulates a message's chunks in `msg_ext_chunks`
 /// and emits them on the next `ui_flush()`, which normally lands after the
 /// whole command has finished — so nearly every case in `CASES_MESSAGE`
 /// arrives as a single `msg_show` with `append = false`, and "last write
