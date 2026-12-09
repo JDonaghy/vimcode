@@ -188,23 +188,62 @@ mod common;
 
 use common::engine_with;
 use common::vim_driver::{
-    self, apply_setup, parse_keys, press_char, press_ctrl, press_special, pump, send_keys, KeyUnit,
-    VimDriver,
+    self, apply_setup, byte_col_to_char, char_col_to_byte, fold_msg_show, nvim_mode_name,
+    nvim_reg_type, parse_keys, press_char, press_ctrl, press_special, pump, send_keys, KeyUnit,
+    NvimRpc, VimDriver, RPC_KEY_BARRIER, UI_HEIGHT, UI_WIDTH,
 };
 use rmpv::Value;
 use serde::Deserialize;
-use std::io::{BufReader, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use vimcode_core::core::window::{SplitDirection, WindowId, WindowLayout, WindowRect};
 use vimcode_core::core::OpenMode;
-use vimcode_core::{Engine, EngineAction, Settings};
+use vimcode_core::{Engine, EngineAction, RegType, Settings};
 
+/// One register's contents, exactly as the oracle dump's JSON names them —
+/// `vim.fn.getreg`/`vim.fn.getreginfo`'s own shape, not yet resolved to
+/// [`RegType`]. [`oracle_probe`] does that resolution (`nvim_reg_type`) once
+/// a [`RawNvimResult`] is in hand.
 #[derive(Deserialize)]
+struct RawReg {
+    text: String,
+    #[serde(rename = "type")]
+    ty: String,
+}
+
+/// The oracle dump's JSON shape, exactly as `vim.fn.json_encode` produced
+/// it — nothing here has crossed the byte↔char or Neovim-mode-code
+/// boundaries yet. [`oracle_probe`] converts this into a [`NvimResult`]
+/// once `buf` (needed for the byte→char conversion) is in hand.
+#[derive(Deserialize)]
+struct RawNvimResult {
+    buf: Vec<String>,
+    line: usize,
+    /// 0-based **byte** offset, straight from `nvim_win_get_cursor` —
+    /// [`NvimResult::col`] is this converted to a 1-based **char** column.
+    col_byte: usize,
+    rows: usize,
+    cols: usize,
+    /// `nvim_get_mode().mode`, Neovim's own short code — `oracle_probe`
+    /// resolves it (and the `":"` vs `"/"`/`"?"` cmdline ambiguity, via
+    /// `cmdtype`) to this format's own mode name via `nvim_mode_name`.
+    mode: String,
+    cmdtype: String,
+    #[serde(default)]
+    regs: std::collections::HashMap<String, RawReg>,
+}
+
 struct NvimResult {
     buf: Vec<String>,
     line: usize,
+    /// 1-based **char** column — this harness's own convention
+    /// (`run_in_vimcode` returns `engine.cursor().col + 1`, likewise
+    /// char-based), converted from Neovim's byte offset by [`oracle_probe`]
+    /// via `byte_col_to_char` on the matching line of `buf`. Comparing this
+    /// directly against `run_in_vimcode`'s `vc_col` is therefore always a
+    /// char-vs-char comparison, whether or not the line has any multi-byte
+    /// character before the cursor.
     col: usize,
     rows: usize,
     /// `nvim_win_get_width(0)`, mirrored the same way as `rows`: the
@@ -212,12 +251,19 @@ struct NvimResult {
     /// meaningless if the two sides disagree on window *width*, same
     /// reasoning as the height mirror below.
     cols: usize,
-    /// `line('w0')` sampled after **every** key, never deserialized —
-    /// [`run_in_neovim`] fills it in as it feeds the sequence. It is the
-    /// evidence that the redraw between keystrokes actually happened, and it
-    /// is printed on a failure so "which keystroke moved the window wrongly"
-    /// is answerable without re-running by hand.
-    #[serde(default)]
+    /// This format's own mode name (`"normal"`, `"insert"`, …), resolved
+    /// from `nvim_get_mode()` by [`oracle_probe`] via `nvim_mode_name`.
+    mode: String,
+    /// Every register the oracle reports as currently holding a value
+    /// (`vim.fn.getreginfo(name)` returning a non-empty table), keyed by
+    /// register name, resolved to [`RegType`] by `nvim_reg_type`.
+    regs: std::collections::HashMap<char, (String, RegType)>,
+    /// `line('w0')` sampled after **every** key, filled in by
+    /// [`run_in_neovim`] as it feeds the sequence, never part of the oracle
+    /// dump's own JSON. It is the evidence that the redraw between
+    /// keystrokes actually happened, and it is printed on a failure so
+    /// "which keystroke moved the window wrongly" is answerable without
+    /// re-running by hand.
     toplines: Vec<i64>,
 }
 
@@ -231,597 +277,10 @@ fn probe_id() -> String {
     )
 }
 
-// ---------------------------------------------------------------------------
-// The oracle transport: `nvim --embed` over msgpack-RPC, UI attached.
-//
-// This replaced `nvim --headless -l script.lua`. See the module docs for the
-// measurements; the short version is that `-l` attaches no UI, so no redraw
-// ever runs, so `w_topline`/`w_botline`/`w_empty_rows` are never re-validated
-// and any window-relative read afterwards answers against stale state.
-// ---------------------------------------------------------------------------
-
-/// The terminal geometry the oracle attaches.
-///
-/// 80x24 is the screen a `nvim --headless` process already assumed, so the
-/// **window** height the corpus mirrors — `nvim_win_get_height`, 22 once the
-/// status line and the command line are taken off — is unchanged by the
-/// transport swap. Every case reads `rows` back out of nvim rather than
-/// assuming it (and [`run_in_vimcode`] mirrors that value via
-/// `set_viewport_lines`), so the two sides cannot drift even if a future
-/// Neovim changes what it subtracts.
-const UI_WIDTH: u64 = 80;
-const UI_HEIGHT: u64 = 24;
-
-/// How long the oracle will wait for one request to be answered before the
-/// case is declared broken.
-///
-/// This is a stall detector, not a performance budget: every answer is
-/// produced by a local process in microseconds, so anything near this bound
-/// means nvim is wedged. Without it a wedged oracle is an indefinite hang in
-/// CI; with it, the case reports as `NvimBroke`, which is already a hard
-/// failure on a CI lane.
-const RPC_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// How long a keystroke's post-redraw barrier waits before concluding that
-/// nvim is part-way through a command and cannot answer (see
-/// [`NvimRpc::type_key`]), and equally the slice length between prompt checks
-/// in [`NvimRpc::request_pumped`].
-///
-/// Generous against the thing it races: nvim is a local process answering a
-/// one-line `nvim_eval` in tens of microseconds, and a machine loaded enough
-/// to miss 250ms would fail the surrounding test suite on its own.
-const RPC_KEY_BARRIER: std::time::Duration = std::time::Duration::from_millis(50);
-
-/// How long [`NvimRpc::settle_message`] waits for the command the probe's keys
-/// started to *finish*, before giving up and reporting whatever echo-area text
-/// has arrived so far.
-///
-/// Deliberately its own constant rather than either neighbour above:
-///
-/// * [`RPC_KEY_BARRIER`] (50ms) is far too short. It is sized for "has this
-///   keystroke been consumed", where timing out is a legitimate answer
-///   ("nvim is mid-command"); reading `last_message` right after one of those
-///   timeouts is exactly the truncation bug this constant exists to fix.
-/// * [`RPC_STALL_TIMEOUT`] (30s) is too long, because a message case *may*
-///   legitimately leave nvim part-way through a command, where no deferred
-///   request will ever be answered. Blocking the full stall timeout on one of
-///   those would make a correct case cost 30 seconds.
-///
-/// Five seconds is three orders of magnitude above the sub-millisecond a local
-/// nvim takes to format even the ~19KB `:digraphs` table, so no amount of load
-/// that leaves the rest of the suite viable can reach it; and a case that
-/// genuinely parks nvim mid-command costs five seconds once, not a hang.
-const MESSAGE_SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// Fold one `msg_show` UI notification into the echo-area text accumulated so
-/// far, honouring the event's own `append` flag.
-///
-/// `parts` is the event exactly as it arrives on the wire — `["msg_show",
-/// [args…], [args…], …]`, one trailing array per batched call, the same
-/// batching `win_viewport` uses (see [`NvimRpc::absorb_notification`]). Each
-/// call's args, confirmed against this suite's own oracle via
-/// `vim.fn.api_info().ui_events` on nvim 0.12.5, are:
-///
-/// ```text
-/// [kind, content, replace_last, history, append, id, trigger]
-/// ```
-/// `content` is an array of `[attr_id, text, hl_id]` triples — one per
-/// *highlight run*, not one per line, so a multi-line listing's own `\n`s are
-/// already inside the triples' text (`:digraphs` arrives as ~2,700 triples).
-///
-/// **`append` is load-bearing, and ignoring it is what #1635's test stage
-/// tripped over.** Neovim accumulates a message's chunks in `msg_ext_chunks`
-/// and emits them on the next `ui_flush()`, which normally lands after the
-/// whole command has finished — so nearly every case in [`CASES_MESSAGE`]
-/// arrives as a single `msg_show` with `append = false`, and "last write
-/// wins" was indistinguishable from correct. But a command whose output is
-/// long enough to hit a `ui_flush()` *part-way through* (via the periodic
-/// `os_breakcheck` on the output path) emits its message split across several
-/// `msg_show` calls, every one after the first carrying `append = true`,
-/// meaning "this continues the message the previous call started" rather than
-/// "this is a new message". Whether that split happens is a function of how
-/// busy the machine is, so the biggest message in the suite — the
-/// ~19KB `:digraphs` table — passes on an idle box and reports a *truncated*
-/// table under load.
-///
-/// `replace_last = true` ("replace the most recent `msg_show`") and the
-/// default `append = false` both mean "start over", which is precisely
-/// `engine.message`'s own last-write-wins model on the vimcode side; only
-/// `append` needs to concatenate. `id`/`trigger` are ignored: within one
-/// probe there is never more than one message in flight for them to
-/// disambiguate.
-fn fold_msg_show(last: &mut String, parts: &[Value]) {
-    for call in parts.iter().skip(1) {
-        let Value::Array(args) = call else { continue };
-        let Some(Value::Array(content)) = args.get(1) else {
-            continue;
-        };
-        let mut text = String::new();
-        for chunk in content {
-            let Value::Array(chunk) = chunk else { continue };
-            if let Some(t) = chunk.get(1).and_then(Value::as_str) {
-                text.push_str(t);
-            }
-        }
-        if args.get(4).and_then(Value::as_bool).unwrap_or(false) {
-            last.push_str(&text);
-        } else {
-            *last = text;
-        }
-    }
-}
-
-/// A minimal synchronous msgpack-RPC client for one `nvim --embed` process.
-///
-/// msgpack-RPC has exactly three frame shapes and this speaks all three:
-/// request `[0, id, method, params]`, response `[1, id, error, result]`,
-/// notification `[2, method, params]`. With a UI attached nvim streams
-/// `redraw` notifications continuously; draining them is not incidental
-/// bookkeeping, it is what keeps nvim's stdout from filling and deadlocking
-/// the case.
-///
-/// Frames are read on a dedicated thread into a channel rather than straight
-/// off the pipe so that every wait can carry a deadline. A blocking `read` on
-/// a pipe has no portable timeout, and "the suite hangs forever" is a far
-/// worse failure mode on a CI lane than "this case reports broken".
-struct NvimRpc {
-    child: Child,
-    /// Private `$XDG_RUNTIME_DIR` for the child's server socket. Held for
-    /// the child's lifetime so the directory — and the `nvim.<pid>.0` socket inside
-    /// it — is removed on drop regardless of how `child` exits; see
-    /// [`common::IsolatedNvimRuntimeDir`].
-    _runtime_dir: common::IsolatedNvimRuntimeDir,
-    stdin: ChildStdin,
-    frames: std::sync::mpsc::Receiver<Result<Value, String>>,
-    next_id: u64,
-    /// Responses that arrived while a *different* request was being awaited.
-    /// Needed because [`NvimRpc::request_pumped`] interleaves prompt probes
-    /// with the wait for a long-running request; without this, the probe's
-    /// read loop would throw away the very answer it is waiting for.
-    responses: std::collections::HashMap<u64, Result<Value, String>>,
-    /// 1-indexed `w_topline`, straight from the UI protocol's own
-    /// `win_viewport` event — the value nvim computed *during a redraw*, which
-    /// is a number a `-l` script could never observe.
-    topline: i64,
-    /// The text of the most recent `msg_show` UI event, cleared on
-    /// `msg_clear` — only populated when [`NvimRpc::spawn`] requested the
-    /// `ext_messages` capability.
-    ///
-    /// Concatenating every content triple's text in order mirrors
-    /// `engine.message`'s own "last write wins, no highlight spans" model on
-    /// the vimcode side exactly.
-    last_message: String,
-    /// How long [`NvimRpc::type_key`]'s post-keystroke barrier waits.
-    /// [`RPC_KEY_BARRIER`] for every real probe; a field rather than a
-    /// constant read so a harness self-test can force the worst case this
-    /// barrier has (`Duration::ZERO` — "the barrier always times out", which
-    /// is what a loaded machine produces intermittently) and prove
-    /// [`NvimRpc::settle_message`] still captures the whole message.
-    key_barrier: std::time::Duration,
-}
-
-impl NvimRpc {
-    /// Spawn nvim, attach a UI, and wait until it will answer API calls.
-    ///
-    /// `--headless` alongside `--embed` is deliberate. On its own, `--embed`
-    /// makes nvim pause startup until a UI attaches, which sounds like the
-    /// stronger guarantee but in practice races: the fixture lands mid-startup
-    /// on roughly one spawn in five under a 16-way parallel run. `--headless
-    /// --embed` starts immediately, `nvim_ui_attach` below gives the window a
-    /// real screen anyway (this is the same pairing Neovim's own UI test
-    /// harness uses), and the one thing it costs — the intro screen arriving
-    /// as scrolled message output, so the first buffer modification hits a
-    /// `hit-enter` prompt — is deterministic rather than intermittent, and is
-    /// handled by [`NvimRpc::wait_until_ready`].
-    ///
-    /// `capture_messages` requests the `ext_messages` UI capability on top of
-    /// the `ext_linegrid` every case already needs. Opt-in, not
-    /// unconditional: none of the buffer/cursor-comparing cases read
-    /// `last_message`, so there is no reason to widen what every one of
-    /// those 1,400+ spawns has to negotiate and this harness has to decode.
-    ///
-    /// `cwd`, when given, becomes the spawned process's working directory:
-    /// the window-layout harness (`run_win_in_neovim`) opens real
-    /// files by path and needs relative-path resolution (`fnameescape`,
-    /// swap-file naming were it not for `-n`) to agree with vimcode's own
-    /// `Engine::cwd` for that probe. The buffer/cursor harnesses never open a
-    /// real file — every one of their probes lives entirely in the unnamed
-    /// buffer — so they pass `None` and inherit the test binary's own cwd,
-    /// unchanged from before this parameter existed.
-    fn spawn(capture_messages: bool, cwd: Option<&Path>) -> Option<Self> {
-        let runtime_dir = common::IsolatedNvimRuntimeDir::new("embed");
-        let mut command = Command::new("nvim");
-        command
-            .arg("--headless")
-            .arg("--embed")
-            .arg("-u")
-            .arg("NONE")
-            .arg("-i")
-            .arg("NONE")
-            // `-n`: no swap file. Not hygiene — load-bearing. Every case
-            // modifies the unnamed buffer, which makes nvim write a swap file
-            // named after the *working directory*; a few hundred concurrent
-            // cases exhaust the `.saa`..`.svz` suffix space and the next one
-            // stops on `E326: Too many swap files found`, an error message,
-            // which under an attached UI is a `hit-enter` prompt that blocks
-            // every deferred API call until it is answered. The `-l` oracle
-            // never hit this because it never redrew.
-            .arg("-n")
-            // Isolates the child's `nvim.<pid>.0` server socket to a
-            // directory this harness owns and removes — see
-            // `IsolatedNvimRuntimeDir`. Every case below kills the child
-            // rather than quitting it cleanly, which otherwise leaves that
-            // socket behind in the real `$XDG_RUNTIME_DIR`.
-            .env("XDG_RUNTIME_DIR", runtime_dir.path())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            // Deliberately discarded rather than piped-and-ignored: an unread
-            // pipe fills and blocks nvim. Anything that matters comes back as
-            // an RPC error instead.
-            .stderr(Stdio::null());
-        if let Some(dir) = cwd {
-            command.current_dir(dir);
-        }
-        let mut child = command.spawn().ok()?;
-        let stdin = child.stdin.take()?;
-        let mut stdout = BufReader::new(child.stdout.take()?);
-        let (tx, frames) = std::sync::mpsc::channel();
-        std::thread::spawn(move || loop {
-            match rmpv::decode::read_value(&mut stdout) {
-                Ok(value) => {
-                    if tx.send(Ok(value)).is_err() {
-                        return; // the case finished; nobody is listening
-                    }
-                }
-                Err(e) => {
-                    let _ = tx.send(Err(e.to_string()));
-                    return;
-                }
-            }
-        });
-        let mut rpc = NvimRpc {
-            child,
-            _runtime_dir: runtime_dir,
-            stdin,
-            frames,
-            next_id: 0,
-            responses: std::collections::HashMap::new(),
-            topline: 1,
-            last_message: String::new(),
-            key_barrier: RPC_KEY_BARRIER,
-        };
-        let mut caps = vec![(Value::from("ext_linegrid"), Value::Boolean(true))];
-        if capture_messages {
-            caps.push((Value::from("ext_messages"), Value::Boolean(true)));
-        }
-        rpc.request(
-            "nvim_ui_attach",
-            vec![
-                Value::from(UI_WIDTH),
-                Value::from(UI_HEIGHT),
-                Value::Map(caps),
-            ],
-        )
-        .ok()?;
-        rpc.wait_until_ready().ok()?;
-        Some(rpc)
-    }
-
-    /// Next frame, or `Ok(None)` if `deadline` passes first. An error here is
-    /// always fatal for the case: the reader thread only reports one when the
-    /// pipe breaks.
-    fn next_frame_by(&mut self, deadline: std::time::Instant) -> Result<Option<Value>, String> {
-        let window = deadline.saturating_duration_since(std::time::Instant::now());
-        match self.frames.recv_timeout(window) {
-            Ok(Ok(value)) => Ok(Some(value)),
-            Ok(Err(e)) => Err(format!("oracle stdout: {e}")),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(None),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                Err("oracle stdout closed".to_string())
-            }
-        }
-    }
-
-    /// Fold a `redraw` notification into the one piece of UI state this
-    /// harness keeps. Everything else about the screen is discarded.
-    fn absorb_notification(&mut self, frame: &[Value]) {
-        if frame.get(1).and_then(Value::as_str) != Some("redraw") {
-            return;
-        }
-        let Some(Value::Array(events)) = frame.get(2) else {
-            return;
-        };
-        for event in events {
-            let Value::Array(parts) = event else { continue };
-            // `["win_viewport", [grid, win, topline, botline, ...], ...]` —
-            // one trailing array per batched call, so take the last.
-            if parts.first().and_then(Value::as_str) == Some("win_viewport") {
-                if let Some(Value::Array(args)) = parts.iter().skip(1).next_back() {
-                    if let Some(top) = args.get(2).and_then(Value::as_i64) {
-                        self.topline = top + 1; // the event is 0-indexed
-                    }
-                }
-            }
-            // `msg_show`/`msg_clear` only ever arrive when `spawn` requested
-            // the `ext_messages` capability — see `last_message`'s
-            // own doc comment for the wire shape and why this concatenation
-            // is right.
-            match parts.first().and_then(Value::as_str) {
-                Some("msg_show") => fold_msg_show(&mut self.last_message, parts),
-                Some("msg_clear") => self.last_message.clear(),
-                _ => {}
-            }
-        }
-    }
-
-    /// Write a request and return its id, without waiting for the answer.
-    fn send(&mut self, method: &str, params: Vec<Value>) -> Result<u64, String> {
-        self.next_id += 1;
-        let id = self.next_id;
-        let msg = Value::Array(vec![
-            Value::from(0u64),
-            Value::from(id),
-            Value::from(method),
-            Value::Array(params),
-        ]);
-        rmpv::encode::write_value(&mut self.stdin, &msg).map_err(|e| e.to_string())?;
-        self.stdin.flush().map_err(|e| e.to_string())?;
-        Ok(id)
-    }
-
-    /// Read frames until `id` is answered or `deadline` passes, absorbing
-    /// redraws and stashing any other request's answer on the way.
-    fn await_response(
-        &mut self,
-        method: &str,
-        id: u64,
-        deadline: std::time::Instant,
-    ) -> Result<Option<Value>, String> {
-        if let Some(done) = self.responses.remove(&id) {
-            return done.map(Some).map_err(|e| format!("{method}: {e}"));
-        }
-        loop {
-            let frame = match self.next_frame_by(deadline)? {
-                Some(frame) => frame,
-                None => return Ok(None),
-            };
-            let arr = match frame {
-                Value::Array(a) => a,
-                other => return Err(format!("msgpack-rpc frame is not an array: {other}")),
-            };
-            match arr.first().and_then(Value::as_u64) {
-                Some(2) => self.absorb_notification(&arr),
-                Some(1) => {
-                    let Some(other_id) = arr.get(1).and_then(Value::as_u64) else {
-                        return Err("msgpack-rpc response with no id".to_string());
-                    };
-                    let err = arr.get(2).cloned().unwrap_or(Value::Nil);
-                    let answer = if err.is_nil() {
-                        Ok(arr.into_iter().nth(3).unwrap_or(Value::Nil))
-                    } else {
-                        Err(err.to_string())
-                    };
-                    if other_id == id {
-                        return answer.map(Some).map_err(|e| format!("{method}: {e}"));
-                    }
-                    self.responses.insert(other_id, answer);
-                }
-                // nvim calling *us*. Nothing we attach asks for this, but an
-                // unanswered request would block nvim forever, so answer nil.
-                Some(0) => {
-                    let their_id = arr.get(1).cloned().unwrap_or(Value::Nil);
-                    let reply =
-                        Value::Array(vec![Value::from(1u64), their_id, Value::Nil, Value::Nil]);
-                    rmpv::encode::write_value(&mut self.stdin, &reply)
-                        .map_err(|e| e.to_string())?;
-                    self.stdin.flush().map_err(|e| e.to_string())?;
-                }
-                _ => return Err("malformed msgpack-rpc frame".to_string()),
-            }
-        }
-    }
-
-    /// Send a request and wait at most `window` for its response. `Ok(None)`
-    /// means the deadline passed.
-    ///
-    /// Abandoning a request is safe: responses carry their id and land in
-    /// `responses` rather than being discarded. That matters because the
-    /// caller *deliberately* abandons one on every mid-command keystroke —
-    /// see [`NvimRpc::type_key`].
-    fn request_bounded(
-        &mut self,
-        method: &str,
-        params: Vec<Value>,
-        window: std::time::Duration,
-    ) -> Result<Option<Value>, String> {
-        let id = self.send(method, params)?;
-        self.await_response(method, id, std::time::Instant::now() + window)
-    }
-
-    fn request(&mut self, method: &str, params: Vec<Value>) -> Result<Value, String> {
-        self.request_bounded(method, params, RPC_STALL_TIMEOUT)?
-            .ok_or_else(|| format!("{method}: no response within the stall timeout"))
-    }
-
-    /// Send a request, and keep answering `hit-enter` / `-- More --` prompts
-    /// until it comes back.
-    ///
-    /// Neovim serves **no** deferred API call while one of those prompts is
-    /// up, so without this a single over-long message turns into a 30-second
-    /// stall and a broken case. That is not hypothetical: with a UI attached,
-    /// the intro screen alone puts nvim there as soon as the buffer is first
-    /// modified, so the fixture install needs it every single time.
-    ///
-    /// Only `r` (hit-enter) and `rm` (more) are answered — never `r?`, the
-    /// `:confirm` query, whose answer is a real editing decision that belongs
-    /// to the case's own keystrokes. Pressing `<CR>` at the two that *are*
-    /// answered changes no buffer, cursor or register: it dismisses output.
-    fn request_pumped(&mut self, method: &str, params: Vec<Value>) -> Result<Value, String> {
-        let id = self.send(method, params)?;
-        let give_up = std::time::Instant::now() + RPC_STALL_TIMEOUT;
-        // Start with a short slice and back off. The common case — the
-        // fixture install, which hits the startup prompt every single time —
-        // is then ~1ms of waiting rather than a fixed quarter-second per case,
-        // which is worth roughly half this suite's wall clock.
-        let mut slice = std::time::Duration::from_millis(1);
-        while std::time::Instant::now() < give_up {
-            let until = std::time::Instant::now() + slice;
-            if let Some(answer) = self.await_response(method, id, until)? {
-                return Ok(answer);
-            }
-            self.dismiss_message_prompt()?;
-            slice = (slice * 2).min(RPC_KEY_BARRIER);
-        }
-        Err(format!("{method}: no response within the stall timeout"))
-    }
-
-    /// If nvim is parked on a message prompt, press `<CR>`. Returns whether it
-    /// did.
-    ///
-    /// `nvim_get_mode` and `nvim_input` are two of the few API calls Neovim
-    /// marks "fast", i.e. served even while it is blocked — which is the only
-    /// reason this is observable and fixable from the client side at all.
-    fn dismiss_message_prompt(&mut self) -> Result<bool, String> {
-        let Some(mode) = self.request_bounded("nvim_get_mode", Vec::new(), RPC_KEY_BARRIER)? else {
-            return Ok(false);
-        };
-        let Value::Map(entries) = mode else {
-            return Ok(false);
-        };
-        let get = |key: &str| {
-            entries
-                .iter()
-                .find(|(k, _)| k.as_str() == Some(key))
-                .map(|(_, v)| v.clone())
-        };
-        let blocking = get("blocking").and_then(|v| v.as_bool()).unwrap_or(false);
-        let mode = get("mode")
-            .and_then(|v| v.as_str().map(str::to_string))
-            .unwrap_or_default();
-        if blocking && (mode == "r" || mode == "rm") {
-            self.request_bounded("nvim_input", vec![Value::from("<CR>")], RPC_KEY_BARRIER)?;
-            return Ok(true);
-        }
-        Ok(false)
-    }
-
-    /// Block until nvim will actually answer an API request, dismissing the
-    /// startup prompt described on [`NvimRpc::spawn`] if one is in the way.
-    fn wait_until_ready(&mut self) -> Result<(), String> {
-        self.request_pumped("nvim_eval", vec![Value::from("1")])?;
-        Ok(())
-    }
-
-    /// Type one key, then wait for nvim to come back to a state where it has
-    /// re-validated the window. Returns that window's top line.
-    ///
-    /// Three choices here are load-bearing and none of them is the obvious one:
-    ///
-    /// * **`nvim_input`, not `nvim_feedkeys`.** `feedkeys(.., "x")` runs
-    ///   nvim's `exec_normal` machinery, which force-`<Esc>`s an incomplete
-    ///   command the moment typeahead drains — so feeding `dw` one key at a
-    ///   time that way would cancel the `d` before its motion ever arrived.
-    ///   `nvim_input` goes through the real input path, where a half-finished
-    ///   command simply waits, exactly as it does for a human. It is also what
-    ///   puts the keys through the **main loop**, whose `normal_check()` runs
-    ///   `update_topline()` / `validate_cursor()` / `update_screen()` between
-    ///   commands. `exec_normal` never returns to that loop, which is the
-    ///   whole reason the old `-l` oracle could not see a chained `<C-d>`
-    ///   correctly.
-    ///
-    /// * **The barrier is a deferred request, not a redraw notification.**
-    ///   `nvim_eval` is served only from a safe point, so its answer is proof
-    ///   that the key was consumed *and* that the redraw on the way back to
-    ///   idle ran; `line('w0')` is then read from the freshly-validated
-    ///   `w_topline`. Waiting on the UI's `flush` event instead looks tempting
-    ///   and is wrong twice over: `remote_ui_flush()` emits nothing when a
-    ///   keystroke changed nothing on screen (so the wait can hang forever),
-    ///   and the flush that *does* arrive is the one `display_showcmd()`
-    ///   emits when the key is read, i.e. **before** the command it starts has
-    ///   run. Both were measured the hard way.
-    ///
-    /// * **The wait is bounded, and timing out is not an error.** nvim cannot
-    ///   serve a deferred request while it is part-way through a Normal-mode
-    ///   command, so every key that leaves a count or an operator pending —
-    ///   the `3` of `3<C-e>`, the `2` of `25jH`, the `d` of `dw` — would
-    ///   otherwise hang the case forever. A timeout here *is* the answer "nvim
-    ///   is waiting for the rest of this command", and a command that has not
-    ///   run yet has no window state to re-validate; the previous key's
-    ///   topline (kept current from the UI's own `win_viewport` events)
-    ///   stands.
-    fn type_key(&mut self, key: &str) -> Result<i64, String> {
-        let mut rest = key;
-        while !rest.is_empty() {
-            let written = self
-                .request("nvim_input", vec![Value::from(rest)])?
-                .as_u64()
-                .ok_or_else(|| "nvim_input did not return a byte count".to_string())?
-                as usize;
-            if written == 0 {
-                return Err(format!("nvim_input refused to consume {rest:?}"));
-            }
-            rest = rest
-                .get(written..)
-                .ok_or_else(|| "nvim_input split a multi-byte key".to_string())?;
-        }
-        if let Some(w0) = self.request_bounded(
-            "nvim_eval",
-            vec![Value::from("line('w0')")],
-            self.key_barrier,
-        )? {
-            self.topline = w0
-                .as_i64()
-                .ok_or_else(|| format!("line('w0') was not an integer: {w0}"))?;
-        }
-        Ok(self.topline)
-    }
-
-    /// Block until the command the probe's keys started has **finished**, so
-    /// that every `msg_show` it emits has been folded into `last_message`
-    /// before a caller reads it.
-    ///
-    /// This fixes the intermittent `:digraphs` truncation where the message
-    /// is read before all chunks have arrived. [`type_key`](NvimRpc::type_key)'s
-    /// barrier cannot stand in for this, by design: it is bounded at
-    /// [`RPC_KEY_BARRIER`] and *timing out is a legitimate answer* there
-    /// ("nvim is part-way through a command"), which is precisely the state a
-    /// key that starts a long listing leaves nvim in. So for the suite's biggest
-    /// message — the ~19KB `:digraphs` table — the last key's barrier expires
-    /// mid-command and the probe reads a half-arrived table unless this method
-    /// waits for completion.
-    ///
-    /// Why one deferred request is enough, with no "has it stopped growing?"
-    /// polling: `nvim_eval` is served only from a safe point, i.e. after the
-    /// command returned to the main loop and the redraw carrying its final
-    /// `msg_show` ran — and frames are *ordered* on nvim's stdout, so by the
-    /// time this request's response is decoded, every notification nvim wrote
-    /// before it has already been read and folded by
-    /// [`await_response`](NvimRpc::await_response).
-    ///
-    /// Timing out is not an error, matching `type_key`'s posture: a case that
-    /// deliberately leaves nvim mid-command has no completed message to wait
-    /// for, and whatever was captured is still the right answer to compare.
-    fn settle_message(&mut self) -> Result<(), String> {
-        self.request_bounded("nvim_eval", vec![Value::from("1")], MESSAGE_SETTLE_TIMEOUT)?;
-        Ok(())
-    }
-}
-
-impl Drop for NvimRpc {
-    fn drop(&mut self) {
-        // Not `:qa!` over RPC: a case can leave nvim mid-command, mid-prompt
-        // or in Insert mode, where that would need its own escaping dance for
-        // no benefit. The process is disposable — and killing it closes the
-        // pipe, which is what retires the reader thread. Killing it rather
-        // than quitting it cleanly is also exactly why every spawn in this
-        // file points `XDG_RUNTIME_DIR` at a private `IsolatedNvimRuntimeDir`
-        // instead of the real one: a killed nvim never removes its own
-        // `nvim.<pid>.0` server socket, so without that redirection this
-        // would leak one into the real `$XDG_RUNTIME_DIR` on every case.
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
+// The oracle transport (`NvimRpc`, the msgpack-RPC client for one
+// `nvim --embed` process) now lives in `tests/common/vim_driver.rs`, shared
+// with `vim_driver::Nvim` — see this module's own doc comment for why an
+// attached-UI RPC session replaced `nvim --headless -l script.lua`.
 
 /// Regression test for the fleet's `/run/user/<uid>` tmpfs filling up with
 /// leaked `nvim.<pid>.0` server sockets: every nvim this file spawns is
@@ -968,10 +427,19 @@ fn oracle_probe(
     }
     lua.push_str("})\n");
     lua.push_str("vim.o.undolevels = 1000\n");
+    // `cursor_col_1` is this harness's 1-based **char** column; Neovim's own
+    // `nvim_win_set_cursor` wants a 0-based **byte** offset. Converting here,
+    // against the fixture's own starting line text, is what lets a case put
+    // a multi-byte character anywhere before the start column — the
+    // `op:mb:*` cases no longer need every character before the cursor to be
+    // single-byte.
+    let start_line = lines
+        .get(cursor_line_1.saturating_sub(1))
+        .copied()
+        .unwrap_or("");
+    let start_byte_col = char_col_to_byte(start_line, cursor_col_1.saturating_sub(1));
     lua.push_str(&format!(
-        "vim.api.nvim_win_set_cursor(0, {{{}, {}}})\n",
-        cursor_line_1,
-        cursor_col_1.saturating_sub(1)
+        "vim.api.nvim_win_set_cursor(0, {{{cursor_line_1}, {start_byte_col}}})\n",
     ));
     nvim.request_pumped(
         "nvim_exec_lua",
@@ -991,12 +459,36 @@ fn oracle_probe(
 
     // Read the verdict out over the same channel, from whatever state the
     // sequence ended in — Insert mode, an unfinished operator, a `:s///c`
-    // confirm prompt.
+    // confirm prompt. `col` stays a raw **byte** offset here — `oracle_probe`
+    // converts it below, once `buf` (needed to find the right line) is in
+    // Rust hands — and `mode` stays Neovim's own short code, resolved below
+    // via `cmdtype` (needed only to disambiguate `"c"` between `:` and
+    // `/`/`?`). `regs` only names registers `getreginfo` reports as
+    // currently holding a value (`next(info) ~= nil`) — an untouched
+    // register answers with an empty table, which this loop skips.
     let dump = "local buf = vim.api.nvim_buf_get_lines(0, 0, -1, false)\n\
                 local pos = vim.api.nvim_win_get_cursor(0)\n\
                 local rows = vim.api.nvim_win_get_height(0)\n\
                 local cols = vim.api.nvim_win_get_width(0)\n\
-                return vim.fn.json_encode({buf = buf, line = pos[1], col = pos[2] + 1, rows = rows, cols = cols})";
+                local reg_names = {'\"', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '-',\n\
+                    'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o',\n\
+                    'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z'}\n\
+                local regs = {}\n\
+                for _, name in ipairs(reg_names) do\n\
+                    local info = vim.fn.getreginfo(name)\n\
+                    if next(info) ~= nil then\n\
+                        regs[name] = {text = vim.fn.getreg(name), type = info.regtype}\n\
+                    end\n\
+                end\n\
+                -- An empty Lua table is indistinguishable from an empty\n\
+                -- array, so `json_encode` renders no registers set as `[]`,\n\
+                -- not `{}` — `vim.empty_dict()` forces the map encoding so\n\
+                -- `regs` always deserializes as a JSON object, never an\n\
+                -- array, on the Rust side.\n\
+                if next(regs) == nil then regs = vim.empty_dict() end\n\
+                return vim.fn.json_encode({buf = buf, line = pos[1], col_byte = pos[2], \
+                rows = rows, cols = cols, mode = vim.api.nvim_get_mode().mode, \
+                cmdtype = vim.fn.getcmdtype(), regs = regs})";
     let json = nvim.request_pumped(
         "nvim_exec_lua",
         vec![Value::from(dump), Value::Array(Vec::new())],
@@ -1004,10 +496,37 @@ fn oracle_probe(
     let json = json
         .as_str()
         .ok_or_else(|| format!("oracle dump was not a string: {json}"))?;
-    let mut parsed: NvimResult =
+    let raw: RawNvimResult =
         serde_json::from_str(json).map_err(|e| format!("oracle dump {json:?}: {e}"))?;
-    parsed.toplines = toplines;
-    Ok(parsed)
+    // The *final* cursor's own line — never the fixture's starting
+    // `lines` — since `keys` may have moved the cursor to a different line
+    // entirely.
+    let end_line = raw
+        .buf
+        .get(raw.line.saturating_sub(1))
+        .map(String::as_str)
+        .unwrap_or("");
+    let col = byte_col_to_char(end_line, raw.col_byte) + 1;
+    let mode = nvim_mode_name(&raw.mode, &raw.cmdtype);
+    let regs = raw
+        .regs
+        .into_iter()
+        .filter_map(|(name, reg)| {
+            name.chars()
+                .next()
+                .map(|c| (c, (reg.text, nvim_reg_type(&reg.ty))))
+        })
+        .collect();
+    Ok(NvimResult {
+        buf: raw.buf,
+        line: raw.line,
+        col,
+        rows: raw.rows,
+        cols: raw.cols,
+        mode,
+        regs,
+        toplines,
+    })
 }
 
 fn run_in_neovim(
@@ -1142,23 +661,10 @@ fn run_in_neovim_message(
 // VimCode runner
 // ---------------------------------------------------------------------------
 
-/// Render each token the way `nvim_input` wants to receive it, one keystroke
-/// per string.
-///
-/// A literal `<` becomes `<lt>`: fed on its own it would otherwise look to
-/// nvim like the start of an unfinished key name and hang the case waiting for
-/// the rest of it. The corpus really does contain bare `<` — `<<` (shift left)
-/// is two of them.
-fn nvim_key_tokens(keys: &str) -> Vec<String> {
-    vim_driver::tokenize_keys(keys)
-        .into_iter()
-        .map(|t| match t {
-            vim_driver::KeyToken::Char('<') => "<lt>".to_string(),
-            vim_driver::KeyToken::Char(c) => c.to_string(),
-            vim_driver::KeyToken::Angle(name) => format!("<{name}>"),
-        })
-        .collect()
-}
+// `nvim_key_tokens` (render each `tokenize_keys` token the way `nvim_input`
+// wants to receive it) now lives in `tests/common/vim_driver.rs`, shared with
+// `vim_driver::Nvim`'s own `feed_keys`.
+use vim_driver::nvim_key_tokens;
 
 fn run_in_vimcode(
     label: &str,
@@ -3890,16 +3396,19 @@ const CASES_OP: &[Case] = &[
     // ─────────────── #1005: first UTF-8 multi-byte conformance slice ───────────────
     //
     // Every case above this point is pure ASCII. These `mb:`-labelled cases are
-    // the corpus's first multi-byte coverage. They are deliberately chosen so
-    // the STARTING cursor column never falls after a multi-byte character on
-    // the same line: the `Case.cursor_col` field is fed to Neovim as a raw BYTE
-    // offset (`nvim_win_set_cursor`) and to VimCode as a raw CHAR offset
-    // (`engine.view_mut().cursor.col`), so any starting column with a
-    // multi-byte character before it lands the two engines on genuinely
-    // different (or, on the Neovim side, invalid mid-byte) positions before a
-    // single key is even pressed. Landing *on* a multi-byte character is
-    // fine; only characters strictly *before* the start column must be
-    // single-byte. The final asserted column is held to the same rule.
+    // the corpus's first multi-byte coverage.
+    //
+    // `Case.cursor_col` is this harness's own 1-based **char** column —
+    // `oracle_probe` converts it to the byte offset `nvim_win_set_cursor`
+    // wants (`char_col_to_byte`, against the fixture's own starting line),
+    // and converts the oracle's final cursor back from a byte offset to a
+    // char column (`byte_col_to_char`, against the line it actually landed
+    // on) before comparing it with `run_in_vimcode`'s already-char-based
+    // column. A case may therefore put a multi-byte character anywhere
+    // before the start column, or land anywhere after one — #1005's original
+    // restriction ("only characters strictly before the start column must be
+    // single-byte") no longer applies; the `op:mb:* after *` cases below are
+    // the ones that would have violated it.
     c("op:mb:x on latin-1 e-acute", &["café bar"], 1, 4, "x"),
     c("op:mb:rX on latin-1 e-acute", &["café"], 1, 4, "rX"),
     c("op:mb:~ on latin-1 e-acute", &["café"], 1, 4, "~"),
@@ -3982,6 +3491,54 @@ const CASES_OP: &[Case] = &[
     c("op:mb:t stops before CJK target", &["ab日cd"], 1, 1, "t日"),
     c("op:mb:0 from mid multi-byte line", &["café bar"], 1, 4, "0"),
     c("op:mb:3| before latin-1 char", &["café"], 1, 1, "3|"),
+    // Cursor lands *after* a multi-byte character this time — the ground
+    // #1005's restriction used to carve out, now reachable because
+    // `oracle_probe` converts the byte↔char boundary itself (see the doc
+    // comment above).
+    c("op:mb:x after latin-1 prefix", &["café bar"], 1, 6, "x"),
+    c("op:mb:dw after cyrillic prefix", &["мир foo"], 1, 5, "dw"),
+    c("op:mb:rX after CJK prefix", &["日本語 end"], 1, 5, "rX"),
+    c("op:mb:x after emoji prefix", &["😀 world"], 1, 3, "x"),
+    // ─────────────── #2252: `j`/`k` use char column, not virtual column ───────────────
+    //
+    // Vim's vertical motions remember the *screen* column (`curswant`,
+    // `:h curswant`/virtcol — double-width CJK and emoji count as 2 cells)
+    // across a `j`/`k` chain, not the char index. `Engine::curswant`
+    // (`src/core/engine/motions.rs`) stores the raw char column instead, so
+    // crossing between a line with a wide character before the landing spot
+    // and one without lands on the wrong char. Confirmed against real
+    // Neovim (`vim.fn.virtcol('.')` before/after `normal! j`/`k` on each
+    // pair of lines below) before adding — these four fail on `Builtin`
+    // today and are listed in `KNOWN_DEVIATIONS` under `#2252` until
+    // `curswant` tracks virtual columns.
+    c(
+        "op:mb:j from CJK prefix to plain line",
+        &["日本語abc", "0123456789"],
+        1,
+        6,
+        "j",
+    ),
+    c(
+        "op:mb:j from emoji prefix to plain line",
+        &["😀😀abc", "0123456789"],
+        1,
+        5,
+        "j",
+    ),
+    c(
+        "op:mb:k from plain line to CJK prefix",
+        &["日本語abcdef", "0123456789"],
+        2,
+        9,
+        "k",
+    ),
+    c(
+        "op:mb:k from plain line to emoji prefix",
+        &["😀😀abcdef", "0123456789"],
+        2,
+        9,
+        "k",
+    ),
 ];
 
 // ─────────────────────────── B. dot repeat ───────────────────────────
@@ -10189,6 +9746,18 @@ const KNOWN_DEVIATIONS: &[&str] = &[
     // sharing Neovim's `exec_normal()` machinery, which force-exits unterminated
     // Insert mode with a synthetic `<Esc>` once typeahead drains. A real interactive
     // session leaves the editor in Insert mode where vimcode puts it.
+    //
+    // #2252: `Engine::curswant` (`src/core/engine/motions.rs`) remembers a
+    // `j`/`k` chain's target as a raw char column. Real Vim remembers the
+    // *virtual* column (`:h curswant`) — double-width CJK/emoji cells count
+    // as 2 — so crossing between a line with a wide character before the
+    // landing spot and one without lands on the wrong char. Fixing
+    // `curswant` to track virtual columns closes this; until then these four
+    // stay listed.
+    "op:mb:j from CJK prefix to plain line",
+    "op:mb:j from emoji prefix to plain line",
+    "op:mb:k from plain line to CJK prefix",
+    "op:mb:k from plain line to emoji prefix",
 ];
 
 // ---------------------------------------------------------------------------
@@ -11783,7 +11352,7 @@ fn run_case(case: &Case) -> Outcome {
         _ => "CUR",
     };
     Outcome::Fail(format!(
-        "{} [{}] keys={:?} start={:?}@({},{})\n  buffer: nvim={:?} vimcode={:?}\n  cursor: nvim=({},{}) vimcode=({},{})\n  nvim line('w0') after each key: {:?}",
+        "{} [{}] keys={:?} start={:?}@({},{})\n  buffer: nvim={:?} vimcode={:?}\n  cursor: nvim=({},{}) vimcode=({},{})\n  nvim mode={:?} regs={:?}\n  nvim line('w0') after each key: {:?}",
         what,
         case.label,
         case.keys,
@@ -11796,6 +11365,13 @@ fn run_case(case: &Case) -> Outcome {
         nvim.col,
         vc_line,
         vc_col,
+        // Not compared against vimcode's own mode/registers — `Case` has no
+        // `expect.mode`/`expect.regs` the way `tests/corpus`'s `Fixture`
+        // does — but is printed for a human diagnosing a failure: a cursor
+        // mismatch that lands mid-Insert or carries a surprising register is
+        // usually diagnosed faster from this than from re-running by hand.
+        nvim.mode,
+        nvim.regs,
         // The post-redraw `w_topline` the oracle saw between
         // keystrokes. A scroll failure is usually readable straight off this
         // trace — which key moved the window, and by how much.
