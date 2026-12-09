@@ -1,0 +1,11 @@
+# Corpus fixtures in tests/corpus/undo.toml that the Builtin driver does not
+# yet match. One label per line; the gate in tests/vim_corpus.rs is
+# bidirectional, so a label that starts passing must be deleted here.
+#
+# A fixture-loading artifact, not a vimcode deviation: Neovim's fixture
+# install (`nvim_buf_set_lines` under `undolevels = -1`) leaves line 1's
+# U-saved original stale at "" (the buffer's pre-existing empty line). A
+# real `:edit`-loaded "abcdef" + `xxxU` restores "abcdef", as vimcode does.
+# Same entries as nvim_conformance's KNOWN_DEVIATIONS.
+undo:U
+undo:UU

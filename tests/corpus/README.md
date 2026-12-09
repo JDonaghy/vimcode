@@ -1,20 +1,41 @@
 # Vim-behaviour corpus: fixture format
 
-This directory will hold the engine-neutral Vim-conformance corpus — one TOML
-file per area (`motions.toml`, `operators.toml`, `visual.toml`, …), each
-holding a list of fixtures. The format is shared with the VS Code-mode corpus
+This directory holds the engine-neutral Vim-conformance corpus — one TOML
+file per area (`op.toml`, `vis.toml`, `word.toml`, …), each holding a list of
+fixtures. The format is shared with the VS Code-mode corpus
 (`JDonaghy/quadraui#3266`), decided 2026-12-08, so both corpora can be driven
 by the same kind of runner and the same mental model of "position".
 
-**Status:** this directory currently defines the format and the Rust side
-that runs it (`tests/common/vim_driver.rs`'s `Fixture`/`Selection`/`Pos`
-types, the `VimDriver` trait, and the `Builtin` driver that runs a fixture
-through vimcode's own `Engine`). No `*.toml` fixture files exist yet, and
-there is no TOML loader or Neovim-RPC-backed `VimDriver` — both are later
-children of #2253/#2120. `tests/nvim_conformance.rs`'s existing oracle suite
-is unaffected: it is Neovim-vs-vimcode comparison testing with its own
-corpus format, and continues to use `Builtin` (via `Builtin::from_engine`)
-only as its key-sending/`setup`-parsing implementation.
+## Where the fixtures come from
+
+The `*.toml` files are **generated — do not edit them by hand**. Each one is
+a `CATEGORIES` entry of `tests/nvim_conformance.rs` (its single-buffer
+`CASES_*` arrays), run through the Neovim-backed `vim_driver::Nvim` driver,
+with Neovim's end state recorded as `expect`. Regenerate after adding or
+changing a case there:
+
+```sh
+VIM_CORPUS_EXPORT=1 cargo test --no-default-features --test nvim_conformance \
+  export_vim_corpus -- --ignored --nocapture
+```
+
+The export is deterministic: re-running it on an unchanged corpus produces
+no diff. Set `VIM_CORPUS_EXPORT` to a directory instead of `1` to write
+somewhere else (e.g. to diff against the committed files). Every exported
+`setup` starts with the option preamble the oracle harness applies to both
+sides (`shiftwidth=4`, `expandtab`, `tabstop=4`, `wrap`), so a fixture alone
+pins it. Registers are not exported (the oracle harness does not compare
+them today), so no generated `expect` carries `regs`.
+
+## Running the corpus
+
+`tests/vim_corpus.rs` loads every `*.toml` here and runs each fixture
+through the `Builtin` driver (vimcode's own `Engine`, no `nvim` needed),
+comparing lines, selections and mode against `expect`. Cases `Builtin` does
+not yet match are listed per area in
+`known_deviations/builtin/<area>.txt`, one label per line (`#` comments).
+The gate is bidirectional: an unlisted failure is a regression, and a listed
+label that starts passing must be deleted from its file.
 
 ## Positions are 0-based char columns
 
@@ -39,17 +60,16 @@ offsets into the line, not char counts. A line with any multi-byte UTF-8
 character (accented Latin, CJK, emoji, …) will disagree between Neovim's
 byte column and this format's char column from that character onward.
 
-Whichever child wires a Neovim-backed `VimDriver` **must** convert: take the
+The Neovim-backed `Nvim` driver converts at its own edge: take the
 line's text up to Neovim's reported byte offset and count the `char`s in
 that prefix (`line[..byte_offset].chars().count()` in Rust terms) to get
 this format's `col`. Converting the other direction (char → byte) for
 sending a position *into* Neovim is the same operation inverted: take the
 first `col` chars of the line and measure their UTF-8 byte length. Getting
 this backwards silently misplaces every selection on any fixture whose line
-contains a multi-byte character — exactly the failure mode `#2253`'s
-acceptance test (a multi-byte line round-tripped through `Builtin`) exists
-to catch on the vimcode side; the nvim-side child needs its own version of
-that same check.
+contains a multi-byte character. `tests/common/vim_driver.rs`'s self-tests
+round-trip multi-byte lines through both `Builtin` and `Nvim` to catch
+exactly that.
 
 ## Fixture shape
 
@@ -113,8 +133,8 @@ head   = { line = 0, col = 6 }  # moved three chars right by `3l`
     to hold.
   - **`effects`** — optional; reserved for side-effect assertions that
     aren't buffer/selection/mode/register state (e.g. a status message, a
-    mark). Not yet given a concrete shape — the child that first needs one
-    defines it there, alongside the runner that reads `expect` at all.
+    mark). Not yet given a concrete shape: `tests/vim_corpus.rs` parses it
+    but asserts nothing about it.
 
 ## The `VimDriver` trait
 
@@ -132,8 +152,8 @@ pub trait VimDriver {
 ```
 
 An engine-neutral way to build a driver from a `Fixture`, feed it keys, and
-read back the state `expect` asserts on. `Builtin` (runs the fixture through
-vimcode's own `Engine`) is the only implementation today. A
-Neovim-RPC-backed implementation — so the same fixtures can run as a real
-oracle comparison, the way `tests/nvim_conformance.rs` already does by hand
-— is a later child.
+read back the state `expect` asserts on. `Builtin` runs the fixture through
+vimcode's own `Engine`; `Nvim` runs it through a real `nvim --embed` (what
+the exporter uses to record `expect`). Both drivers present the same
+80-column, 22-line window, so screen-relative keys mean the same thing on
+either.
