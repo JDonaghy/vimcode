@@ -14,9 +14,9 @@
 //!   edge (`char_col_to_byte`/`byte_col_to_char`), so the same `Fixture` can
 //!   be run against either driver and compared.
 //!
-//! No fixtures are loaded from disk yet — generating `tests/corpus/*.toml`
-//! and the runner that asserts a `Fixture`'s `expect` against either
-//! driver's read-back are not part of this module yet.
+//! `tests/corpus/*.toml` is generated through [`Nvim`] by
+//! `tests/nvim_conformance.rs`'s `export_vim_corpus`, and loaded and
+//! asserted against [`Builtin`] by `tests/vim_corpus.rs`.
 
 use std::collections::HashMap;
 use std::io::{BufReader, Write};
@@ -87,9 +87,8 @@ pub struct Expect {
 /// state, an optional `setup` snippet (the same `vim.o.<name>=<value>` /
 /// `vim.keymap.set(...)` subset [`apply_setup`] parses), the `keys` to
 /// send, and what running them should produce. See
-/// `tests/corpus/README.md` for the full format. No `*.toml` fixture files
-/// exist yet, and nothing reads `expect` — generating fixtures and the
-/// runner that asserts on `expect` are later children.
+/// `tests/corpus/README.md` for the full format; `tests/vim_corpus.rs`
+/// loads `tests/corpus/*.toml` into this shape and asserts on `expect`.
 #[derive(Debug, Clone, Default)]
 pub struct Fixture {
     pub label: String,
@@ -107,8 +106,8 @@ pub struct Fixture {
 // ── Driver trait ─────────────────────────────────────────────────────────
 
 /// An engine-neutral way to run a [`Fixture`] and read back its result.
-/// [`Builtin`] is the only implementation today; a Neovim-RPC-backed one
-/// (so the same fixtures run against a real oracle) is a later child.
+/// Implemented by [`Builtin`] (vimcode's own `Engine`) and [`Nvim`] (a real
+/// `nvim --embed`).
 pub trait VimDriver {
     /// Build the driver's buffer/selection/`setup` state from `fixture`,
     /// without sending `fixture.keys` yet.
@@ -183,7 +182,21 @@ impl VimDriver for Builtin {
             }
             engine.rebuild_user_keymaps();
         }
+        // Mirror the window [`Nvim`] gets from its attached UI: `UI_WIDTH`
+        // columns, and `UI_HEIGHT` minus the status and command lines. A
+        // fixture's screen-relative keys (`H`/`M`/`L`, `<C-d>`, `zt`, `zh`, …)
+        // only mean the same thing on both drivers when the windows agree.
+        engine.set_viewport_lines(UI_HEIGHT as usize - 2);
+        engine.set_viewport_cols(UI_WIDTH as usize);
+        // Neovim computes an indent/marker fold hierarchy as soon as the
+        // buffer loads, with no explicit `zf`.
+        if matches!(engine.settings.foldmethod.as_str(), "indent" | "marker") {
+            engine.apply_foldlevel(engine.settings.foldlevel);
+        }
         apply_selection(&mut engine, &fixture.selections);
+        // `nvim_win_set_cursor` scrolls the window to show the cursor; a raw
+        // engine cursor write does not.
+        engine.ensure_cursor_visible();
         Self { engine }
     }
 
@@ -1550,6 +1563,17 @@ pub fn apply_setup(settings: &mut Settings, setup: &str) -> Result<(), String> {
             // with 'wrap' off — with it on they're documented no-ops (the
             // line soft-wraps to another screen row instead of scrolling).
             "wrap" | "wr" => settings.wrap = parse_lua_bool(name, value)?,
+            "expandtab" | "et" => settings.expand_tab = parse_lua_bool(name, value)?,
+            "shiftwidth" | "sw" => {
+                settings.shift_width = value.parse::<u8>().map_err(|_| {
+                    format!("'shiftwidth' expects an integer 0-255, got {raw_value:?}")
+                })?;
+            }
+            "tabstop" | "ts" => {
+                settings.tabstop = value.parse::<u8>().map_err(|_| {
+                    format!("'tabstop' expects an integer 0-255, got {raw_value:?}")
+                })?;
+            }
             other => {
                 return Err(format!(
                     "no vimcode Settings mapping for option '{other}' (from {stmt:?}) — add one \
