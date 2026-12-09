@@ -1738,4 +1738,42 @@ mod tests {
             );
         }
     }
+
+    /// A register recorded with `q` holds Neovim's internal `\x80`-prefixed
+    /// key codes, which are not valid UTF-8. [`Nvim`]'s state dump must still
+    /// succeed and report that register (as `keytrans` notation) rather than
+    /// failing the whole read-back. Skips when `nvim` is not on `PATH`.
+    #[test]
+    fn nvim_driver_reads_back_a_recorded_macro_register() {
+        if std::process::Command::new("nvim")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("SKIP: nvim is not available on PATH");
+            return;
+        }
+
+        let fixture = Fixture {
+            label: "self-test:nvim-macro-register".to_string(),
+            lines: vec!["a,b".to_string(), "c,d".to_string()],
+            selections: vec![Selection::cursor(Pos::new(0, 0))],
+            keys: "qa0f,xjq".to_string(),
+            setup: String::new(),
+            expect: Expect::default(),
+        };
+        let mut driver = Nvim::from_fixture(&fixture);
+        driver.feed_keys(&fixture.keys);
+
+        assert_eq!(driver.lines(), vec!["ab".to_string(), "c,d".to_string()]);
+        assert_eq!(driver.mode(), "normal");
+        let regs = driver.regs();
+        let (text, _) = regs
+            .get(&'a')
+            .unwrap_or_else(|| panic!("register a missing from the dump: {regs:?}"));
+        assert!(
+            text.starts_with("0f,") && text.ends_with("xj"),
+            "register a should hold the recorded keys, got {text:?}"
+        );
+    }
 }

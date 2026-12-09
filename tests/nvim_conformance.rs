@@ -13153,6 +13153,30 @@ fn oracle_revalidates_the_window_between_keystrokes() {
     );
 }
 
+/// `oracle_probe`'s dump reads every register back, and a register recorded
+/// with `q` holds Neovim's internal `\x80`-prefixed key codes — invalid
+/// UTF-8 that `json_encode` rejects. The probe must still answer (with the
+/// register rendered as `keytrans` notation) rather than reporting the case
+/// as an oracle failure, which a `CI` run treats as a hard regression.
+#[test]
+fn oracle_probe_survives_a_recorded_macro_register() {
+    let Some(()) = oracle_available_for_unit_test() else {
+        return;
+    };
+
+    let probe = oracle_probe(&["a,b", "c,d", "e f", "g,h"], 1, 1, "qa0f,xjq10@a", "")
+        .expect("oracle probe must not fail on a macro register");
+    assert_eq!(probe.buf, vec!["ab", "cd", "e f", "g,h"]);
+    let (text, _) = probe
+        .regs
+        .get(&'a')
+        .unwrap_or_else(|| panic!("register a missing from the dump: {:?}", probe.regs));
+    assert!(
+        text.starts_with("0f,") && text.ends_with("xj"),
+        "register a should hold the recorded keys, got {text:?}"
+    );
+}
+
 /// Shared guard for the unit tests that drive a real oracle: honour the same
 /// version floor and the same explicit opt-out the suite itself does,
 /// rather than inventing a third skip rule.
