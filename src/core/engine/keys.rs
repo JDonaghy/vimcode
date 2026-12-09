@@ -89,10 +89,23 @@ impl Engine {
     /// `curswant` is dropped, so a Visual-Block operator keystroke (`y`, `d`,
     /// `I`, …) still knows which column the block's moving edge is on after
     /// `j`/`k` clamped the cursor onto a shorter line.
+    ///
+    /// `self.curswant` is a **display** column (`:h curswant`), but every
+    /// `visual_block_want` reader (`visual_block_cols` and everything built
+    /// on it) still works in char columns on the cursor's own line — so this
+    /// converts back via `col_for_vcol` before latching, same char-index
+    /// unit `visual_block_want` always had. `CURSWANT_EOL` is a sentinel,
+    /// not a real column, and passes through unconverted.
     fn latch_visual_block_want(&mut self) {
         if self.mode == Mode::VisualBlock {
+            let line = self.view().cursor.line;
             let col = self.view().cursor.col;
-            self.visual_block_want = Some(self.curswant.unwrap_or(col));
+            let want = match self.curswant {
+                Some(CURSWANT_EOL) => CURSWANT_EOL,
+                Some(display_col) => self.col_for_vcol(line, display_col),
+                None => col,
+            };
+            self.visual_block_want = Some(want);
         } else {
             self.visual_block_want = None;
         }
