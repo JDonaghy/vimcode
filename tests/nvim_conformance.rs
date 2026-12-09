@@ -9707,6 +9707,12 @@ const CATEGORIES: &[(&str, &[Case])] = &[
 //
 // Deleting an entry is how a Vim-compat fix proves itself: the runner fails if
 // a listed label starts passing, and fails if an unlisted label fails.
+//
+// `tests/vim_corpus.rs` replays these same cases (exported to
+// `tests/corpus/*.toml` by `export_vim_corpus`) against `Builtin` with its
+// own per-area lists under `tests/corpus/known_deviations/builtin/`. A fix
+// that deletes an entry here deletes the matching line there too, and a new
+// or changed case here is followed by a corpus re-export.
 // ---------------------------------------------------------------------------
 
 const KNOWN_DEVIATIONS: &[&str] = &[
@@ -30045,4 +30051,251 @@ fn g_prefix_slice_tally_is_the_summary_not_the_stale_header() {
         total,
         "the `g`-prefix tally must still add up to its {total} commands"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Corpus exporter — `CATEGORIES` → `tests/corpus/<area>.toml`
+//
+// Runs every single-buffer `CASES_*` case through the `vim_driver::Nvim`
+// driver and writes the oracle's end state as an engine-neutral fixture
+// (`tests/corpus/README.md`), one file per category. `tests/vim_corpus.rs`
+// then replays those fixtures against `Builtin` with no nvim on PATH.
+//
+// Gated twice so a plain `cargo test` never rewrites committed files: the
+// test is `#[ignore]`d, and does nothing unless `VIM_CORPUS_EXPORT` is set.
+//
+// ```sh
+// VIM_CORPUS_EXPORT=1 cargo test --no-default-features --test nvim_conformance \
+//   export_vim_corpus -- --ignored --nocapture
+// ```
+//
+// `VIM_CORPUS_EXPORT=1` writes into `tests/corpus/`; any other value is taken
+// as the output directory (handy for diffing a fresh export against the
+// committed one). Output is deterministic: cases keep their `CASES_*` order
+// and every value is rendered by `corpus_toml` below, never by a map with an
+// unspecified iteration order.
+// ---------------------------------------------------------------------------
+
+const CORPUS_EXPORT_VAR: &str = "VIM_CORPUS_EXPORT";
+
+/// The option preamble `oracle_probe`/`run_in_vimcode` apply to both sides
+/// before a case's own `setup`, written into every exported fixture's
+/// `setup` so the fixture alone pins it — Neovim's own defaults
+/// (`shiftwidth=8`, `noexpandtab`, `tabstop=8`) differ from vimcode's.
+const CORPUS_CALIBRATION: &str =
+    "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true";
+
+/// The corpus file stem for a `CATEGORIES` entry: its leading word
+/// (`"op      operators x motions"` → `"op"`).
+fn corpus_area(category: &str) -> &str {
+    category
+        .split_whitespace()
+        .next()
+        .expect("CATEGORIES entry has an empty name")
+}
+
+/// `case` as a fixture with no `expect` yet: 1-based harness cursor →
+/// 0-based char `Pos`, calibration preamble prepended to `setup`.
+fn case_fixture(case: &Case) -> vim_driver::Fixture {
+    let start = vim_driver::Pos::new(
+        case.cursor_line.saturating_sub(1),
+        case.cursor_col.saturating_sub(1),
+    );
+    let setup = if case.setup.trim().is_empty() {
+        CORPUS_CALIBRATION.to_string()
+    } else {
+        format!(
+            "{CORPUS_CALIBRATION}\n{}",
+            case.setup.trim_end_matches('\n')
+        )
+    };
+    vim_driver::Fixture {
+        label: case.label.to_string(),
+        lines: case.lines.iter().map(|l| l.to_string()).collect(),
+        selections: vec![vim_driver::Selection::cursor(start)],
+        keys: case.keys.to_string(),
+        setup,
+        expect: vim_driver::Expect::default(),
+    }
+}
+
+/// Run `case` through the `Nvim` driver and record its end state as the
+/// fixture's `expect`. Registers are not recorded: today's oracle harness
+/// compares buffer and cursor only, and an `expect.regs` entry would be a
+/// new assertion rather than an export of an existing one.
+fn export_case(case: &Case) -> vim_driver::Fixture {
+    let mut fixture = case_fixture(case);
+    let driver = vim_driver::Nvim::run(&fixture);
+    fixture.expect = vim_driver::Expect {
+        lines: driver.lines(),
+        selections: driver.selections(),
+        mode: driver.mode(),
+        regs: None,
+        effects: None,
+    };
+    fixture
+}
+
+/// A TOML basic string literal: `\\`, `\"`, the short escapes, and every
+/// other control character (which TOML forbids raw) as `\uXXXX`.
+fn toml_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                out.push_str(&format!("\\u{:04X}", c as u32))
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn toml_str_array(items: &[String]) -> String {
+    let parts: Vec<String> = items.iter().map(|s| toml_str(s)).collect();
+    format!("[{}]", parts.join(", "))
+}
+
+fn toml_pos(p: vim_driver::Pos) -> String {
+    format!("{{ line = {}, col = {} }}", p.line, p.col)
+}
+
+fn toml_selections(out: &mut String, table: &str, selections: &[vim_driver::Selection]) {
+    for sel in selections {
+        out.push_str(&format!("\n[[{table}]]\n"));
+        out.push_str(&format!("anchor = {}\n", toml_pos(sel.anchor)));
+        out.push_str(&format!("head = {}\n", toml_pos(sel.head)));
+    }
+}
+
+/// Render one category's fixtures in the `tests/corpus/README.md` format.
+fn corpus_toml(category: &str, fixtures: &[vim_driver::Fixture]) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "# Vim-behaviour corpus: {}\n\
+         # Generated from tests/nvim_conformance.rs's CATEGORIES by `export_vim_corpus`\n\
+         # against Neovim — do not edit by hand. Format: tests/corpus/README.md.\n",
+        category.split_whitespace().collect::<Vec<_>>().join(" ")
+    ));
+    for f in fixtures {
+        out.push_str("\n[[case]]\n");
+        out.push_str(&format!("label = {}\n", toml_str(&f.label)));
+        out.push_str(&format!("lines = {}\n", toml_str_array(&f.lines)));
+        out.push_str(&format!("keys = {}\n", toml_str(&f.keys)));
+        out.push_str(&format!("setup = {}\n", toml_str(&f.setup)));
+        toml_selections(&mut out, "case.selections", &f.selections);
+        out.push_str("\n[case.expect]\n");
+        out.push_str(&format!("lines = {}\n", toml_str_array(&f.expect.lines)));
+        out.push_str(&format!("mode = {}\n", toml_str(&f.expect.mode)));
+        toml_selections(&mut out, "case.expect.selections", &f.expect.selections);
+    }
+    out
+}
+
+#[test]
+fn corpus_toml_escapes_quotes_backslashes_and_control_chars() {
+    assert_eq!(toml_str(r#"a"b\c"#), r#""a\"b\\c""#);
+    assert_eq!(toml_str("x\ty\nz"), r#""x\ty\nz""#);
+    assert_eq!(toml_str("\u{1b}\u{7f}"), r#""\u001B\u007F""#);
+    assert_eq!(toml_str("日本語"), "\"日本語\"");
+}
+
+#[test]
+fn every_category_has_a_unique_corpus_area() {
+    let mut seen = std::collections::HashSet::new();
+    for (name, _) in CATEGORIES {
+        let area = corpus_area(name);
+        assert!(
+            area.chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'),
+            "corpus area {area:?} (from {name:?}) is not a plain file stem"
+        );
+        assert!(seen.insert(area), "corpus area {area:?} is used twice");
+    }
+}
+
+#[test]
+fn case_fixture_converts_to_zero_based_char_columns_and_pins_calibration() {
+    let case = cs(
+        "self-test:fixture",
+        &["café end"],
+        1,
+        6,
+        "x",
+        "vim.o.startofline=false",
+    );
+    let f = case_fixture(&case);
+    assert_eq!(
+        f.selections,
+        vec![vim_driver::Selection::cursor(vim_driver::Pos::new(0, 5))]
+    );
+    assert_eq!(
+        f.setup,
+        format!("{CORPUS_CALIBRATION}\nvim.o.startofline=false")
+    );
+    let plain = case_fixture(&c("self-test:plain", &["a"], 1, 1, "x"));
+    assert_eq!(plain.setup, CORPUS_CALIBRATION);
+}
+
+#[test]
+#[ignore = "writes tests/corpus/*.toml from a live nvim; run with VIM_CORPUS_EXPORT set"]
+fn export_vim_corpus() {
+    let Some(target) = std::env::var_os(CORPUS_EXPORT_VAR) else {
+        eprintln!("SKIP: set {CORPUS_EXPORT_VAR}=1 (or an output directory) to export");
+        return;
+    };
+    let out_dir = if target == "1" {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus")
+    } else {
+        PathBuf::from(target)
+    };
+    std::fs::create_dir_all(&out_dir).expect("create corpus output dir");
+
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 16);
+    for (name, cases) in CATEGORIES {
+        let chunk = cases.len().div_ceil(workers).max(1);
+        let results: Vec<Result<vim_driver::Fixture, &str>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = cases
+                .chunks(chunk)
+                .map(|slice| {
+                    scope.spawn(move || {
+                        slice
+                            .iter()
+                            .map(|case| {
+                                std::panic::catch_unwind(|| export_case(case))
+                                    .map_err(|_| case.label)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().expect("export worker panicked"))
+                .collect()
+        });
+        let broke: Vec<&str> = results
+            .iter()
+            .filter_map(|r| r.as_ref().err().copied())
+            .collect();
+        assert!(
+            broke.is_empty(),
+            "{name}: the Nvim driver failed on {broke:?} — nothing written for this area"
+        );
+        let fixtures: Vec<vim_driver::Fixture> = results.into_iter().map(Result::unwrap).collect();
+        let path = out_dir.join(format!("{}.toml", corpus_area(name)));
+        std::fs::write(&path, corpus_toml(name, &fixtures))
+            .unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
+        eprintln!("wrote {} ({} cases)", path.display(), fixtures.len());
+    }
 }
