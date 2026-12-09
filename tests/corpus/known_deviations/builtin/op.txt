@@ -1,12 +1,3 @@
 # Corpus fixtures in tests/corpus/op.toml that the Builtin driver does not
 # yet match. One label per line; the gate in tests/vim_corpus.rs is
 # bidirectional, so a label that starts passing must be deleted here.
-#
-# `Engine::curswant` remembers a j/k chain's target as a raw char column;
-# Vim remembers the virtual column, where double-width CJK/emoji cells count
-# as 2.
-# TODO(#2252): delete these four once `curswant` tracks virtual columns.
-op:mb:j from CJK prefix to plain line
-op:mb:j from emoji prefix to plain line
-op:mb:k from plain line to CJK prefix
-op:mb:k from plain line to emoji prefix
