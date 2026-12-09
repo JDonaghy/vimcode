@@ -1197,7 +1197,13 @@ impl Nvim {
             for _, name in ipairs(reg_names) do\n\
                 local info = vim.fn.getreginfo(name)\n\
                 if next(info) ~= nil then\n\
-                    regs[name] = {text = vim.fn.getreg(name), type = info.regtype}\n\
+                    local text = vim.fn.getreg(name)\n\
+                    -- A recorded macro holds Neovim's internal key codes\n\
+                    -- (`\\x80`-prefixed), which `json_encode` rejects as\n\
+                    -- invalid UTF-8; `keytrans` renders them as `<...>`\n\
+                    -- notation instead.\n\
+                    if not pcall(vim.fn.json_encode, text) then text = vim.fn.keytrans(text) end\n\
+                    regs[name] = {text = text, type = info.regtype}\n\
                 end\n\
             end\n\
             if next(regs) == nil then regs = vim.empty_dict() end\n\
