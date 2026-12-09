@@ -7299,6 +7299,20 @@ impl Engine {
         content_len - 1
     }
 
+    /// Like [`Engine::col_for_vcol`], but NOT clamped to the line's last
+    /// character: a `target_vcol` past the line's display width maps to
+    /// `content_len + (target_vcol - display_width)`, one virtual char per
+    /// screen column. Visual-Block needs this so a block's wanted edge
+    /// survives the cursor being clamped onto a shorter line.
+    pub(crate) fn col_for_vcol_unclamped(&self, line: usize, target_vcol: usize) -> usize {
+        let content_len = self.line_content_len(line);
+        let (width, _) = self.char_vcol_span(line, content_len);
+        if target_vcol >= width {
+            return content_len + (target_vcol - width);
+        }
+        self.col_for_vcol(line, target_vcol)
+    }
+
     /// A line's length in characters, excluding the trailing `\n` if any —
     /// the "content" length several indent helpers above need instead of
     /// the raw `line_len_chars` (which counts the newline).

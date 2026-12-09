@@ -93,8 +93,9 @@ impl Engine {
     /// `self.curswant` is a **display** column (`:h curswant`), but every
     /// `visual_block_want` reader (`visual_block_cols` and everything built
     /// on it) still works in char columns on the cursor's own line — so this
-    /// converts back via `col_for_vcol` before latching, same char-index
-    /// unit `visual_block_want` always had. `CURSWANT_EOL` is a sentinel,
+    /// converts back via `col_for_vcol_unclamped` before latching (unclamped,
+    /// so a wanted column past a short line's end survives). `CURSWANT_EOL`
+    /// is a sentinel,
     /// not a real column, and passes through unconverted.
     fn latch_visual_block_want(&mut self) {
         if self.mode == Mode::VisualBlock {
@@ -102,7 +103,7 @@ impl Engine {
             let col = self.view().cursor.col;
             let want = match self.curswant {
                 Some(CURSWANT_EOL) => CURSWANT_EOL,
-                Some(display_col) => self.col_for_vcol(line, display_col),
+                Some(display_col) => self.col_for_vcol_unclamped(line, display_col),
                 None => col,
             };
             self.visual_block_want = Some(want);
