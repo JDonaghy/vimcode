@@ -430,9 +430,8 @@ fn oracle_probe(
     // `cursor_col_1` is this harness's 1-based **char** column; Neovim's own
     // `nvim_win_set_cursor` wants a 0-based **byte** offset. Converting here,
     // against the fixture's own starting line text, is what lets a case put
-    // a multi-byte character anywhere before the start column — the
-    // `op:mb:*` cases no longer need every character before the cursor to be
-    // single-byte.
+    // a multi-byte character anywhere before the start column, including
+    // in the `op:mb:*` cases.
     let start_line = lines
         .get(cursor_line_1.saturating_sub(1))
         .copied()
@@ -3405,10 +3404,8 @@ const CASES_OP: &[Case] = &[
     // char column (`byte_col_to_char`, against the line it actually landed
     // on) before comparing it with `run_in_vimcode`'s already-char-based
     // column. A case may therefore put a multi-byte character anywhere
-    // before the start column, or land anywhere after one — #1005's original
-    // restriction ("only characters strictly before the start column must be
-    // single-byte") no longer applies; the `op:mb:* after *` cases below are
-    // the ones that would have violated it.
+    // before the start column, or land anywhere after one; the
+    // `op:mb:* after *` cases below exercise exactly that.
     c("op:mb:x on latin-1 e-acute", &["café bar"], 1, 4, "x"),
     c("op:mb:rX on latin-1 e-acute", &["café"], 1, 4, "rX"),
     c("op:mb:~ on latin-1 e-acute", &["café"], 1, 4, "~"),
@@ -3491,15 +3488,14 @@ const CASES_OP: &[Case] = &[
     c("op:mb:t stops before CJK target", &["ab日cd"], 1, 1, "t日"),
     c("op:mb:0 from mid multi-byte line", &["café bar"], 1, 4, "0"),
     c("op:mb:3| before latin-1 char", &["café"], 1, 1, "3|"),
-    // Cursor lands *after* a multi-byte character this time — the ground
-    // #1005's restriction used to carve out, now reachable because
-    // `oracle_probe` converts the byte↔char boundary itself (see the doc
-    // comment above).
+    // Cursor lands *after* a multi-byte character this time, which works
+    // because `oracle_probe` converts the byte↔char boundary itself (see the
+    // doc comment above).
     c("op:mb:x after latin-1 prefix", &["café bar"], 1, 6, "x"),
     c("op:mb:dw after cyrillic prefix", &["мир foo"], 1, 5, "dw"),
     c("op:mb:rX after CJK prefix", &["日本語 end"], 1, 5, "rX"),
     c("op:mb:x after emoji prefix", &["😀 world"], 1, 3, "x"),
-    // ─────────────── #2252: `j`/`k` use char column, not virtual column ───────────────
+    // ─────────────── `j`/`k` use char column, not virtual column ───────────────
     //
     // Vim's vertical motions remember the *screen* column (`curswant`,
     // `:h curswant`/virtcol — double-width CJK and emoji count as 2 cells)
@@ -3509,8 +3505,9 @@ const CASES_OP: &[Case] = &[
     // and one without lands on the wrong char. Confirmed against real
     // Neovim (`vim.fn.virtcol('.')` before/after `normal! j`/`k` on each
     // pair of lines below) before adding — these four fail on `Builtin`
-    // today and are listed in `KNOWN_DEVIATIONS` under `#2252` until
-    // `curswant` tracks virtual columns.
+    // today and are listed in `KNOWN_DEVIATIONS` until `curswant` tracks
+    // virtual columns.
+    // TODO(#2252): drop these from `KNOWN_DEVIATIONS` once `curswant` is fixed.
     c(
         "op:mb:j from CJK prefix to plain line",
         &["日本語abc", "0123456789"],
@@ -9747,7 +9744,8 @@ const KNOWN_DEVIATIONS: &[&str] = &[
     // Insert mode with a synthetic `<Esc>` once typeahead drains. A real interactive
     // session leaves the editor in Insert mode where vimcode puts it.
     //
-    // #2252: `Engine::curswant` (`src/core/engine/motions.rs`) remembers a
+    // TODO(#2252): remove these four once `curswant` tracks virtual columns.
+    // `Engine::curswant` (`src/core/engine/motions.rs`) remembers a
     // `j`/`k` chain's target as a raw char column. Real Vim remembers the
     // *virtual* column (`:h curswant`) — double-width CJK/emoji cells count
     // as 2 — so crossing between a line with a wide character before the
