@@ -128,16 +128,15 @@ mod test_curswant_display_column {
     #[test]
     fn j_from_cjk_lands_on_same_display_column_in_ascii_line() {
         let mut engine = Engine::new();
-        engine
-            .buffer_mut()
-            .insert(0, "日本語テキスト\nabcdefghij");
+        engine.buffer_mut().insert(0, "日本語テキスト\nabcdefghij");
         // Column 3 (char index) is on `テ` — display column 6 (日/本/語 are
         // each 2 cells wide).
         engine.view_mut().cursor.col = 3;
         press_char(&mut engine, 'j');
         assert_eq!(engine.view().cursor.line, 1);
         assert_eq!(
-            engine.view().cursor.col, 6,
+            engine.view().cursor.col,
+            6,
             "`j` off a CJK line must land on the display column (6, `g`), \
              not the char column (3, `d`)"
         );
@@ -146,15 +145,14 @@ mod test_curswant_display_column {
     #[test]
     fn j_from_ascii_lands_on_same_display_column_in_cjk_line() {
         let mut engine = Engine::new();
-        engine
-            .buffer_mut()
-            .insert(0, "abcdefghij\n日本語テキスト");
+        engine.buffer_mut().insert(0, "abcdefghij\n日本語テキスト");
         // Column 5 (char index, on `f`) is also display column 5.
         engine.view_mut().cursor.col = 5;
         press_char(&mut engine, 'j');
         assert_eq!(engine.view().cursor.line, 1);
         assert_eq!(
-            engine.view().cursor.col, 2,
+            engine.view().cursor.col,
+            2,
             "`j` onto a CJK line must land on the char whose display span \
              contains column 5 (`語`, char index 2), not char index 5"
         );
@@ -171,7 +169,8 @@ mod test_curswant_display_column {
         press_char(&mut engine, 'j');
         assert_eq!(engine.view().cursor.line, 1);
         assert_eq!(
-            engine.view().cursor.col, 8,
+            engine.view().cursor.col,
+            8,
             "`j` off a tab-indented line must land on the tab's expanded \
              display column (8), not its char column (1)"
         );
@@ -187,7 +186,8 @@ mod test_curswant_display_column {
         press_char(&mut engine, 'j');
         assert_eq!(engine.view().cursor.line, 1);
         assert_eq!(
-            engine.view().cursor.col, 4,
+            engine.view().cursor.col,
+            4,
             "with the default 'tabstop'=4 the tab only fills columns 0-3, \
              so `x` is at display column 4"
         );
@@ -203,7 +203,8 @@ mod test_curswant_display_column {
         press_char(&mut engine, 'j');
         assert_eq!(engine.view().cursor.line, 1);
         assert_eq!(
-            engine.view().cursor.col, 4,
+            engine.view().cursor.col,
+            4,
             "`j` off a line with wide emoji must land on display column 4 \
              (`e`), not char column 2 (`c`)"
         );
@@ -212,15 +213,14 @@ mod test_curswant_display_column {
     #[test]
     fn k_is_the_same_code_path_as_j() {
         let mut engine = Engine::new();
-        engine
-            .buffer_mut()
-            .insert(0, "abcdefghij\n日本語テキスト");
+        engine.buffer_mut().insert(0, "abcdefghij\n日本語テキスト");
         engine.view_mut().cursor.line = 1;
         engine.view_mut().cursor.col = 2; // on `語`, display column 4
         press_char(&mut engine, 'k');
         assert_eq!(engine.view().cursor.line, 0);
         assert_eq!(
-            engine.view().cursor.col, 4,
+            engine.view().cursor.col,
+            4,
             "`k` must use the same display-column curswant as `j`"
         );
     }
@@ -228,18 +228,46 @@ mod test_curswant_display_column {
     #[test]
     fn jk_round_trip_restores_the_original_column_through_a_cjk_line() {
         let mut engine = Engine::new();
-        engine.buffer_mut().insert(
-            0,
-            "abcdefghij\n日本語テキスト\nabcdefghij",
-        );
+        engine
+            .buffer_mut()
+            .insert(0, "abcdefghij\n日本語テキスト\nabcdefghij");
         engine.view_mut().cursor.col = 5; // `f`
         press_char(&mut engine, 'j');
         press_char(&mut engine, 'j');
         assert_eq!(engine.view().cursor.line, 2);
         assert_eq!(
-            engine.view().cursor.col, 5,
+            engine.view().cursor.col,
+            5,
             "a `jj` chain through a CJK line must restore the original \
              display column once back on an ASCII line"
+        );
+    }
+
+    /// `$` still sticks to end-of-line through `j`/`k` (the `CURSWANT_EOL`
+    /// sentinel) after `curswant` became a display column rather than a
+    /// char index.
+    #[test]
+    fn dollar_then_j_still_sticks_to_end_of_line_through_a_cjk_line() {
+        let mut engine = Engine::new();
+        engine
+            .buffer_mut()
+            .insert(0, "abcdefghij\n日本語テ\nabcdefghij");
+        press_char(&mut engine, '$');
+        assert_eq!(engine.view().cursor.col, 9);
+        press_char(&mut engine, 'j');
+        assert_eq!(engine.view().cursor.line, 1);
+        assert_eq!(
+            engine.view().cursor.col,
+            3,
+            "`$j` must land on the CJK line's last char (index 3), not \
+             whatever char-index 9 would clamp to"
+        );
+        press_char(&mut engine, 'j');
+        assert_eq!(engine.view().cursor.line, 2);
+        assert_eq!(
+            engine.view().cursor.col,
+            9,
+            "`$jj` must still be stuck to end-of-line back on the ASCII line"
         );
     }
 }

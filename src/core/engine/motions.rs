@@ -3560,28 +3560,41 @@ impl Engine {
         true
     }
 
-    /// The column a vertical motion should aim for: the remembered
-    /// `curswant` if one is set, otherwise the cursor's actual current
-    /// column (captured now, before this motion moves the line, so a chain
-    /// of `j`/`k` keeps returning to the column the chain *started* at
-    /// rather than whatever a shorter intervening line clamped it to).
+    /// The **display** column a vertical motion should aim for: the
+    /// remembered `curswant` if one is set, otherwise the display column the
+    /// cursor's actual current (char) column occupies on screen (captured
+    /// now, before this motion moves the line, so a chain of `j`/`k` keeps
+    /// returning to the column the chain *started* at rather than whatever a
+    /// shorter intervening line clamped it to).
+    ///
+    /// Vim's own `curswant` is a screen column, not a char index: a tab
+    /// expands to the next `'tabstop'`, and a CJK/emoji character claims two
+    /// cells. Measuring it in char-index terms is what made `j`/`k` land on
+    /// the wrong column whenever the line moved from or to had a tab or a
+    /// wide character before the cursor.
     pub(crate) fn curswant(&mut self) -> usize {
-        let want = self.curswant.unwrap_or(self.view().cursor.col);
+        let want = self.curswant.unwrap_or_else(|| {
+            let line = self.view().cursor.line;
+            let col = self.view().cursor.col;
+            self.char_vcol_span(line, col).0
+        });
         self.curswant = Some(want);
         want
     }
 
-    /// Land the cursor on `want` (a column, or `CURSWANT_EOL` for "end of
-    /// line"), clamped to the current line's length. Does NOT touch
-    /// `self.curswant` itself — the whole point is that the desired column
-    /// survives being clamped so a later vertical motion can return to it.
+    /// Land the cursor on `want` (a **display** column, or `CURSWANT_EOL`
+    /// for "end of line"), converted to the char column on the current line
+    /// whose on-screen cell span contains it — clamped to the line's last
+    /// character when `want` falls past the end. Does NOT touch
+    /// `self.curswant` itself — the whole point is that the desired display
+    /// column survives being clamped so a later vertical motion can return
+    /// to it.
     pub(crate) fn apply_curswant(&mut self, want: usize) {
         let line = self.view().cursor.line;
-        let max_col = self.get_max_cursor_col(line);
         let col = if want == CURSWANT_EOL {
-            max_col
+            self.get_max_cursor_col(line)
         } else {
-            want.min(max_col)
+            self.col_for_vcol(line, want)
         };
         self.view_mut().cursor.col = col;
     }
@@ -3624,7 +3637,9 @@ impl Engine {
         self.view_mut().cursor.line = line;
         if self.settings.startofline {
             self.move_cursor_to_first_non_blank(line);
-            self.curswant = Some(self.view().cursor.col);
+            let landed_line = self.view().cursor.line;
+            let col = self.view().cursor.col;
+            self.curswant = Some(self.char_vcol_span(landed_line, col).0);
         } else {
             let want = self.curswant();
             self.apply_curswant(want);
@@ -7218,39 +7233,54 @@ impl Engine {
     // Indent / Dedent (>> / <<)
     // =======================================================================
 
+    /// The display width of character `ch`, at virtual column `vcol` on a
+    /// line whose tabs expand to `ts`-wide stops: a tab widens to the next
+    /// tabstop, and everything else is [`quadraui::text_util::char_cell_width`]
+    /// (1 for ordinary characters, 2 for CJK/emoji, 0 for zero-width/
+    /// combining marks — the same table terminal rendering uses).
+    fn char_vcol_width(ch: char, vcol: usize, ts: usize) -> usize {
+        if ch == '\t' {
+            ts - (vcol % ts)
+        } else {
+            quadraui::text_util::char_cell_width(ch) as usize
+        }
+    }
+
     /// The virtual-column span `[start, end]` (0-indexed, `end` inclusive)
-    /// that the character at `col` on `line` occupies on screen, honoring
-    /// `'tabstop'` — a tab widens to the next tabstop, everything else is
-    /// exactly one column wide. `col` at or past the line's content lands on
-    /// an empty zero-width span at the line's total display width, which is
-    /// what "cursor past the last char" needs when there's no character to
+    /// that the character at `col` on `line` occupies on screen — see
+    /// [`Engine::char_vcol_width`] for how each character's width is
+    /// measured. `col` at or past the line's content lands on an empty
+    /// zero-width span at the line's total display width, which is what
+    /// "cursor past the last char" needs when there's no character to
     /// measure. Mirrors Vim's `virtcol()` (`:h virtcol()`: "for a TAB the
-    /// last column is used"), which `>>`/`<<` need so `col_for_vcol` can put
-    /// the cursor back on the same screen column after the indent's tab/
-    /// space makeup changes shape underneath it.
-    fn char_vcol_span(&self, line: usize, col: usize) -> (usize, usize) {
+    /// last column is used"), which `>>`/`<<` (via `col_for_vcol`) and
+    /// vertical-motion `curswant` (`:h curswant`) both need to put the
+    /// cursor back on the same screen column after the line underneath it
+    /// changes shape, or after landing on a different line.
+    pub(crate) fn char_vcol_span(&self, line: usize, col: usize) -> (usize, usize) {
         let ts = (self.settings.tabstop as usize).max(1);
         let line_start = self.buffer().line_to_char(line);
         let content_len = self.line_content_len(line);
         let mut vcol = 0usize;
         for i in 0..col.min(content_len) {
             let ch = self.buffer().content.char(line_start + i);
-            vcol += if ch == '\t' { ts - (vcol % ts) } else { 1 };
+            vcol += Self::char_vcol_width(ch, vcol, ts);
         }
         if col >= content_len {
             return (vcol, vcol);
         }
         let ch = self.buffer().content.char(line_start + col);
-        let width = if ch == '\t' { ts - (vcol % ts) } else { 1 };
-        (vcol, vcol + width - 1)
+        let width = Self::char_vcol_width(ch, vcol, ts);
+        (vcol, vcol + width.saturating_sub(1))
     }
 
     /// Inverse of [`Engine::char_vcol_span`]: the character column on `line`
     /// whose span contains `target_vcol`, clamped to the line's last
     /// character when `target_vcol` falls past the end — Vim's
     /// `coladvance()` behavior, and what actually lands the cursor after a
-    /// `>>`/`<<` shift (see `char_vcol_span`'s doc comment for why).
-    fn col_for_vcol(&self, line: usize, target_vcol: usize) -> usize {
+    /// `>>`/`<<` shift or a vertical motion (see `char_vcol_span`'s doc
+    /// comment for why).
+    pub(crate) fn col_for_vcol(&self, line: usize, target_vcol: usize) -> usize {
         let ts = (self.settings.tabstop as usize).max(1);
         let line_start = self.buffer().line_to_char(line);
         let content_len = self.line_content_len(line);
@@ -7260,7 +7290,7 @@ impl Engine {
         let mut vcol = 0usize;
         for i in 0..content_len {
             let ch = self.buffer().content.char(line_start + i);
-            let width = if ch == '\t' { ts - (vcol % ts) } else { 1 };
+            let width = Self::char_vcol_width(ch, vcol, ts);
             if target_vcol < vcol + width {
                 return i;
             }
@@ -7605,7 +7635,9 @@ impl Engine {
     pub(crate) fn land_line_jump_cursor(&mut self, line: usize) {
         if self.settings.startofline {
             self.move_cursor_to_first_non_blank(line);
-            self.curswant = Some(self.view().cursor.col);
+            let landed_line = self.view().cursor.line;
+            let col = self.view().cursor.col;
+            self.curswant = Some(self.char_vcol_span(landed_line, col).0);
         } else {
             let want = self.curswant();
             self.view_mut().cursor.line = line;

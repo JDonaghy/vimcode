@@ -3069,12 +3069,15 @@ pub struct Engine {
     pub command_from_visual: Option<Mode>,
 
     // --- Cursor column memory (curswant) ---
-    /// Vim's `curswant`: the column that Normal-mode vertical motions
-    /// (`j`/`k`, and the scroll commands below) try to return to after being
-    /// clamped onto a shorter intervening line. `None` means "not tracked
-    /// yet — derive it from the actual cursor column the first time a
-    /// vertical motion needs it". `Some(CURSWANT_EOL)` means "always the end
-    /// of the line", set by `$` (mirrors `visual_dollar` above, but for
+    /// Vim's `curswant`: the **display** column that Normal-mode vertical
+    /// motions (`j`/`k`, and the scroll commands below) try to return to
+    /// after being clamped onto a shorter intervening line — a tab expands
+    /// to the next `'tabstop'` and a CJK/emoji character claims two cells,
+    /// same as on-screen rendering (`char_vcol_span`/`col_for_vcol` in
+    /// `src/core/engine/motions.rs` convert to/from it). `None` means "not
+    /// tracked yet — derive it from the actual cursor column the first time
+    /// a vertical motion needs it". `Some(CURSWANT_EOL)` means "always the
+    /// end of the line", set by `$` (mirrors `visual_dollar` above, but for
     /// Normal mode).
     ///
     /// `gj`/`gk` do NOT participate: they dispatch to
@@ -3088,8 +3091,12 @@ pub struct Engine {
     /// the single choke point that decides.
     pub(crate) curswant: Option<usize>,
 
-    /// The column a Visual-Block selection's moving edge *wants*, latched at
-    /// the start of every keystroke while Visual-Block is active.
+    /// The **char** column a Visual-Block selection's moving edge *wants*,
+    /// latched at the start of every keystroke while Visual-Block is
+    /// active — `latch_visual_block_want` converts `curswant`'s display
+    /// column back to a char column on the cursor's own line before storing
+    /// it here, since `visual_block_cols` and everything built on it still
+    /// work in char columns.
     ///
     /// `<C-v>jj` down onto a shorter line clamps `cursor.col`, but Vim keeps
     /// the block anchored on the wanted column — `<C-v>jjy` on
