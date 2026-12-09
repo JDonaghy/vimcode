@@ -3,8 +3,9 @@
 //!
 //! The fixtures are Neovim's recorded end states, exported from
 //! `tests/nvim_conformance.rs`'s `CATEGORIES` by its `export_vim_corpus`
-//! test (see that section's doc comment for the command). Format:
-//! `tests/corpus/README.md`.
+//! test (see that section's doc comment for the command) — except
+//! `nvim.toml`, which is hand-authored (rows mined from Neovim's own test
+//! suite). Format: `tests/corpus/README.md`.
 //!
 //! ## Known deviations — per driver, per area
 //!

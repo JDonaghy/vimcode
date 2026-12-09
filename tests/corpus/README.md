@@ -8,7 +8,8 @@ by the same kind of runner and the same mental model of "position".
 
 ## Where the fixtures come from
 
-The `*.toml` files are **generated — do not edit them by hand**. Each one is
+Except for `nvim.toml` (below), the `*.toml` files are **generated — do
+not edit them by hand**. Each one is
 a `CATEGORIES` entry of `tests/nvim_conformance.rs` (its single-buffer
 `CASES_*` arrays), run through the Neovim-backed `vim_driver::Nvim` driver,
 with Neovim's end state recorded as `expect`. Regenerate after adding or
@@ -26,6 +27,16 @@ somewhere else (e.g. to diff against the committed files). Every exported
 sides (`shiftwidth=4`, `expandtab`, `tabstop=4`, `wrap`), so a fixture alone
 pins it. Registers are not exported (the oracle harness does not compare
 them today), so no generated `expect` carries `regs`.
+
+### The one hand-authored file: `nvim.toml`
+
+`nvim.toml` is the exception: it is **not** exported, and is edited by
+hand. It holds the single-buffer "keys → buffer + cursor" rows mined from
+Neovim's own test suite (`test_normal.vim`, `test_textobjects.vim`, …),
+each with an expectation checked against Neovim. Its `setup` is empty, so
+it runs at vimcode's plain defaults rather than the oracle preamble.
+`export_vim_corpus` writes only its `CATEGORIES` files and never touches
+it. Its labels are `nvim:<name>`.
 
 ## Running the corpus
 
