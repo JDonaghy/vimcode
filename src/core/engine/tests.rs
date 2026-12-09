@@ -119,6 +119,131 @@ fn test_column_clamping() {
     );
 }
 
+/// `j`/`k` must preserve the on-screen (display) column across lines with
+/// tabs or wide (CJK/emoji) characters, not the char index — confirmed
+/// against real `nvim --clean` (differential rows in #2252).
+mod test_curswant_display_column {
+    use super::*;
+
+    #[test]
+    fn j_from_cjk_lands_on_same_display_column_in_ascii_line() {
+        let mut engine = Engine::new();
+        engine
+            .buffer_mut()
+            .insert(0, "日本語テキスト\nabcdefghij");
+        // Column 3 (char index) is on `テ` — display column 6 (日/本/語 are
+        // each 2 cells wide).
+        engine.view_mut().cursor.col = 3;
+        press_char(&mut engine, 'j');
+        assert_eq!(engine.view().cursor.line, 1);
+        assert_eq!(
+            engine.view().cursor.col, 6,
+            "`j` off a CJK line must land on the display column (6, `g`), \
+             not the char column (3, `d`)"
+        );
+    }
+
+    #[test]
+    fn j_from_ascii_lands_on_same_display_column_in_cjk_line() {
+        let mut engine = Engine::new();
+        engine
+            .buffer_mut()
+            .insert(0, "abcdefghij\n日本語テキスト");
+        // Column 5 (char index, on `f`) is also display column 5.
+        engine.view_mut().cursor.col = 5;
+        press_char(&mut engine, 'j');
+        assert_eq!(engine.view().cursor.line, 1);
+        assert_eq!(
+            engine.view().cursor.col, 2,
+            "`j` onto a CJK line must land on the char whose display span \
+             contains column 5 (`語`, char index 2), not char index 5"
+        );
+    }
+
+    #[test]
+    fn j_across_a_tab_uses_tabstop_expansion() {
+        let mut engine = Engine::new();
+        engine.settings.tabstop = 8;
+        engine.buffer_mut().insert(0, "\tx\nabcdefghij");
+        // With 'tabstop'=8 the tab fills columns 0-7, so `x` (char index 1)
+        // sits at display column 8.
+        engine.view_mut().cursor.col = 1;
+        press_char(&mut engine, 'j');
+        assert_eq!(engine.view().cursor.line, 1);
+        assert_eq!(
+            engine.view().cursor.col, 8,
+            "`j` off a tab-indented line must land on the tab's expanded \
+             display column (8), not its char column (1)"
+        );
+    }
+
+    #[test]
+    fn j_across_a_tab_honors_the_default_tabstop() {
+        let mut engine = Engine::new();
+        engine.buffer_mut().insert(0, "\tx\nabcdefghij");
+        // vimcode's own default 'tabstop' is 4: the tab fills columns 0-3,
+        // so `x` (char index 1) sits at display column 4.
+        engine.view_mut().cursor.col = 1;
+        press_char(&mut engine, 'j');
+        assert_eq!(engine.view().cursor.line, 1);
+        assert_eq!(
+            engine.view().cursor.col, 4,
+            "with the default 'tabstop'=4 the tab only fills columns 0-3, \
+             so `x` is at display column 4"
+        );
+    }
+
+    #[test]
+    fn j_across_wide_emoji_lands_on_same_display_column() {
+        let mut engine = Engine::new();
+        engine.buffer_mut().insert(0, "😀😀x\nabcdef");
+        // Column 2 (char index, on `x`) is display column 4 (two 2-wide
+        // emoji before it).
+        engine.view_mut().cursor.col = 2;
+        press_char(&mut engine, 'j');
+        assert_eq!(engine.view().cursor.line, 1);
+        assert_eq!(
+            engine.view().cursor.col, 4,
+            "`j` off a line with wide emoji must land on display column 4 \
+             (`e`), not char column 2 (`c`)"
+        );
+    }
+
+    #[test]
+    fn k_is_the_same_code_path_as_j() {
+        let mut engine = Engine::new();
+        engine
+            .buffer_mut()
+            .insert(0, "abcdefghij\n日本語テキスト");
+        engine.view_mut().cursor.line = 1;
+        engine.view_mut().cursor.col = 2; // on `語`, display column 4
+        press_char(&mut engine, 'k');
+        assert_eq!(engine.view().cursor.line, 0);
+        assert_eq!(
+            engine.view().cursor.col, 4,
+            "`k` must use the same display-column curswant as `j`"
+        );
+    }
+
+    #[test]
+    fn jk_round_trip_restores_the_original_column_through_a_cjk_line() {
+        let mut engine = Engine::new();
+        engine.buffer_mut().insert(
+            0,
+            "abcdefghij\n日本語テキスト\nabcdefghij",
+        );
+        engine.view_mut().cursor.col = 5; // `f`
+        press_char(&mut engine, 'j');
+        press_char(&mut engine, 'j');
+        assert_eq!(engine.view().cursor.line, 2);
+        assert_eq!(
+            engine.view().cursor.col, 5,
+            "a `jj` chain through a CJK line must restore the original \
+             display column once back on an ASCII line"
+        );
+    }
+}
+
 #[test]
 fn test_arrow_keys() {
     let mut engine = Engine::new();
