@@ -3501,19 +3501,16 @@ const CASES_OP: &[Case] = &[
     c("op:mb:dw after cyrillic prefix", &["мир foo"], 1, 5, "dw"),
     c("op:mb:rX after CJK prefix", &["日本語 end"], 1, 5, "rX"),
     c("op:mb:x after emoji prefix", &["😀 world"], 1, 3, "x"),
-    // ─────────────── `j`/`k` use char column, not virtual column ───────────────
+    // ─────────────── `j`/`k` use virtual column, not char column ───────────────
     //
     // Vim's vertical motions remember the *screen* column (`curswant`,
     // `:h curswant`/virtcol — double-width CJK and emoji count as 2 cells)
     // across a `j`/`k` chain, not the char index. `Engine::curswant`
-    // (`src/core/engine/motions.rs`) stores the raw char column instead, so
-    // crossing between a line with a wide character before the landing spot
-    // and one without lands on the wrong char. Confirmed against real
-    // Neovim (`vim.fn.virtcol('.')` before/after `normal! j`/`k` on each
-    // pair of lines below) before adding — these four fail on `Builtin`
-    // today and are listed in `KNOWN_DEVIATIONS` until `curswant` tracks
-    // virtual columns.
-    // TODO(#2252): drop these from `KNOWN_DEVIATIONS` once `curswant` is fixed.
+    // (`src/core/engine/motions.rs`) tracks the virtual column, so crossing
+    // between a line with a wide character before the landing spot and one
+    // without lands on the right char. Confirmed against real Neovim
+    // (`vim.fn.virtcol('.')` before/after `normal! j`/`k` on each pair of
+    // lines below) before adding.
     c(
         "op:mb:j from CJK prefix to plain line",
         &["日本語abc", "0123456789"],
@@ -9755,19 +9752,6 @@ const KNOWN_DEVIATIONS: &[&str] = &[
     // sharing Neovim's `exec_normal()` machinery, which force-exits unterminated
     // Insert mode with a synthetic `<Esc>` once typeahead drains. A real interactive
     // session leaves the editor in Insert mode where vimcode puts it.
-    //
-    // TODO(#2252): remove these four once `curswant` tracks virtual columns.
-    // `Engine::curswant` (`src/core/engine/motions.rs`) remembers a
-    // `j`/`k` chain's target as a raw char column. Real Vim remembers the
-    // *virtual* column (`:h curswant`) — double-width CJK/emoji cells count
-    // as 2 — so crossing between a line with a wide character before the
-    // landing spot and one without lands on the wrong char. Fixing
-    // `curswant` to track virtual columns closes this; until then these four
-    // stay listed.
-    "op:mb:j from CJK prefix to plain line",
-    "op:mb:j from emoji prefix to plain line",
-    "op:mb:k from plain line to CJK prefix",
-    "op:mb:k from plain line to emoji prefix",
 ];
 
 // ---------------------------------------------------------------------------
