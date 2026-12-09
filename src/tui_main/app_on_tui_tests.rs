@@ -1698,6 +1698,198 @@ mod tests {
     }
 
     // ─────────────────────────────────────────────────────────────────────────
+    // `j`/`k` curswant: display column, not char column
+    //
+    // `crate::core::engine::tests::test_curswant_display_column` already
+    // proves `curswant`/`apply_curswant` land on the right *char index* at
+    // the engine level. This module's job is the painted-output half: the
+    // block cursor `CursorShape::Block` paints by inverting a cell's
+    // fg/bg (`paint_cells.rs`'s `restyle(cells, x, y, ...)`), not via
+    // `CellSurface::set_cursor` — so `TuiDriver::terminal_cursor_position`
+    // (which only tracks a real `set_cursor` call) can't find it. Scanning
+    // the destination line's painted cells for the one carrying
+    // `theme.cursor` as its background is the only way to read what a user
+    // actually sees land under the caret.
+    //
+    // Observed RED against unfixed `develop` before the engine fix
+    // (`curswant`/`apply_curswant` going through `char_vcol_span`/
+    // `col_for_vcol`) landed: the CJK case painted the cursor on `d` (char
+    // column 3) instead of `g` (display column 6).
+    mod curswant_display_column_2252 {
+        use super::*;
+
+        /// Scans row `y`, columns `[x_start, x_end)`, for the one cell
+        /// painted with `cursor_bg` as its background — the block cursor's
+        /// inverted-style cell `paint_cells.rs` restyles in place. Returns
+        /// that cell's char, or `None` if nothing in the range paints the
+        /// cursor (e.g. the editor doesn't have focus).
+        fn painted_block_cursor_char(
+            driver: &mut quadraui::tui::testing::TuiDriver<impl quadraui::AppLogic>,
+            y: u16,
+            x_start: u16,
+            x_end: u16,
+            cursor_bg: quadraui::tui::testing::Color,
+        ) -> Option<char> {
+            let row = driver.styled_row(y);
+            (x_start..x_end).find_map(|x| {
+                row.get(x as usize)
+                    .and_then(|(ch, style)| (style.bg == cursor_bg).then_some(*ch))
+            })
+        }
+
+        #[test]
+        fn j_from_cjk_paints_the_cursor_on_the_display_column_in_an_ascii_line() {
+            let mut engine = plain_engine();
+            engine.buffer_mut().insert(0, "日本語テキスト\nabcdefghij");
+            // Column 3 (char index) is on `テ` -- display column 6, since
+            // 日/本/語 are each 2 cells wide.
+            engine.view_mut().cursor.col = 3;
+            let cursor_bg = quadraui::tui::ratatui_color(
+                crate::render::Theme::from_name(&engine.settings.colorscheme).cursor,
+            );
+
+            // `harness_no_sidebar`, not `harness`: a fresh `App` starts with
+            // keyboard focus on the activity bar/Explorer sidebar, where
+            // `j` navigates the toolbar's own selection (see
+            // `activity_bar`'s `j`-moves-the-toolbar-cursor tests below)
+            // rather than reaching the editor at all. Collapsing the
+            // sidebar routes plain keys to the editor's general fallback.
+            let mut h = harness_no_sidebar(engine);
+            let driver = &mut h.driver;
+
+            let cjk_bounds = driver
+                .find_bounds("日本語テキスト")
+                .expect("precondition: the CJK line must paint");
+            let cjk_y = cjk_bounds.y as u16;
+            let cjk_x_end = cjk_bounds.x as u16 + cjk_bounds.width as u16;
+            assert_eq!(
+                painted_block_cursor_char(driver, cjk_y, cjk_bounds.x as u16, cjk_x_end, cursor_bg),
+                Some('テ'),
+                "precondition: the cursor must start painted on `テ`; \
+                 screen:\n{}",
+                driver.screen()
+            );
+
+            let ascii_bounds = driver
+                .find_bounds("abcdefghij")
+                .expect("the ASCII line must paint");
+            let ascii_y = ascii_bounds.y as u16;
+            let ascii_x_start = ascii_bounds.x as u16;
+            let ascii_x_end = ascii_x_start + ascii_bounds.width as u16;
+
+            driver.type_char('j');
+
+            assert_eq!(
+                painted_block_cursor_char(driver, ascii_y, ascii_x_start, ascii_x_end, cursor_bg),
+                Some('g'),
+                "`j` off a CJK line must paint the cursor on the display \
+                 column (6, `g`), not the char column (3, `d`); screen:\n{}",
+                driver.screen()
+            );
+        }
+
+        #[test]
+        fn j_across_a_tab_paints_the_cursor_on_the_expanded_display_column() {
+            let mut engine = plain_engine();
+            engine.buffer_mut().insert(0, "\tx\nabcdefghij");
+            // vimcode's default 'tabstop' is 4: the tab fills columns 0-3,
+            // so `x` (char index 1) sits at display column 4.
+            engine.view_mut().cursor.col = 1;
+            let cursor_bg = quadraui::tui::ratatui_color(
+                crate::render::Theme::from_name(&engine.settings.colorscheme).cursor,
+            );
+
+            let mut h = harness_no_sidebar(engine);
+            let driver = &mut h.driver;
+
+            let tab_bounds = driver
+                .find_bounds("x")
+                .expect("precondition: the tab-indented line must paint");
+            assert_eq!(
+                painted_block_cursor_char(
+                    driver,
+                    tab_bounds.y as u16,
+                    tab_bounds.x as u16,
+                    tab_bounds.x as u16 + tab_bounds.width as u16,
+                    cursor_bg
+                ),
+                Some('x'),
+                "precondition: the cursor must start painted on `x`; \
+                 screen:\n{}",
+                driver.screen()
+            );
+
+            let ascii_bounds = driver
+                .find_bounds("abcdefghij")
+                .expect("the ASCII line must paint");
+            let ascii_y = ascii_bounds.y as u16;
+            let ascii_x_start = ascii_bounds.x as u16;
+            let ascii_x_end = ascii_x_start + ascii_bounds.width as u16;
+
+            driver.type_char('j');
+
+            assert_eq!(
+                painted_block_cursor_char(driver, ascii_y, ascii_x_start, ascii_x_end, cursor_bg),
+                Some('e'),
+                "`j` off a tab-indented line must paint the cursor on the \
+                 tab's expanded display column (4, `e`), not its char \
+                 column (1, `b`); screen:\n{}",
+                driver.screen()
+            );
+        }
+
+        #[test]
+        fn j_across_wide_emoji_paints_the_cursor_on_the_display_column() {
+            let mut engine = plain_engine();
+            engine.buffer_mut().insert(0, "😀😀x\nabcdef");
+            // Column 2 (char index, on `x`) is display column 4: two 2-cell
+            // emoji precede it.
+            engine.view_mut().cursor.col = 2;
+            let cursor_bg = quadraui::tui::ratatui_color(
+                crate::render::Theme::from_name(&engine.settings.colorscheme).cursor,
+            );
+
+            let mut h = harness_no_sidebar(engine);
+            let driver = &mut h.driver;
+
+            let emoji_bounds = driver
+                .find_bounds("😀😀x")
+                .expect("precondition: the emoji line must paint");
+            assert_eq!(
+                painted_block_cursor_char(
+                    driver,
+                    emoji_bounds.y as u16,
+                    emoji_bounds.x as u16,
+                    emoji_bounds.x as u16 + emoji_bounds.width as u16,
+                    cursor_bg
+                ),
+                Some('x'),
+                "precondition: the cursor must start painted on `x`; \
+                 screen:\n{}",
+                driver.screen()
+            );
+
+            let ascii_bounds = driver
+                .find_bounds("abcdef")
+                .expect("the ASCII line must paint");
+            let ascii_y = ascii_bounds.y as u16;
+            let ascii_x_start = ascii_bounds.x as u16;
+            let ascii_x_end = ascii_x_start + ascii_bounds.width as u16;
+
+            driver.type_char('j');
+
+            assert_eq!(
+                painted_block_cursor_char(driver, ascii_y, ascii_x_start, ascii_x_end, cursor_bg),
+                Some('e'),
+                "`j` off a line with wide emoji must paint the cursor on \
+                 display column 4 (`e`), not char column 2 (`c`); \
+                 screen:\n{}",
+                driver.screen()
+            );
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
     // Activity bar
     //
     // Every test below is a mechanical port of its `shell_app.rs` namesake
@@ -10758,7 +10950,7 @@ mod tests {
     }
 
     // ─────────────────────────────────────────────────────────────────────────
-    // Explorer rename / new-entry paste (#2243): `UiEvent::ClipboardPaste`
+    // Explorer rename / new-entry paste: `UiEvent::ClipboardPaste`
     // must reach the tree's inline edit session through `Engine::route_paste`,
     // not fall through to mode-based dispatch at the bottom of that function.
     // ─────────────────────────────────────────────────────────────────────────
