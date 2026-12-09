@@ -10973,37 +10973,6 @@ fn test_join_lines_last_line_noop() {
     assert_eq!(engine.buffer().to_string(), "only line");
 }
 
-// Cursor placement on the three "no space inserted" J variants —
-// each verified against `nvim --headless` (0.12.5) via `tests/nvim_conformance.rs`
-// ("op:J next starts with )", "op:J next blank", "op:J current ends with
-// space"). Vim leaves the cursor at the join point: the position that
-// either receives the inserted space, or — when nothing is inserted — is
-// occupied by the next line's first surviving character (clamped back onto
-// the last char of the merged line when there is no such character, i.e.
-// the next line was blank).
-
-#[test]
-fn test_join_lines_no_space_before_paren_cursor_on_paren() {
-    // Cursor lands ON the ')', not on the last char of the first line.
-    nvim_case("foo(\n  )\n", 0, 0, "J", "foo()\n", 0, 4);
-}
-
-#[test]
-fn test_join_lines_blank_next_line_no_trailing_space() {
-    // Joining onto a blank line adds no space and leaves none behind; the
-    // cursor clamps onto the last char of the (now merged, still one-char)
-    // line rather than landing past it.
-    nvim_case("a\n\nb\n", 0, 0, "J", "a\nb\n", 0, 0);
-}
-
-#[test]
-fn test_join_lines_current_ends_with_space_cursor_on_next_char() {
-    // First line already ends with a space: no second space is added, and
-    // the cursor lands on the next line's first char, not on the trailing
-    // space that was already there.
-    nvim_case("a \nb\n", 0, 0, "J", "a b\n", 0, 2);
-}
-
 // ── #1000: 'joinspaces' — J inserts two spaces after '.', '!', '?' ──────
 //
 // All values below (except the two marked otherwise) were verified against
@@ -11034,32 +11003,13 @@ fn test_join_lines_current_ends_with_space_cursor_on_next_char() {
 // further" rule regardless of 'joinspaces' (see acceptance criterion 3), so
 // vimcode intentionally keeps a single space here — a documented, narrow
 // deviation from real Vim, not a bug in this change.
+//
+// The `off` rows run as fixtures in `tests/corpus/nvim.toml`.
 
 #[test]
-fn test_joinspaces_off_period_single_space() {
-    let mut e = Engine::new();
+fn test_joinspaces_defaults_off() {
+    let e = Engine::new();
     assert!(!e.settings.joinspaces, "joinspaces defaults to off");
-    nvim_case("one.\nworld\n", 0, 0, "J", "one. world\n", 0, 4);
-}
-
-#[test]
-fn test_joinspaces_off_exclaim_single_space() {
-    nvim_case("one!\nworld\n", 0, 0, "J", "one! world\n", 0, 4);
-}
-
-#[test]
-fn test_joinspaces_off_question_single_space() {
-    nvim_case("one?\nworld\n", 0, 0, "J", "one? world\n", 0, 4);
-}
-
-#[test]
-fn test_joinspaces_off_ordinary_word_single_space() {
-    nvim_case("one\nworld\n", 0, 0, "J", "one world\n", 0, 3);
-}
-
-#[test]
-fn test_joinspaces_off_gj_never_inserts_space() {
-    nvim_case("one.\nworld\n", 0, 0, "gJ", "one.world\n", 0, 4);
 }
 
 #[test]
@@ -29327,58 +29277,11 @@ fn test_lua_backend_caps_agrees_with_platform_has() {
 // Tests translated from Neovim's test_normal.vim and test_textobjects.vim.
 // Reference values verified against Neovim 0.12.1.
 
-/// Helper: set up engine, run feed_keys, assert buffer and cursor.
-fn nvim_case(
-    text: &str,
-    cursor_line: usize,
-    cursor_col: usize,
-    keys: &str,
-    expected: &str,
-    exp_line: usize,
-    exp_col: usize,
-) {
-    let mut engine = Engine::new();
-    engine.buffer_mut().insert(0, text);
-    engine.update_syntax();
-    engine.view_mut().cursor.line = cursor_line;
-    engine.view_mut().cursor.col = cursor_col;
-    engine.feed_keys(keys);
-    assert_eq!(
-        engine.buffer().to_string(),
-        expected,
-        "buffer mismatch for keys={keys:?} on {text:?}"
-    );
-    assert_eq!(
-        engine.view().cursor.line,
-        exp_line,
-        "cursor line mismatch for keys={keys:?}"
-    );
-    assert_eq!(
-        engine.view().cursor.col,
-        exp_col,
-        "cursor col mismatch for keys={keys:?}"
-    );
-}
+// The single-buffer "keys → buffer + cursor" rows of this mining pass run
+// as fixtures in `tests/corpus/nvim.toml` (driven by `tests/vim_corpus.rs`).
+// The tests below need more than one buffer/cursor check per case.
 
 // ── Neovim: text objects — quotes ────────────────────────────────────────
-
-#[test]
-fn test_nvim_di_quote_basic() {
-    // di" on "hello" deletes inner contents. Neovim: cursor on closing quote (col 5).
-    nvim_case("say \"hello\" end\n", 0, 5, "di\"", "say \"\" end\n", 0, 5);
-}
-
-#[test]
-fn test_nvim_da_quote_basic() {
-    // da" deletes quotes, contents, and trailing space. Neovim: "say end", col 4.
-    nvim_case("say \"hello\" end\n", 0, 5, "da\"", "say end\n", 0, 4);
-}
-
-#[test]
-fn test_nvim_di_single_quote() {
-    // Neovim: cursor on closing quote (col 5).
-    nvim_case("say 'hello' end\n", 0, 5, "di'", "say '' end\n", 0, 5);
-}
 
 #[test]
 fn test_nvim_ci_quote_enters_insert() {
@@ -29391,83 +29294,7 @@ fn test_nvim_ci_quote_enters_insert() {
     assert_eq!(engine.buffer().to_string(), "say \"world\" end\n");
 }
 
-// ── Neovim: text objects — parentheses ──────────────────────────────────
-
-#[test]
-fn test_nvim_di_paren_basic() {
-    nvim_case("foo(bar)baz\n", 0, 4, "di(", "foo()baz\n", 0, 4);
-}
-
-#[test]
-fn test_nvim_da_paren_basic() {
-    nvim_case("foo(bar)baz\n", 0, 4, "da(", "foobaz\n", 0, 3);
-}
-
-#[test]
-fn test_nvim_di_paren_nested() {
-    // di) from inside nested parens deletes innermost
-    nvim_case("foo(bar(baz)quux)\n", 0, 8, "di)", "foo(bar()quux)\n", 0, 8);
-}
-
-#[test]
-fn test_nvim_di_bracket() {
-    nvim_case("arr[idx]\n", 0, 4, "di[", "arr[]\n", 0, 4);
-}
-
-#[test]
-fn test_nvim_di_brace() {
-    nvim_case("if {cond} end\n", 0, 4, "di{", "if {} end\n", 0, 4);
-}
-
-#[test]
-fn test_nvim_di_angle() {
-    nvim_case("tag<attr>end\n", 0, 4, "di<", "tag<>end\n", 0, 4);
-}
-
-// ── Neovim: text objects — words ─────────────────────────────────────────
-
-#[test]
-fn test_nvim_diw_middle_of_word() {
-    nvim_case("foo bar baz\n", 0, 5, "diw", "foo  baz\n", 0, 4);
-}
-
-#[test]
-fn test_nvim_daw_removes_trailing_space() {
-    nvim_case("foo bar baz\n", 0, 4, "daw", "foo baz\n", 0, 4);
-}
-
-#[test]
-fn test_nvim_diw_at_start_of_line() {
-    nvim_case("foobar,eins,foobar\n", 0, 0, "diw", ",eins,foobar\n", 0, 0);
-}
-
 // ── Neovim: operator edge cases ─────────────────────────────────────────
-
-#[test]
-fn test_nvim_3d2w() {
-    // 3d2w should delete 6 words
-    nvim_case(
-        "one two three four five six seven eight\n",
-        0,
-        0,
-        "3d2w",
-        "seven eight\n",
-        0,
-        0,
-    );
-}
-
-#[test]
-fn test_nvim_d_dollar_at_eol() {
-    // d$ at end of line should delete last char
-    nvim_case("abcdef\n", 0, 5, "d$", "abcde\n", 0, 4);
-}
-
-#[test]
-fn test_nvim_d0_at_col0() {
-    // d0 at col 0 is a no-op
-    nvim_case("hello\n", 0, 0, "d0", "hello\n", 0, 0);
-}
 
 #[test]
 fn test_nvim_cc_replaces_line() {
@@ -29476,12 +29303,6 @@ fn test_nvim_cc_replaces_line() {
     engine.update_syntax();
     engine.feed_keys("ccnew<Esc>");
     assert_eq!(engine.buffer().to_string(), "new\nsecond\n");
-}
-
-#[test]
-fn test_nvim_dd_last_line() {
-    // Neovim: dd on last line leaves "first\n". VimCode leaves "first" (no trailing newline).
-    nvim_case("first\nsecond\n", 1, 0, "dd", "first\n", 0, 0);
 }
 
 #[test]
@@ -29506,58 +29327,6 @@ fn test_nvim_dd_preserves_column_not_reset_to_zero_1796() {
         2,
         "dd must preserve the column (clamped), not reset to 0 -- see #1796"
     );
-
-    // Same assertion via the `nvim_case` harness with an explicit cursor
-    // placement, matching the `call cursor(2,3)` / `normal! dd` oracle
-    // check above (columns here are 0-indexed, so col 2 == "column 3").
-    // Also directly covered, oracle-verified, by the CASES_OP case
-    // "op:dd nonzero col 1796" in tests/nvim_conformance.rs.
-    nvim_case("aaa\nbbb\nccc", 1, 2, "dd", "aaa\nccc", 1, 2);
-}
-
-// Operator counts (`2cc`, `5dd` past end, `c3c`, `2dd` on last line,
-// count beyond buffer) — verified directly against the oracle
-// (`tests/nvim_conformance.rs`).
-
-#[test]
-fn test_nvim_2cc_changes_two_lines() {
-    // `2cc` changes 2 lines, preserving the first line's indent
-    // ('autoindent' defaults on, matching Neovim) and dropping the rest.
-    nvim_case("  a\n  b\nc\n", 0, 0, "2ccX<Esc>", "  X\nc\n", 0, 2);
-}
-
-#[test]
-fn test_nvim_c3c_count_between_operator_and_doubled_letter() {
-    // `c3c` puts the count *between* the operator and its doubled letter —
-    // legal, and equivalent to `3cc`. If only a leading count parsed, this
-    // would behave like plain `cc` (changing just the first line).
-    nvim_case("a\nb\nc\nd\n", 0, 0, "c3cX<Esc>", "X\nd\n", 0, 0);
-}
-
-#[test]
-fn test_nvim_cc_count_beyond_buffer_clamps_not_aborts() {
-    // Unlike `[count]dd`, `[count]cc` clamps to however many lines exist
-    // rather than aborting the whole command.
-    nvim_case("a\nb\n", 0, 0, "5ccX<Esc>", "X\n", 0, 0);
-}
-
-#[test]
-fn test_nvim_5dd_from_last_line_aborts() {
-    // `[count]dd` acts like `dd` plus `count - 1` applications of `j` under
-    // the hood: already on the last line, that `j` can't move at all, so
-    // the whole command aborts (Vim beeps) rather than deleting fewer lines.
-    nvim_case("a\nb\nc\n", 2, 0, "5dd", "a\nb\nc\n", 2, 0);
-}
-
-#[test]
-fn test_nvim_2dd_on_last_line_aborts() {
-    // Smallest-count version of the same "already on the last line" abort.
-    nvim_case("a\nb\n", 1, 0, "2dd", "a\nb\n", 1, 0);
-}
-
-#[test]
-fn test_nvim_yy_does_not_move_cursor() {
-    nvim_case("aaa\nbbb\nccc\n", 1, 2, "yy", "aaa\nbbb\nccc\n", 1, 2);
 }
 
 #[test]
@@ -29580,16 +29349,6 @@ fn test_nvim_dgg_from_last_line() {
 // ── Neovim: visual mode operators ───────────────────────────────────────
 
 #[test]
-fn test_nvim_visual_line_delete() {
-    nvim_case("aaa\nbbb\nccc\n", 1, 0, "Vd", "aaa\nccc\n", 1, 0);
-}
-
-#[test]
-fn test_nvim_visual_multiline_delete() {
-    nvim_case("aaa\nbbb\nccc\nddd\n", 1, 0, "Vjd", "aaa\nddd\n", 1, 0);
-}
-
-#[test]
 fn test_nvim_visual_char_yank() {
     let mut engine = Engine::new();
     engine.buffer_mut().insert(0, "hello world\n");
@@ -29600,13 +29359,6 @@ fn test_nvim_visual_char_yank() {
 }
 
 // ── Neovim: edge cases with empty/single-char lines ─────────────────────
-
-#[test]
-fn test_nvim_dw_on_empty_line() {
-    // Neovim: dw on empty line deletes the empty line, joining with next.
-    // VimCode: treats dw as no-op on empty line.
-    nvim_case("hello\n\nworld\n", 1, 0, "dw", "hello\nworld\n", 1, 0);
-}
 
 #[test]
 fn test_nvim_dd_single_line_buffer() {
@@ -29637,99 +29389,7 @@ fn test_nvim_cw_at_end_of_word() {
     assert_eq!(engine.buffer().to_string(), "foX bar\n");
 }
 
-#[test]
-fn test_nvim_de_single_char_word() {
-    // Neovim: de on "a" at col 0 deletes to end of word "a" — but since "a" is
-    // a single-char word, 'e' moves to end of next word "b". Deletes "a b".
-    // Result: " c", cursor col 0.
-    nvim_case("a b c\n", 0, 0, "de", " c\n", 0, 0);
-}
-
-#[test]
-fn test_nvim_dot_repeat_dw() {
-    nvim_case("one two three four\n", 0, 0, "dw.", "three four\n", 0, 0);
-}
-
-#[test]
-fn test_nvim_dot_repeat_with_count() {
-    // 2dw then . should repeat 2dw
-    nvim_case("a b c d e f g h\n", 0, 0, "2dw.", "e f g h\n", 0, 0);
-}
-
-// ── Neovim: g~/gU/gu operators ──────────────────────────────────────────
-
-#[test]
-fn test_nvim_guu_lowercase_line() {
-    nvim_case("HELLO WORLD\n", 0, 0, "guu", "hello world\n", 0, 0);
-}
-
-#[test]
-fn test_nvim_gugu_same_as_guu() {
-    // Neovim: gugu is equivalent to guu (gu operator doubled = linewise).
-    // VimCode: doesn't recognize gugu as gu+gu(line).
-    nvim_case("HELLO\n", 0, 0, "gugu", "hello\n", 0, 0);
-}
-
-#[test]
-fn test_nvim_g_tilde_tilde_toggle_line() {
-    nvim_case("Hello World\n", 0, 0, "g~~", "hELLO wORLD\n", 0, 0);
-}
-
-#[test]
-fn test_nvim_guw_lowercase_word() {
-    nvim_case("HELLO world\n", 0, 0, "guw", "hello world\n", 0, 0);
-}
-
 // ── Phase 4 Batch 2: Visual mode (Neovim-verified) ──────────────────────
-
-#[test]
-fn test_nvim_vd_first_line() {
-    // Neovim: Vd on first line of 3 leaves 2 lines
-    nvim_case("aaa\nbbb\nccc\n", 0, 0, "Vd", "bbb\nccc\n", 0, 0);
-}
-
-#[test]
-fn test_nvim_vjd_two_lines() {
-    nvim_case("aaa\nbbb\nccc\nddd\n", 0, 0, "Vjd", "ccc\nddd\n", 0, 0);
-}
-
-#[test]
-fn test_nvim_ve_uppercase() {
-    // veU uppercases "hello", cursor at col 0 (Neovim: col 1, 1-indexed)
-    nvim_case("hello world\n", 0, 0, "veU", "HELLO world\n", 0, 0);
-}
-
-#[test]
-fn test_nvim_vlld_char_visual() {
-    // vlld: select 3 chars "abc", delete → "def"
-    nvim_case("abcdef\n", 0, 0, "vlld", "def\n", 0, 0);
-}
-
-#[test]
-fn test_nvim_v_dollar_d() {
-    // v$d includes the newline (Vim curswant=MAXCOL behavior)
-    nvim_case("abc\ndef\n", 0, 0, "v$d", "def\n", 0, 0);
-}
-
-#[test]
-fn test_nvim_lv_dollar_d() {
-    // lv$d from col 1 — also includes newline, joins with next line
-    nvim_case("abc\ndef\n", 0, 0, "lv$d", "adef\n", 0, 1);
-}
-
-#[test]
-fn test_nvim_viw_delete_visual() {
-    // w moves to "two", viwd deletes "two", leaves spaces
-    // Neovim: "one  three", col 5 (1-indexed) = col 4
-    nvim_case("one two three\n", 0, 4, "viwd", "one  three\n", 0, 4);
-}
-
-#[test]
-fn test_nvim_vaw_delete_visual() {
-    // vawd on "two" deletes word + trailing space
-    // Neovim: "one three", col 5 (1-indexed) = col 4
-    nvim_case("one two three\n", 0, 4, "vawd", "one three\n", 0, 4);
-}
 
 #[test]
 fn test_nvim_vey_yank() {
@@ -29756,21 +29416,6 @@ fn test_nvim_visual_line_yank_count() {
 }
 
 #[test]
-fn test_nvim_visual_gu_lowercase() {
-    nvim_case("HELLO WORLD\n", 0, 0, "vegu", "hello WORLD\n", 0, 0);
-}
-
-#[test]
-fn test_nvim_visual_gu_uppercase() {
-    nvim_case("hello world\n", 0, 0, "vegU", "HELLO world\n", 0, 0);
-}
-
-#[test]
-fn test_nvim_visual_g_tilde_toggle() {
-    nvim_case("Hello World\n", 0, 0, "veg~", "hELLO World\n", 0, 0);
-}
-
-#[test]
 fn test_nvim_visual_indent() {
     // V> indents the line
     let mut engine = Engine::new();
@@ -29785,36 +29430,7 @@ fn test_nvim_visual_indent() {
     );
 }
 
-#[test]
-fn test_nvim_visual_join() {
-    // VjjJ should join the 3 selected lines.
-    // Cursor ends at last join point (col 7, between "bbb" and "ccc").
-    nvim_case(
-        "aaa\nbbb\nccc\nddd\n",
-        0,
-        0,
-        "VjjJ",
-        "aaa bbb ccc\nddd\n",
-        0,
-        7,
-    );
-}
-
 // ── Phase 4 Batch 2: Text objects — sentences ───────────────────────────
-
-#[test]
-fn test_nvim_dis_first_sentence() {
-    // dis deletes inner sentence. Neovim: " Second one.", col 0
-    nvim_case(
-        "First sentence. Second one.\n",
-        0,
-        0,
-        "dis",
-        " Second one.\n",
-        0,
-        0,
-    );
-}
 
 #[test]
 fn test_nvim_das_first_sentence() {
@@ -29833,39 +29449,7 @@ fn test_nvim_das_first_sentence() {
     );
 }
 
-// ── Phase 4 Batch 2: Text objects — paragraphs ─────────────────────────
-
-#[test]
-fn test_nvim_dip_paragraph() {
-    // dip deletes inner paragraph (non-blank lines). Neovim: blank line + "ccc"
-    nvim_case("aaa\nbbb\n\nccc\n", 0, 0, "dip", "\nccc\n", 0, 0);
-}
-
-#[test]
-fn test_nvim_dap_paragraph() {
-    // dap deletes paragraph + trailing blank lines. Neovim: "ccc"
-    nvim_case("aaa\nbbb\n\nccc\n", 0, 0, "dap", "ccc\n", 0, 0);
-}
-
-// ── Phase 4 Batch 2: Text objects — tags ────────────────────────────────
-
-#[test]
-fn test_nvim_dit_tag() {
-    nvim_case("<div>hello</div>\n", 0, 5, "dit", "<div></div>\n", 0, 5);
-}
-
-#[test]
-fn test_nvim_dat_tag() {
-    nvim_case("<div>hello</div> end\n", 0, 5, "dat", " end\n", 0, 0);
-}
-
 // ── Phase 4 Batch 2: Text objects — brackets with nesting/count ────────
-
-#[test]
-fn test_nvim_di_paren_nested_inner() {
-    // Cursor on 'b' inside inner parens: di) deletes inner
-    nvim_case("foo(bar(baz)quux)\n", 0, 8, "di)", "foo(bar()quux)\n", 0, 8);
-}
 
 #[test]
 fn test_nvim_2di_paren_no_double_nest() {
@@ -29884,58 +29468,6 @@ fn test_nvim_2di_paren_no_double_nest() {
 }
 
 // ── Phase 4 Batch 2: Miscellaneous edge cases ──────────────────────────
-
-#[test]
-fn test_nvim_J_join_two_lines() {
-    // Neovim: cursor at col 3 (the space). VimCode: col 0.
-    nvim_case("aaa\nbbb\n", 0, 0, "J", "aaa bbb\n", 0, 3);
-}
-
-#[test]
-fn test_nvim_3J_join_three_lines() {
-    // Neovim: 3J joins 3 lines (current + 2). VimCode joins 4.
-    nvim_case(
-        "aaa\nbbb\nccc\nddd\n",
-        0,
-        0,
-        "3J",
-        "aaa bbb ccc\nddd\n",
-        0,
-        7,
-    );
-}
-
-#[test]
-fn test_nvim_tilde_toggle_char() {
-    nvim_case("hello\n", 0, 0, "~", "Hello\n", 0, 1);
-}
-
-#[test]
-fn test_nvim_3tilde_toggle_chars() {
-    nvim_case("hello\n", 0, 0, "3~", "HELlo\n", 0, 3);
-}
-
-#[test]
-fn test_nvim_r_replace_char() {
-    nvim_case("hello\n", 0, 0, "rX", "Xello\n", 0, 0);
-}
-
-#[test]
-fn test_nvim_3r_replace_chars() {
-    // Neovim: cursor at col 2 (last replaced char). VimCode: col 0.
-    nvim_case("hello\n", 0, 0, "3rX", "XXXlo\n", 0, 2);
-}
-
-#[test]
-fn test_nvim_x_delete_at_eol() {
-    // x on last char of line
-    nvim_case("abc\n", 0, 2, "x", "ab\n", 0, 1);
-}
-
-#[test]
-fn test_nvim_X_delete_before() {
-    nvim_case("abc\n", 0, 1, "X", "bc\n", 0, 0);
-}
 
 #[test]
 fn test_nvim_s_substitute() {
@@ -29958,60 +29490,6 @@ fn test_nvim_2s_substitute_count() {
 // ── Phase 4 Batch 3: f/t/F/T motions (Neovim-verified) ─────────────────
 
 #[test]
-fn test_nvim_f_forward_char() {
-    // Neovim: f( → col 4 (1-indexed) = col 3
-    nvim_case("abc(def)ghi\n", 0, 0, "f(", "abc(def)ghi\n", 0, 3);
-}
-
-#[test]
-fn test_nvim_t_till_char() {
-    // Neovim: t( → col 3 (1-indexed) = col 2
-    nvim_case("abc(def)ghi\n", 0, 0, "t(", "abc(def)ghi\n", 0, 2);
-}
-
-#[test]
-fn test_nvim_f_backward_char() {
-    // F) from end: col 8 (1-indexed) = col 7
-    nvim_case("abc(def)ghi\n", 0, 10, "F)", "abc(def)ghi\n", 0, 7);
-}
-
-#[test]
-fn test_nvim_t_backward_char() {
-    // T) from end: col 9 (1-indexed) = col 8
-    nvim_case("abc(def)ghi\n", 0, 10, "T)", "abc(def)ghi\n", 0, 8);
-}
-
-#[test]
-fn test_nvim_f_semicolon_repeat() {
-    // f( then ; repeats forward
-    nvim_case("a(b(c(d\n", 0, 0, "f(;", "a(b(c(d\n", 0, 3);
-}
-
-#[test]
-fn test_nvim_f_comma_reverse() {
-    // f( then ; then , reverses
-    nvim_case("a(b(c(d\n", 0, 0, "f(;,", "a(b(c(d\n", 0, 1);
-}
-
-#[test]
-fn test_nvim_2f_count() {
-    // 2f( jumps to second occurrence: col 4 (1-indexed) = col 3
-    nvim_case("a(b(c(d\n", 0, 0, "2f(", "a(b(c(d\n", 0, 3);
-}
-
-#[test]
-fn test_nvim_df_delete_to_char() {
-    // df( deletes "abc(" → "def)ghi"
-    nvim_case("abc(def)ghi\n", 0, 0, "df(", "def)ghi\n", 0, 0);
-}
-
-#[test]
-fn test_nvim_dt_delete_till_char() {
-    // dt( deletes "abc" → "(def)ghi"
-    nvim_case("abc(def)ghi\n", 0, 0, "dt(", "(def)ghi\n", 0, 0);
-}
-
-#[test]
 fn test_nvim_cf_change_to_char() {
     // cf( deletes "abc(" and enters insert, type "X" → "Xdef)ghi"
     let mut engine = Engine::new();
@@ -30019,13 +29497,6 @@ fn test_nvim_cf_change_to_char() {
     engine.update_syntax();
     engine.feed_keys("cf(X<Esc>");
     assert_eq!(engine.buffer().to_string(), "Xdef)ghi\n");
-}
-
-#[test]
-fn test_nvim_d_big_f_backward() {
-    // dF) from $ (col 10 = 'i'): deletes ")gh" backward through ")".
-    // Neovim: "abc(defi", col 8 (1-indexed) = col 7.
-    nvim_case("abc(def)ghi\n", 0, 10, "dF)", "abc(defi\n", 0, 7);
 }
 
 // ── Phase 4 Batch 3: * and # word search ────────────────────────────────
@@ -30180,49 +29651,6 @@ fn test_nvim_delete_to_mark() {
     engine.feed_keys("d'a"); // delete from line 2 to mark on line 0
                              // Should delete lines 0-2, leaving "ddd"
     assert_eq!(engine.buffer().to_string(), "ddd\n");
-}
-
-// ── Phase 4 Batch 3: Miscellaneous ─────────────────────────────────────
-
-#[test]
-fn test_nvim_percent_match_paren() {
-    nvim_case("foo(bar)baz\n", 0, 3, "%", "foo(bar)baz\n", 0, 7);
-}
-
-#[test]
-fn test_nvim_percent_match_back() {
-    nvim_case("foo(bar)baz\n", 0, 7, "%", "foo(bar)baz\n", 0, 3);
-}
-
-#[test]
-fn test_nvim_percent_match_bracket() {
-    nvim_case("foo[bar]baz\n", 0, 3, "%", "foo[bar]baz\n", 0, 7);
-}
-
-#[test]
-fn test_nvim_percent_match_brace() {
-    nvim_case("foo{bar}baz\n", 0, 3, "%", "foo{bar}baz\n", 0, 7);
-}
-
-#[test]
-fn test_nvim_d_percent() {
-    // d% from ( deletes "(bar)"
-    nvim_case("foo(bar)baz\n", 0, 3, "d%", "foobaz\n", 0, 3);
-}
-
-#[test]
-fn test_nvim_ctrl_a_increment() {
-    nvim_case("42\n", 0, 0, "<C-a>", "43\n", 0, 1);
-}
-
-#[test]
-fn test_nvim_ctrl_x_decrement() {
-    nvim_case("42\n", 0, 0, "<C-x>", "41\n", 0, 1);
-}
-
-#[test]
-fn test_nvim_ctrl_a_with_count() {
-    nvim_case("10\n", 0, 0, "5<C-a>", "15\n", 0, 1);
 }
 
 // ── Phase 4 Batch 4: Change operations ──────────────────────────────────
@@ -30449,20 +29877,6 @@ fn test_nvim_p_charwise_before() {
 }
 
 #[test]
-fn test_nvim_dw_last_word_on_line() {
-    // dw on last word of line should not delete the newline
-    nvim_case(
-        "hello world\nsecond\n",
-        0,
-        6,
-        "dw",
-        "hello \nsecond\n",
-        0,
-        5,
-    );
-}
-
-#[test]
 fn test_nvim_yiw_at_word_boundary() {
     // yiw at start of word
     let mut engine = Engine::new();
@@ -30533,53 +29947,6 @@ fn test_nvim_visual_block_append() {
     assert_eq!(engine.buffer().to_string(), "aaaX\nbbbX\ncccX\n");
 }
 
-// ── Phase 4 Batch 5: Bigword motions ────────────────────────────────────
-
-#[test]
-fn test_nvim_w_bigword() {
-    // W skips over punctuation as part of the word
-    nvim_case("foo.bar baz\n", 0, 0, "W", "foo.bar baz\n", 0, 8);
-}
-
-#[test]
-fn test_nvim_b_bigword() {
-    // B from end jumps back over "baz" to "foo.bar"
-    // Neovim: col 9 (1-indexed) = col 8
-    nvim_case("foo.bar baz\n", 0, 10, "B", "foo.bar baz\n", 0, 8);
-}
-
-#[test]
-fn test_nvim_e_bigword() {
-    // E from start goes to end of "foo.bar": col 7 (1-indexed) = col 6
-    nvim_case("foo.bar baz\n", 0, 0, "E", "foo.bar baz\n", 0, 6);
-}
-
-#[test]
-fn test_nvim_dw_bigword() {
-    // dW deletes "foo.bar " → "baz"
-    nvim_case("foo.bar baz\n", 0, 0, "dW", "baz\n", 0, 0);
-}
-
-#[test]
-fn test_nvim_de_bigword() {
-    // dE deletes "foo.bar" → " baz"
-    nvim_case("foo.bar baz\n", 0, 0, "dE", " baz\n", 0, 0);
-}
-
-#[test]
-fn test_nvim_ge_backward_word_end() {
-    // ge from end of line goes to end of previous word
-    // "foo bar baz" at col 10 ($), ge → col 7 (1-indexed) = col 6
-    nvim_case("foo bar baz\n", 0, 10, "ge", "foo bar baz\n", 0, 6);
-}
-
-#[test]
-fn test_nvim_dge() {
-    // dge from col 10 ($): Neovim deletes "ba" + "z" → "foo ba"
-    // Actually Neovim: "foo ba", col 6 (1-indexed) = col 5
-    nvim_case("foo bar baz\n", 0, 10, "dge", "foo ba\n", 0, 5);
-}
-
 // ── Phase 4 Batch 5: Indentation ────────────────────────────────────────
 
 #[test]
@@ -30626,50 +29993,7 @@ fn test_nvim_2_double_gt_indent_two_lines() {
     assert_eq!(lines[2], "ccc");
 }
 
-// ── Phase 4 Batch 5: Line motions ───────────────────────────────────────
-
-#[test]
-fn test_nvim_plus_motion() {
-    // + goes to first non-blank of next line
-    // Neovim: line 2, col 3 (1-indexed) = line 1, col 2
-    nvim_case(
-        "  aaa\n  bbb\n  ccc\n",
-        0,
-        0,
-        "+",
-        "  aaa\n  bbb\n  ccc\n",
-        1,
-        2,
-    );
-}
-
-#[test]
-fn test_nvim_minus_motion() {
-    // - goes to first non-blank of previous line
-    nvim_case(
-        "  aaa\n  bbb\n  ccc\n",
-        1,
-        0,
-        "-",
-        "  aaa\n  bbb\n  ccc\n",
-        0,
-        2,
-    );
-}
-
-#[test]
-fn test_nvim_underscore_motion() {
-    // _ goes to first non-blank of current line
-    nvim_case("  hello\n", 0, 0, "_", "  hello\n", 0, 2);
-}
-
 // ── Phase 4 Batch 5: D, Y, gJ ──────────────────────────────────────────
-
-#[test]
-fn test_nvim_d_big_delete_to_eol() {
-    // D at col 6: "hello " (Neovim: col 6, 1-indexed = col 5)
-    nvim_case("hello world\n", 0, 6, "D", "hello \n", 0, 5);
-}
 
 #[test]
 fn test_nvim_y_big_yank_line() {
@@ -30683,12 +30007,6 @@ fn test_nvim_y_big_yank_line() {
     assert!(is_lw.is_linewise(), "Y should be linewise");
 }
 
-#[test]
-fn test_nvim_gj_join_no_space() {
-    // gJ joins without space. Neovim: cursor at col 3 (join point). VimCode: col 0.
-    nvim_case("aaa\nbbb\n", 0, 0, "gJ", "aaabbb\n", 0, 3);
-}
-
 // ── Phase 4 Batch 5: Ex commands ────────────────────────────────────────
 
 #[test]
@@ -30699,38 +30017,6 @@ fn test_nvim_ex_delete_line() {
     engine.update_syntax();
     engine.execute_command("2d");
     assert_eq!(engine.buffer().to_string(), "aaa\nccc\n");
-}
-
-#[test]
-fn test_nvim_ex_put_bang_before_current_line() {
-    // `:pu!` puts the default register *before* the current line (`:put`
-    // without `!` puts after).
-    nvim_case("a\nb\n", 0, 0, "yy:pu!<CR>", "a\na\nb\n", 0, 0);
-}
-
-#[test]
-fn test_nvim_ex_put_with_line_address() {
-    // `:2put` puts after line 2, not after the cursor line.
-    nvim_case("a\nb\nc\n", 0, 0, "yy:2put<CR>", "a\nb\na\nc\n", 2, 0);
-}
-
-#[test]
-fn test_nvim_ex_put_address_zero() {
-    // Address 0 is legal for :put and means "before the first line".
-    nvim_case("a\nb\n", 1, 0, "yy:0put<CR>", "b\na\nb\n", 0, 0);
-}
-
-#[test]
-fn test_nvim_ex_k_with_line_address() {
-    // `:2ka` (the no-space `:k` spelling of `:mark`) sets mark 'a' on line 2,
-    // not the cursor line.
-    nvim_case("a\nb\nc\n", 0, 0, ":2ka<CR>'a", "a\nb\nc\n", 1, 0);
-}
-
-#[test]
-fn test_nvim_ex_mark_with_line_address() {
-    // `:2mark a` sets mark 'a' on line 2, not the cursor line.
-    nvim_case("a\nb\nc\n", 0, 0, ":2mark a<CR>'a", "a\nb\nc\n", 1, 0);
 }
 
 #[test]
@@ -30792,13 +30078,6 @@ fn test_nvim_double_quote_jump_previous() {
 // ── Phase 4 Batch 6: Text object edge cases ─────────────────────────────
 
 #[test]
-fn test_nvim_di_paren_empty() {
-    // `di(` on "()" deletes nothing, but Vim still parks the cursor *between*
-    // the delimiters (on the closing paren).
-    nvim_case("()\n", 0, 0, "di(", "()\n", 0, 1);
-}
-
-#[test]
 fn test_nvim_ci_paren_empty() {
     // ci( on "()" should enter insert between parens. VimCode: no-op.
     let mut engine = Engine::new();
@@ -30808,51 +30087,7 @@ fn test_nvim_ci_paren_empty() {
     assert_eq!(engine.buffer().to_string(), "(XX)\n");
 }
 
-#[test]
-fn test_nvim_da_paren_nested_from_inner() {
-    // da( with cursor on 'c' inside inner parens: deletes inner "(c)"
-    nvim_case("a(b(c)d)e\n", 0, 4, "da(", "a(bd)e\n", 0, 3);
-}
-
-#[test]
-fn test_nvim_di_quote_empty() {
-    // di" on empty quotes "" deletes nothing but moves the cursor between
-    // them — see `test_nvim_di_paren_empty`.
-    nvim_case("say \"\" end\n", 0, 4, "di\"", "say \"\" end\n", 0, 5);
-}
-
-// ── Phase 4 Batch 6: J edge cases ───────────────────────────────────────
-
-#[test]
-fn test_nvim_j_join_strips_indent() {
-    // J strips leading whitespace from second line. Cursor at join point.
-    nvim_case("aaa\n   bbb\n", 0, 0, "J", "aaa bbb\n", 0, 3);
-}
-
-#[test]
-fn test_nvim_j_join_trailing_space() {
-    // `J` on line with trailing spaces: Neovim doesn't add another space, and
-    // the cursor lands on the first char of the appended line, not on the
-    // trailing spaces.
-    nvim_case("aaa   \nbbb\n", 0, 0, "J", "aaa   bbb\n", 0, 6);
-}
-
-// ── Phase 4 Batch 6: Tilde at EOL ───────────────────────────────────────
-
-#[test]
-fn test_nvim_tilde_at_eol() {
-    // ~ on last char toggles it and cursor stays on last char
-    // Neovim: "abC", col 3 (1-indexed) = col 2. But cursor can't go past EOL
-    // in normal mode so stays at col 2.
-    nvim_case("abc\n", 0, 2, "~", "abC\n", 0, 2);
-}
-
 // ── Phase 4 Batch 6: Miscellaneous edge cases ───────────────────────────
-
-#[test]
-fn test_nvim_d_dollar_on_single_char_line() {
-    nvim_case("a\nbbb\n", 0, 0, "d$", "\nbbb\n", 0, 0);
-}
 
 #[test]
 fn test_nvim_yiw_includes_full_word() {
@@ -30878,30 +30113,6 @@ fn test_nvim_yaw_includes_space() {
 }
 
 #[test]
-fn test_nvim_di_brace_multiline() {
-    // di{ on multiline: linewise inner deletion preserves brace lines
-    nvim_case("if {\n  body\n}\n", 1, 0, "di{", "if {\n}\n", 1, 0);
-}
-
-#[test]
-fn test_nvim_w_across_lines() {
-    // w at end of line moves to start of next line
-    nvim_case("aaa\nbbb\n", 0, 0, "w", "aaa\nbbb\n", 1, 0);
-}
-
-#[test]
-fn test_nvim_b_across_lines() {
-    // b at start of line moves to start of last word on prev line
-    nvim_case("aaa bbb\nccc\n", 1, 0, "b", "aaa bbb\nccc\n", 0, 4);
-}
-
-#[test]
-fn test_nvim_e_across_lines() {
-    // e at end of word on line goes to end of first word on next line
-    nvim_case("aaa\nbbb\n", 0, 2, "e", "aaa\nbbb\n", 1, 2);
-}
-
-#[test]
 fn test_nvim_cit_change_inner_tag() {
     let mut engine = Engine::new();
     engine.buffer_mut().insert(0, "<div>hello</div>\n");
@@ -30909,11 +30120,6 @@ fn test_nvim_cit_change_inner_tag() {
     engine.view_mut().cursor.col = 5;
     engine.feed_keys("citXX<Esc>");
     assert_eq!(engine.buffer().to_string(), "<div>XX</div>\n");
-}
-
-#[test]
-fn test_nvim_2dd_deletes_two_lines() {
-    nvim_case("aaa\nbbb\nccc\nddd\n", 0, 0, "2dd", "ccc\nddd\n", 0, 0);
 }
 
 #[test]
@@ -30944,12 +30150,6 @@ fn test_nvim_p_after_dd_linewise() {
 }
 
 #[test]
-fn test_nvim_xp_swap_chars() {
-    // xp is the classic "swap two characters" idiom
-    nvim_case("abcd\n", 0, 1, "xp", "acbd\n", 0, 2);
-}
-
-#[test]
 fn test_nvim_ddp_swap_lines() {
     // ddp swaps current line with next
     let mut engine = Engine::new();
@@ -30971,11 +30171,6 @@ fn test_nvim_c2w_change_two_words() {
 }
 
 #[test]
-fn test_nvim_d2e_delete_two_word_ends() {
-    nvim_case("one two three\n", 0, 0, "d2e", " three\n", 0, 0);
-}
-
-#[test]
 fn test_nvim_y2w_then_check() {
     let mut engine = Engine::new();
     engine.buffer_mut().insert(0, "one two three\n");
@@ -30983,17 +30178,6 @@ fn test_nvim_y2w_then_check() {
     engine.feed_keys("y2w");
     let (content, _) = engine.registers.get(&'"').unwrap();
     assert_eq!(content, "one two ");
-}
-
-#[test]
-fn test_nvim_dib_same_as_di_paren() {
-    // ib is alias for i(, aB is alias for a{. VimCode: not recognized.
-    nvim_case("(hello)\n", 0, 1, "dib", "()\n", 0, 1);
-}
-
-#[test]
-fn test_nvim_dab_same_as_da_brace() {
-    nvim_case("x{hello}y\n", 0, 2, "daB", "xy\n", 0, 1);
 }
 
 #[test]
@@ -31064,36 +30248,6 @@ fn test_nvim_outdent_with_j_motion() {
 // ── Phase 4 Batch 8: Basic motions & counts ─────────────────────────────
 
 #[test]
-fn test_nvim_0_motion() {
-    nvim_case("  hello world\n", 0, 8, "0", "  hello world\n", 0, 0);
-}
-
-#[test]
-fn test_nvim_caret_motion() {
-    nvim_case("  hello world\n", 0, 8, "^", "  hello world\n", 0, 2);
-}
-
-#[test]
-fn test_nvim_dollar_motion() {
-    nvim_case("hello\n", 0, 0, "$", "hello\n", 0, 4);
-}
-
-#[test]
-fn test_nvim_gg_from_bottom() {
-    nvim_case("aaa\nbbb\nccc\n", 2, 0, "gg", "aaa\nbbb\nccc\n", 0, 0);
-}
-
-#[test]
-fn test_nvim_2g_goto_line() {
-    nvim_case("aaa\nbbb\nccc\n", 0, 0, "2G", "aaa\nbbb\nccc\n", 1, 0);
-}
-
-#[test]
-fn test_nvim_h_at_col0() {
-    nvim_case("abc\n", 0, 0, "h", "abc\n", 0, 0);
-}
-
-#[test]
 fn test_nvim_l_at_eol() {
     let mut engine = Engine::new();
     engine.buffer_mut().insert(0, "abc\n");
@@ -31101,16 +30255,6 @@ fn test_nvim_l_at_eol() {
     engine.view_mut().cursor.col = 2;
     engine.feed_keys("l");
     assert_eq!(engine.view().cursor.col, 2);
-}
-
-#[test]
-fn test_nvim_j_on_last_line() {
-    nvim_case("aaa\nbbb\n", 1, 0, "j", "aaa\nbbb\n", 1, 0);
-}
-
-#[test]
-fn test_nvim_k_on_first_line() {
-    nvim_case("aaa\nbbb\n", 0, 0, "k", "aaa\nbbb\n", 0, 0);
 }
 
 #[test]
@@ -31133,21 +30277,6 @@ fn test_nvim_3k() {
 }
 
 #[test]
-fn test_nvim_4l() {
-    nvim_case("abcdefgh\n", 0, 0, "4l", "abcdefgh\n", 0, 4);
-}
-
-#[test]
-fn test_nvim_3h() {
-    nvim_case("abcdefgh\n", 0, 5, "3h", "abcdefgh\n", 0, 2);
-}
-
-#[test]
-fn test_nvim_2dd_from_middle() {
-    nvim_case("aaa\nbbb\nccc\nddd\n", 1, 0, "2dd", "aaa\nddd\n", 1, 0);
-}
-
-#[test]
 fn test_nvim_3yy_register() {
     let mut engine = Engine::new();
     engine.buffer_mut().insert(0, "aaa\nbbb\nccc\nddd\n");
@@ -31165,11 +30294,6 @@ fn test_nvim_2p_paste_twice() {
     engine.update_syntax();
     engine.feed_keys("yy2p");
     assert_eq!(engine.buffer().to_string(), "aaa\naaa\naaa\nbbb\n");
-}
-
-#[test]
-fn test_nvim_percent_no_bracket() {
-    nvim_case("hello\n", 0, 0, "%", "hello\n", 0, 0);
 }
 
 #[test]
@@ -31197,11 +30321,6 @@ fn test_nvim_ciw_middle_of_word() {
 }
 
 #[test]
-fn test_nvim_d2f_delete_to_second_match() {
-    nvim_case("a.b.c.d\n", 0, 0, "d2f.", "c.d\n", 0, 0);
-}
-
-#[test]
 fn test_nvim_yi_paren_yank_inner() {
     let mut engine = Engine::new();
     engine.buffer_mut().insert(0, "foo(bar baz)end\n");
@@ -31210,12 +30329,6 @@ fn test_nvim_yi_paren_yank_inner() {
     engine.feed_keys("yi(");
     let (content, _) = engine.registers.get(&'"').unwrap();
     assert_eq!(content, "bar baz");
-}
-
-#[test]
-fn test_nvim_3x_delete_chars() {
-    // 3x from col 1 deletes "bcd" → "aef", cursor at col 1 (Neovim col 2)
-    nvim_case("abcdef\n", 0, 1, "3x", "aef\n", 0, 1);
 }
 
 #[test]
@@ -31295,29 +30408,6 @@ fn test_nvim_a_big_append_end_of_line() {
 }
 
 #[test]
-fn test_nvim_di_backtick() {
-    // di` deletes inside backtick pair
-    nvim_case("say `hello` end\n", 0, 5, "di`", "say `` end\n", 0, 5);
-}
-
-#[test]
-#[ignore = "vim deviation: da` trailing space handling differs"]
-fn test_nvim_da_backtick() {
-    // Neovim: "say  end" (double space preserved). VimCode: "say end" (single space).
-    nvim_case("say `hello` end\n", 0, 5, "da`", "say  end\n", 0, 4);
-}
-
-#[test]
-fn test_nvim_d_percent_bracket() {
-    nvim_case("[hello]\n", 0, 0, "d%", "\n", 0, 0);
-}
-
-#[test]
-fn test_nvim_d_percent_brace() {
-    nvim_case("{hello}\n", 0, 0, "d%", "\n", 0, 0);
-}
-
-#[test]
 fn test_nvim_cc_preserves_indent() {
     // cc on indented line: Neovim preserves indent and enters insert
     let mut engine = Engine::new();
@@ -31358,12 +30448,6 @@ fn test_nvim_visual_line_join_count() {
 }
 
 #[test]
-fn test_nvim_dw_multiple_spaces() {
-    // dw on "hello   world": w jumps over spaces, dw deletes word + spaces
-    nvim_case("hello   world\n", 0, 0, "dw", "world\n", 0, 0);
-}
-
-#[test]
 fn test_nvim_cb_change_backward() {
     let mut engine = Engine::new();
     engine.buffer_mut().insert(0, "hello world\n");
@@ -31371,11 +30455,6 @@ fn test_nvim_cb_change_backward() {
     engine.view_mut().cursor.col = 6; // on 'w'
     engine.feed_keys("cbXX<Esc>");
     assert_eq!(engine.buffer().to_string(), "XXworld\n");
-}
-
-#[test]
-fn test_nvim_db_delete_backward() {
-    nvim_case("hello world\n", 0, 6, "db", "world\n", 0, 0);
 }
 
 #[test]
@@ -31387,18 +30466,6 @@ fn test_nvim_yb_yank_backward() {
     engine.feed_keys("yb");
     let (content, _) = engine.registers.get(&'"').unwrap();
     assert_eq!(content, "hello ");
-}
-
-#[test]
-fn test_nvim_d0_at_middle() {
-    // Verified: Neovim 0.12.1 — d0 is exclusive, cursor char NOT included
-    nvim_case("hello world\n", 0, 5, "d0", " world\n", 0, 0);
-}
-
-#[test]
-fn test_nvim_d_caret_with_indent() {
-    // Verified: Neovim 0.12.1 — d^ is exclusive, cursor char NOT included
-    nvim_case("    hello\n", 0, 6, "d^", "    llo\n", 0, 4);
 }
 
 #[test]
@@ -32032,13 +31099,6 @@ fn test_nvim_J_last_line_noop() {
     engine.update_syntax();
     engine.feed_keys("J");
     assert_eq!(engine.buffer().to_string(), "only line\n");
-}
-
-#[test]
-fn test_nvim_J_with_empty_next_line() {
-    // `J` joining with an empty next line inserts NO space. The cursor clamps
-    // back onto the last char of the merged line.
-    nvim_case("hello\n\nworld\n", 0, 0, "J", "hello\nworld\n", 0, 4);
 }
 
 #[test]
@@ -32710,56 +31770,7 @@ fn test_nvim_ctrl_b_page_up() {
 
 // -- Number increment/decrement (Ctrl-A / Ctrl-X) --
 
-#[test]
-fn test_nvim_ctrl_a_basic() {
-    // Ctrl-A increments number under cursor
-    nvim_case("counter = 41\n", 0, 0, "<C-a>", "counter = 42\n", 0, 11);
-}
-
-#[test]
-fn test_nvim_ctrl_a_seeks_forward() {
-    // Ctrl-A finds number to the right if cursor not on number
-    nvim_case("abc 5 def\n", 0, 0, "<C-a>", "abc 6 def\n", 0, 4);
-}
-
-#[test]
-fn test_nvim_ctrl_x_basic() {
-    // Ctrl-X decrements number
-    nvim_case("val = 10\n", 0, 0, "<C-x>", "val = 9\n", 0, 6);
-}
-
-#[test]
-fn test_nvim_ctrl_a_negative_to_positive() {
-    // Ctrl-A on -1 yields 0
-    nvim_case("x = -1\n", 0, 4, "<C-a>", "x = 0\n", 0, 4);
-}
-
-#[test]
-fn test_nvim_ctrl_a_count_prefix() {
-    // 5<C-a> increments by 5
-    nvim_case("n = 10\n", 0, 0, "5<C-a>", "n = 15\n", 0, 5);
-}
-
-#[test]
-fn test_nvim_ctrl_x_count_prefix() {
-    // 3<C-x> decrements by 3
-    nvim_case("n = 10\n", 0, 0, "3<C-x>", "n = 7\n", 0, 4);
-}
-
 // -- Replace mode --
-
-#[test]
-fn test_nvim_R_replaces_chars() {
-    // R enters replace mode; subsequent chars overwrite
-    // Vim: after RXYZ<Esc>, cursor on last replaced char (Z) at col 2. VimCode: col 3.
-    nvim_case("abcdef\n", 0, 0, "RXYZ<Esc>", "XYZdef\n", 0, 2);
-}
-
-#[test]
-fn test_nvim_R_past_eol_appends() {
-    // R past end-of-line appends rather than overwriting
-    nvim_case("ab\n", 0, 0, "RXYZ<Esc>", "XYZ\n", 0, 2);
-}
 
 #[test]
 fn test_nvim_r_replace_with_newline() {
@@ -32772,51 +31783,9 @@ fn test_nvim_r_replace_with_newline() {
     assert_eq!(engine.buffer().to_string(), "ab\ndef\n");
 }
 
-#[test]
-fn test_nvim_r_count_replace() {
-    // 3rX replaces 3 chars with X
-    nvim_case("abcdef\n", 0, 0, "3rX", "XXXdef\n", 0, 2);
-}
-
 // -- Case change --
 
-#[test]
-fn test_nvim_gUU_uppercase_line() {
-    // gUU uppercases current line
-    nvim_case("hello world\n", 0, 0, "gUU", "HELLO WORLD\n", 0, 0);
-}
-
-#[test]
-fn test_nvim_gu_word_motion() {
-    // guw lowercases current word
-    nvim_case("HELLO WORLD\n", 0, 0, "guw", "hello WORLD\n", 0, 0);
-}
-
-#[test]
-fn test_nvim_gU_word_motion() {
-    // gUw uppercases current word
-    nvim_case("hello world\n", 0, 0, "gUw", "HELLO world\n", 0, 0);
-}
-
 // -- Count with motion --
-
-#[test]
-fn test_nvim_count_l_moves_n_chars() {
-    // 5l moves 5 chars right
-    nvim_case("abcdefgh\n", 0, 0, "5l", "abcdefgh\n", 0, 5);
-}
-
-#[test]
-fn test_nvim_count_j_moves_n_lines() {
-    // 3j moves 3 lines down
-    nvim_case("a\nb\nc\nd\ne\n", 0, 0, "3j", "a\nb\nc\nd\ne\n", 3, 0);
-}
-
-#[test]
-fn test_nvim_count_dd_deletes_n_lines() {
-    // 3dd deletes 3 lines
-    nvim_case("a\nb\nc\nd\ne\n", 0, 0, "3dd", "d\ne\n", 0, 0);
-}
 
 #[test]
 fn test_nvim_count_yy_yanks_n_lines() {
@@ -32947,18 +31916,6 @@ fn test_nvim_gt_cycles_tabs() {
 // -- dG / yG / cG: operator + goto-end --
 
 #[test]
-fn test_nvim_dG_delete_to_end() {
-    // dG deletes from current line to end of buffer
-    nvim_case("aaa\nbbb\nccc\nddd\n", 1, 0, "dG", "aaa\n", 0, 0);
-}
-
-#[test]
-fn test_nvim_dgg_delete_to_start() {
-    // dgg deletes from current line to start of buffer
-    nvim_case("aaa\nbbb\nccc\nddd\n", 2, 0, "dgg", "ddd\n", 0, 0);
-}
-
-#[test]
 fn test_nvim_yG_yank_to_end() {
     // yG yanks lines to end of buffer, then p pastes below
     let mut engine = Engine::new();
@@ -32973,71 +31930,9 @@ fn test_nvim_yG_yank_to_end() {
 
 // -- Bigword motions --
 
-#[test]
-fn test_nvim_W_big_word_skips_punct() {
-    // W jumps over punctuation as part of WORD
-    nvim_case("foo.bar baz\n", 0, 0, "W", "foo.bar baz\n", 0, 8);
-}
-
-#[test]
-fn test_nvim_B_big_word_back() {
-    // B jumps back over WORDs
-    nvim_case("foo.bar baz\n", 0, 8, "B", "foo.bar baz\n", 0, 0);
-}
-
-#[test]
-fn test_nvim_E_big_word_end() {
-    // E jumps to end of current WORD
-    nvim_case("foo.bar baz\n", 0, 0, "E", "foo.bar baz\n", 0, 6);
-}
-
-#[test]
-fn test_nvim_gE_big_word_end_back() {
-    // gE jumps backward to end of previous WORD
-    nvim_case("foo.bar baz\n", 0, 10, "gE", "foo.bar baz\n", 0, 6);
-}
-
 // -- f/t/F/T with count --
 
-#[test]
-fn test_nvim_f_count_finds_nth() {
-    // 2fo finds 2nd 'o' forward
-    nvim_case(
-        "hello world, foo\n",
-        0,
-        0,
-        "2fo",
-        "hello world, foo\n",
-        0,
-        7,
-    );
-}
-
-#[test]
-fn test_nvim_F_backward_find() {
-    // Fo finds 'o' backward
-    nvim_case("hello world\n", 0, 10, "Fo", "hello world\n", 0, 7);
-}
-
-#[test]
-fn test_nvim_comma_reverses_f() {
-    // , reverses direction of last f/F/t/T
-    nvim_case("aaa b c b aaa\n", 0, 0, "fb;,", "aaa b c b aaa\n", 0, 4);
-}
-
 // -- % bracket matching --
-
-#[test]
-fn test_nvim_percent_jumps_to_match() {
-    // % jumps from ( to matching )
-    nvim_case("foo (bar baz)\n", 0, 4, "%", "foo (bar baz)\n", 0, 12);
-}
-
-#[test]
-fn test_nvim_percent_square_brackets() {
-    // % matches [ and ]
-    nvim_case("arr[0]\n", 0, 3, "%", "arr[0]\n", 0, 5);
-}
 
 // -- Numbered register retention --
 
@@ -33406,49 +32301,7 @@ fn test_nvim_bn_with_one_buffer_noop_or_msg() {
 
 // -- Motions: word/bigword boundaries --
 
-#[test]
-fn test_nvim_e_word_end_inner() {
-    // e goes to end of current word
-    nvim_case("hello world\n", 0, 0, "e", "hello world\n", 0, 4);
-}
-
-#[test]
-fn test_nvim_e_word_end_from_middle() {
-    // From middle of word, e still goes to end
-    nvim_case("hello world\n", 0, 2, "e", "hello world\n", 0, 4);
-}
-
-#[test]
-fn test_nvim_ge_word_end_backward() {
-    // ge goes to end of previous word
-    nvim_case("hello world\n", 0, 7, "ge", "hello world\n", 0, 4);
-}
-
 // -- Increment / decrement edge cases --
-
-#[test]
-fn test_nvim_ctrl_a_on_hex() {
-    // Ctrl-A on 0x09 → 0x0a (Vim treats 0x-prefix as hex)
-    nvim_case("val=0x09\n", 0, 0, "<C-a>", "val=0x0a\n", 0, 7);
-}
-
-#[test]
-fn test_nvim_ctrl_a_on_hex_cursor_inside() {
-    // Cursor on the final '9' of 0x09; Ctrl-A should still increment hex.
-    nvim_case("v=0x09\n", 0, 5, "<C-a>", "v=0x0a\n", 0, 5);
-}
-
-#[test]
-fn test_nvim_ctrl_x_on_hex_decrement() {
-    // Ctrl-X on 0x10 → 0x0f
-    nvim_case("n=0x10\n", 0, 0, "<C-x>", "n=0x0f\n", 0, 5);
-}
-
-#[test]
-fn test_nvim_ctrl_x_past_zero() {
-    // Ctrl-X on 0 becomes -1
-    nvim_case("n=0\n", 0, 0, "<C-x>", "n=-1\n", 0, 3);
-}
 
 #[test]
 fn test_smarttab_on_tab_at_front_uses_shiftwidth() {
@@ -33508,15 +32361,6 @@ fn test_smarttab_off_backspace_over_indent_removes_one_char() {
     engine.view_mut().cursor.col = 4;
     engine.feed_keys("i<BS><Esc>");
     assert_eq!(engine.buffer().to_string(), "   a\n");
-}
-
-#[test]
-fn test_nrformats_default_does_not_recognize_octal() {
-    // Default 'nrformats' (bin,hex, matching Neovim) does not include
-    // octal: a leading-zero run is decimal, so 007 <C-a> gives 008, not the
-    // octal-arithmetic 010. Verified against real nvim (pins today's
-    // behavior as correct — regression guard for acceptance criterion 4).
-    nvim_case("007\n", 0, 0, "<C-a>", "008\n", 0, 2);
 }
 
 #[test]
@@ -34050,12 +32894,6 @@ fn test_nvim_ctrl_w_H_moves_window_far_left() {
 // -- gu/gU with operator+motion combinations --
 
 #[test]
-fn test_nvim_gU_word_forward() {
-    // gUw uppercases current word forward
-    nvim_case("hello world\n", 0, 0, "gUw", "HELLO world\n", 0, 0);
-}
-
-#[test]
 fn test_nvim_gu_inner_word() {
     // guiw lowercases word under cursor; cursor stays at invocation position in
     // VimCode (Vim moves to start of text object — see #[ignore] test for that nuance).
@@ -34067,41 +32905,9 @@ fn test_nvim_gu_inner_word() {
     assert_eq!(engine.buffer().to_string(), "hello WORLD\n");
 }
 
-#[test]
-fn test_nvim_g_tilde_word() {
-    // g~w toggles case of word
-    nvim_case("Hello\n", 0, 0, "g~w", "hELLO\n", 0, 0);
-}
-
 // -- Counts with operators --
 
-#[test]
-fn test_nvim_count_dw_deletes_n_words() {
-    // 3dw deletes 3 words
-    nvim_case("a b c d e\n", 0, 0, "3dw", "d e\n", 0, 0);
-}
-
-#[test]
-fn test_nvim_count_cw_changes_n_words() {
-    // 2cwXYZ<Esc> changes 2 words to XYZ
-    nvim_case(
-        "aaa bbb ccc ddd\n",
-        0,
-        0,
-        "2cwXYZ<Esc>",
-        "XYZ ccc ddd\n",
-        0,
-        2,
-    );
-}
-
 // -- Text object edges --
-
-#[test]
-fn test_nvim_daw_at_word_boundary() {
-    // daw on "b" of "bar" deletes "bar " — cursor ends on "b" of "baz" (col 4)
-    nvim_case("foo bar baz\n", 0, 4, "daw", "foo baz\n", 0, 4);
-}
 
 #[test]
 fn test_nvim_das_deletes_sentence() {
@@ -34601,12 +33407,6 @@ fn test_nvim_w_at_end_of_file() {
     assert!(engine.view().cursor.line <= 1);
 }
 
-#[test]
-fn test_nvim_b_at_start_of_file() {
-    // b at col 0 line 0 stays put
-    nvim_case("hello\n", 0, 0, "b", "hello\n", 0, 0);
-}
-
 // -- Indent/dedent in visual mode --
 
 #[test]
@@ -34634,11 +33434,6 @@ fn test_nvim_vis_less_dedents_selection() {
 }
 
 // -- Count prefix with r --
-
-#[test]
-fn test_nvim_5rX_replaces_5_chars() {
-    nvim_case("aaaaab\n", 0, 0, "5rX", "XXXXXb\n", 0, 4);
-}
 
 // -- Swap (xp) variations --
 
