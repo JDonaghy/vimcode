@@ -639,10 +639,54 @@ fn test_substitute_confirm_multiline_replacement_shifts_later_line_numbers() {
     assert_eq!(buf(&e), "foo AA\nBB bar\nbaz dev qux\n");
     assert_cursor(&e, 2, 4);
     assert!(
-        e.message.contains("replace with AA\nBB?") || e.message.contains("replace with AA"),
+        e.message.contains("replace with AA\nBB?"),
         "expected the prompt for the second candidate, got {:?}",
         e.message
     );
     press(&mut e, 'y');
     assert_eq!(buf(&e), "foo AA\nBB bar\nbaz AA\nBB qux\n");
+}
+
+#[test]
+fn test_substitute_confirm_aborts_cleanly_when_mouse_click_switches_window_mid_loop() {
+    // Every offset the confirm loop tracks is only ever valid against the
+    // buffer `:s///c` was invoked on. `Engine::mouse_click` switches the
+    // active window/buffer directly -- it has no idea a confirm loop is
+    // running, and doesn't go through `handle_confirm_sub_key` at all. The
+    // next 'y'/'n' must abort the loop instead of splicing buffer A's
+    // stashed offsets into whatever text buffer B happens to hold.
+    let mut e = engine_with("dev dev dev\n");
+    let window_a = e.active_window_id();
+    exec(&mut e, "new");
+    let window_b = e.active_window_id();
+    assert_ne!(window_a, window_b, "`:new` must open a second window");
+
+    e.mouse_click(window_a, 0, 0);
+    exec(&mut e, "%s/dev/qa/gc");
+    assert!(
+        e.message.contains("replace with qa?"),
+        "expected the :s_c prompt, got {:?}",
+        e.message
+    );
+
+    // Click into window B -- same mechanism as the bug report: a split
+    // click mid-loop, bypassing the confirm loop's own key handler.
+    e.mouse_click(window_b, 0, 0);
+    press(&mut e, 'y');
+
+    assert_eq!(
+        buf(&e),
+        "",
+        "the aborted loop must not splice buffer A's offsets into buffer B"
+    );
+    assert!(
+        !e.message.contains("replace with"),
+        "the confirm loop must have aborted, got {:?}",
+        e.message
+    );
+
+    // Buffer A itself is untouched -- the loop never got to confirm
+    // anything before the window switch invalidated it.
+    e.mouse_click(window_a, 0, 0);
+    assert_eq!(buf(&e), "dev dev dev\n");
 }
