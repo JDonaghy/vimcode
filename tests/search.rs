@@ -690,3 +690,67 @@ fn test_substitute_confirm_aborts_cleanly_when_mouse_click_switches_window_mid_l
     e.mouse_click(window_a, 0, 0);
     assert_eq!(buf(&e), "dev dev dev\n");
 }
+
+#[test]
+fn test_substitute_confirm_escape_after_window_switch_reaches_the_new_window() {
+    // Once the user has clicked into another window, the stale confirm loop
+    // must not keep swallowing keys meant for that window: Insert mode
+    // entered there has to be exitable with <Esc>, and buffer A's undo
+    // group must still be closed on buffer A.
+    let mut e = engine_with("dev dev\n");
+    let window_a = e.active_window_id();
+    exec(&mut e, "new");
+    let window_b = e.active_window_id();
+
+    e.mouse_click(window_a, 0, 0);
+    exec(&mut e, "%s/dev/qa/gc");
+    press(&mut e, 'y');
+    assert_eq!(buf(&e), "qa dev\n");
+
+    e.mouse_click(window_b, 0, 0);
+    press(&mut e, 'i');
+    type_chars(&mut e, "hi");
+    press_key(&mut e, "Escape");
+    assert_eq!(e.mode, Mode::Normal, "<Esc> must leave Insert mode in B");
+    assert_eq!(buf(&e), "hi\n", "B must receive the typed text");
+    assert!(!e.message.contains("replace with"), "got {:?}", e.message);
+
+    e.mouse_click(window_a, 0, 0);
+    assert_eq!(buf(&e), "qa dev\n");
+    press(&mut e, 'u');
+    assert_eq!(
+        buf(&e),
+        "dev dev\n",
+        "the confirmed substitution must undo as one step in buffer A"
+    );
+}
+
+#[test]
+fn test_substitute_confirm_n_exhausting_after_window_switch_leaves_other_window_alone() {
+    // A bare 'n' that runs the loop off its last candidate would normally
+    // re-land the cursor and commit the undo group -- after a window switch
+    // that must not touch window B's cursor or undo state.
+    let mut e = engine_with("dev dev\n");
+    let window_a = e.active_window_id();
+    exec(&mut e, "new");
+    let window_b = e.active_window_id();
+    type_chars(&mut e, "ione\ntwo\nthree");
+    press_key(&mut e, "Escape");
+    let b_text = buf(&e);
+
+    e.mouse_click(window_a, 0, 0);
+    exec(&mut e, "%s/dev/qa/gc");
+    press(&mut e, 'y');
+
+    e.mouse_click(window_b, 2, 2);
+    let before = e.cursor().clone();
+    press(&mut e, 'n');
+    assert!(!e.message.contains("replace with"), "got {:?}", e.message);
+    assert_eq!(e.cursor().line, before.line, "B's cursor must not move");
+    assert_eq!(e.cursor().col, before.col, "B's cursor must not move");
+    assert_eq!(buf(&e), b_text);
+
+    e.mouse_click(window_a, 0, 0);
+    press(&mut e, 'u');
+    assert_eq!(buf(&e), "dev dev\n");
+}
