@@ -5258,9 +5258,7 @@ impl Engine {
         };
         let rendered = m.rendered.clone();
         let live_pos = confirm_sub_live_char_pos(state, m.mstart);
-        let line = self.buffer().content.char_to_line(live_pos);
-        let line_start = self.buffer().line_to_char(line);
-        let col = live_pos - line_start;
+        let (line, col) = clamped_line_col(&self.buffer().content, live_pos);
         self.view_mut().cursor.line = line;
         self.view_mut().cursor.col = col;
         self.clamp_cursor_col();
@@ -5379,8 +5377,18 @@ impl Engine {
         if is_first_apply {
             self.start_undo_group_at(first_cursor);
         }
-        if matched_chars > 0 {
-            self.delete_with_undo(live_start, live_start + matched_chars);
+        // Clamp into the live buffer's actual bounds before splicing --
+        // `live_start`/`matched_chars` are only ever correct if every
+        // earlier answer's splice kept the live buffer exactly matching
+        // `state.out`'s running reconstruction (see `confirm_sub_live_char_pos`'s
+        // doc). If that invariant is ever violated this degrades to a
+        // no-op/partial splice instead of panicking the whole editor on an
+        // out-of-bounds range.
+        let max_chars = self.buffer().content.len_chars();
+        let live_start = live_start.min(max_chars);
+        let live_end = (live_start + matched_chars).min(max_chars);
+        if live_end > live_start {
+            self.delete_with_undo(live_start, live_end);
         }
         if !m.rendered.is_empty() {
             self.insert_with_undo(live_start, &m.rendered);
@@ -7050,6 +7058,23 @@ fn confirm_sub_live_char_pos(state: &ConfirmSubState, body_byte_offset: usize) -
     state.out.chars().count() + state.body[state.copied..body_byte_offset].chars().count()
 }
 
+/// Resolve `char_pos` to a `(line, col)` pair against `content`, clamping
+/// into its valid range first instead of trusting the caller's arithmetic.
+/// The confirm loop derives `char_pos` from `confirm_sub_live_char_pos`,
+/// whose whole invariant is that every earlier confirmed answer's splice
+/// left the live buffer exactly matching that running reconstruction -- if
+/// that invariant is ever violated this falls back to the buffer's last
+/// valid position via ropey's non-panicking `try_*` lookups rather than
+/// crashing the whole editor on an out-of-bounds line/char index.
+fn clamped_line_col(content: &ropey::Rope, char_pos: usize) -> (usize, usize) {
+    let pos = char_pos.min(content.len_chars());
+    let line = content
+        .try_char_to_line(pos)
+        .unwrap_or_else(|_| content.len_lines().saturating_sub(1));
+    let line_start = content.try_line_to_char(line).unwrap_or(0);
+    (line, pos.saturating_sub(line_start))
+}
+
 /// Scan `body` for every match `:s///c` should offer to confirm, applying
 /// the exact same global/same-line-dedup/multiline/empty-match-at-eol rules
 /// the non-confirm scan in `run_substitute` uses to decide which matches
@@ -7733,4 +7758,50 @@ fn build_keymap_entries(
         entries.push(entry);
     }
     Some(entries)
+}
+
+#[cfg(test)]
+mod confirm_sub_clamp_tests {
+    use super::clamped_line_col;
+    use ropey::Rope;
+
+    /// A valid in-range position must resolve exactly like the raw ropey
+    /// `char_to_line`/`line_to_char` calls it replaces -- the clamp is a
+    /// no-op on the happy path.
+    #[test]
+    fn clamped_line_col_matches_raw_lookup_in_range() {
+        let rope = Rope::from_str("aaa\nbbb\nccc\n");
+        // Char 5 is 'b' at line 1, col 1 ("aaa\n" is 4 chars).
+        assert_eq!(clamped_line_col(&rope, 5), (1, 1));
+    }
+
+    /// The exact crash this guards against: a char position far beyond the
+    /// buffer's length (the confirm loop's live-position bookkeeping going
+    /// stale) must degrade to the buffer's last valid line/col instead of
+    /// panicking the way raw `Rope::char_to_line`/`Rope::line_to_char` do on
+    /// an out-of-bounds index.
+    #[test]
+    fn clamped_line_col_survives_wildly_out_of_range_position() {
+        // 3 lines, well under the panic report's "line index 56" overshoot.
+        let rope = Rope::from_str("one\ntwo\nthree\n");
+        let (line, col) = clamped_line_col(&rope, 10_000);
+        assert!(
+            line < rope.len_lines(),
+            "clamped line {line} must be a real line in a {}-line rope",
+            rope.len_lines()
+        );
+        // The clamped position itself must also be valid -- round-tripping
+        // it back through the real (panicking) ropey APIs must not panic.
+        let line_start = rope.line_to_char(line);
+        assert!(col <= rope.line(line).len_chars() || line_start + col <= rope.len_chars());
+    }
+
+    /// An empty buffer (every candidate already deleted out from under the
+    /// confirm loop) is the degenerate case of the same guard.
+    #[test]
+    fn clamped_line_col_survives_empty_rope() {
+        let rope = Rope::from_str("");
+        let (line, col) = clamped_line_col(&rope, 42);
+        assert_eq!((line, col), (0, 0));
+    }
 }
