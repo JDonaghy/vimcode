@@ -132,7 +132,10 @@ impl Engine {
         // `:s///c` confirm-loop prompt intercepts all keys while a match is
         // pending an answer — highest priority, same as the other modal-input
         // interceptions below, since none of Normal/Insert/Command-mode dispatch
-        // makes sense mid-prompt.
+        // makes sense mid-prompt. A loop whose buffer is no longer active
+        // (the user clicked into another window) is aborted first, and the
+        // key falls through to normal dispatch for the focused window.
+        self.abort_confirm_sub_if_stale();
         if self.confirm_sub.is_some() {
             return self.handle_confirm_sub_key(key_name, unicode, ctrl);
         }

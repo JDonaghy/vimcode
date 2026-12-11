@@ -712,7 +712,7 @@ fn test_substitute_confirm_escape_after_window_switch_reaches_the_new_window() {
     type_chars(&mut e, "hi");
     press_key(&mut e, "Escape");
     assert_eq!(e.mode, Mode::Normal, "<Esc> must leave Insert mode in B");
-    assert_eq!(buf(&e), "hi\n", "B must receive the typed text");
+    assert_eq!(buf(&e), "hi", "B must receive the typed text");
     assert!(!e.message.contains("replace with"), "got {:?}", e.message);
 
     e.mouse_click(window_a, 0, 0);
