@@ -576,3 +576,73 @@ fn test_substitute_confirm_prompt_swallows_normal_mode_keys() {
     press(&mut e, 'y');
     assert_eq!(buf(&e).trim_end(), "b b");
 }
+
+#[test]
+fn test_substitute_confirm_many_lines_mixed_answers_does_not_panic() {
+    // A wide, many-candidate confirm loop across many lines, answered with
+    // a mix of y/n/a -- regression coverage for the live-position
+    // bookkeeping (`confirm_sub_live_char_pos`/`begin_confirm_sub_prompt`)
+    // that must keep agreeing with the real buffer however many answers
+    // have landed so far, however many lines are involved.
+    let mut lines = String::new();
+    for i in 0..11 {
+        lines.push_str(&format!("dev{i} dev dev\n"));
+    }
+    let mut e = engine_with(&lines);
+    exec(&mut e, "%s/dev/qa/gc");
+    // First few candidates: y, n, y -- exercises both confirmed and
+    // skipped matches shifting later candidates' live positions.
+    press(&mut e, 'y');
+    press(&mut e, 'n');
+    press(&mut e, 'y');
+    // Finish the rest with 'a' ("all remaining") in one shot.
+    press(&mut e, 'a');
+    assert!(
+        !e.message.contains("replace with"),
+        "the loop must have run to completion, got {:?}",
+        e.message
+    );
+    // Each "dev{i}" line has 3 candidates: the "dev" prefix inside "dev{i}"
+    // itself, then two standalone "dev"s. y/n/y decides the first line's
+    // three (confirm, skip, confirm), 'a' takes every remaining one on the
+    // other 10 lines -- so exactly the one skipped match ("n") should
+    // survive anywhere in the buffer.
+    let out = buf(&e);
+    assert_eq!(
+        out.matches("dev").count(),
+        1,
+        "exactly the skipped match ('n') must survive, got: {out:?}"
+    );
+    assert_eq!(out.lines().next().unwrap(), "qa0 dev qa");
+    for line in out.lines().skip(1) {
+        assert!(
+            !line.contains("dev"),
+            "'a' must have replaced every remaining candidate, got: {line:?}"
+        );
+    }
+}
+
+#[test]
+fn test_substitute_confirm_multiline_replacement_shifts_later_line_numbers() {
+    // `\r` in a replacement inserts a literal newline (`expand_replacement`),
+    // growing the live buffer's line count mid-loop -- exactly the
+    // "a multiline match, or a `\r` in the replacement" case
+    // `begin_confirm_sub_prompt`'s doc calls out. The next prompt must land
+    // on the real, post-growth line, not the candidate's frozen original
+    // line number.
+    let mut e = engine_with("foo dev bar\nbaz dev qux\n");
+    exec(&mut e, "%s/dev/AA\\rBB/gc");
+    press(&mut e, 'y');
+    // "foo dev bar" (line 0) became "foo AA" / "BB bar" (lines 0-1), so the
+    // second candidate -- originally on line 1 -- now lives on line 2, at
+    // the same column ("baz " is 4 chars).
+    assert_eq!(buf(&e), "foo AA\nBB bar\nbaz dev qux\n");
+    assert_cursor(&e, 2, 4);
+    assert!(
+        e.message.contains("replace with AA\nBB?") || e.message.contains("replace with AA"),
+        "expected the prompt for the second candidate, got {:?}",
+        e.message
+    );
+    press(&mut e, 'y');
+    assert_eq!(buf(&e), "foo AA\nBB bar\nbaz AA\nBB qux\n");
+}
