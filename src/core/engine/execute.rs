@@ -5449,6 +5449,9 @@ impl Engine {
         let Some(state) = self.confirm_sub.take() else {
             return EngineAction::None;
         };
+        if self.active_buffer_id() != state.buffer_id {
+            return self.abort_confirm_sub_stale(state);
+        }
         // `state.out` + the still-untouched tail of `state.body` from
         // `state.copied` onward is, by construction, exactly what the live
         // buffer already holds at this point (every earlier answer kept
@@ -5518,6 +5521,22 @@ impl Engine {
     /// live buffer and cursor untouched, and closes out the loop's own
     /// undo group on the buffer it actually edited -- never whatever
     /// buffer is active *now*, which is exactly what's wrong.
+    /// If a confirm loop is running but the active buffer is no longer the
+    /// one it started on, abort it and return `true`. Key routing calls this
+    /// before handing a key to the loop, so a stale loop never swallows a
+    /// key meant for the window the user has since focused.
+    pub(crate) fn abort_confirm_sub_if_stale(&mut self) -> bool {
+        let stale = self
+            .confirm_sub
+            .as_ref()
+            .is_some_and(|state| state.buffer_id != self.active_buffer_id());
+        if stale {
+            let state = self.confirm_sub.take().expect("checked Some above");
+            let _ = self.abort_confirm_sub_stale(state);
+        }
+        stale
+    }
+
     fn abort_confirm_sub_stale(&mut self, state: ConfirmSubState) -> EngineAction {
         if state.n_subs > 0 {
             if let Some(buf) = self.buffer_manager.get_mut(state.buffer_id) {
