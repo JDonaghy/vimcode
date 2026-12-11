@@ -4993,6 +4993,7 @@ impl Engine {
                 return EngineAction::None;
             }
             self.confirm_sub = Some(ConfirmSubState {
+                buffer_id: self.active_buffer_id(),
                 body: body.to_string(),
                 matches: candidates,
                 idx: 0,
@@ -5253,11 +5254,24 @@ impl Engine {
         let Some(state) = self.confirm_sub.as_ref() else {
             return EngineAction::None;
         };
+        if self.active_buffer_id() != state.buffer_id {
+            let state = self.confirm_sub.take().expect("checked Some above");
+            return self.abort_confirm_sub_stale(state);
+        }
         let Some(m) = state.matches.get(state.idx) else {
             return self.finish_confirm_sub(true, true);
         };
         let rendered = m.rendered.clone();
         let live_pos = confirm_sub_live_char_pos(state, m.mstart);
+        if live_pos > self.buffer().content.len_chars() {
+            // The buffer is still the one the loop started on, but the
+            // derived position doesn't fit it (its content changed in
+            // place, e.g. an autoread reload) -- abort instead of parking
+            // the cursor at a clamped spot and showing a prompt the user
+            // might answer `y` to against text that isn't actually there.
+            let state = self.confirm_sub.take().expect("checked Some above");
+            return self.abort_confirm_sub_stale(state);
+        }
         let (line, col) = clamped_line_col(&self.buffer().content, live_pos);
         self.view_mut().cursor.line = line;
         self.view_mut().cursor.col = col;
@@ -5341,6 +5355,10 @@ impl Engine {
         let Some(mut state) = self.confirm_sub.take() else {
             return;
         };
+        if self.active_buffer_id() != state.buffer_id {
+            self.abort_confirm_sub_stale(state);
+            return;
+        }
         let Some(m) = state.matches.get(state.idx).cloned() else {
             self.confirm_sub = Some(state);
             return;
@@ -5354,6 +5372,16 @@ impl Engine {
         // sits between `state.copied` and this match's start.
         let live_start = confirm_sub_live_char_pos(&state, m.mstart);
         let matched_chars = state.body[m.mstart..m.mend].chars().count();
+        // The buffer is still the one the loop started on (checked above),
+        // but its content may have changed in place since (e.g. an
+        // autoread reload) -- if the computed range doesn't fit,
+        // splicing it anyway would silently corrupt whatever text sits at
+        // the clamped position, so abort instead of clamping.
+        let max_chars = self.buffer().content.len_chars();
+        if live_start > max_chars || live_start + matched_chars > max_chars {
+            self.abort_confirm_sub_stale(state);
+            return;
+        }
         let is_first_apply = state.n_subs == 0;
         let first_cursor = Cursor {
             line: m.sline,
@@ -5377,18 +5405,8 @@ impl Engine {
         if is_first_apply {
             self.start_undo_group_at(first_cursor);
         }
-        // Clamp into the live buffer's actual bounds before splicing --
-        // `live_start`/`matched_chars` are only ever correct if every
-        // earlier answer's splice kept the live buffer exactly matching
-        // `state.out`'s running reconstruction (see `confirm_sub_live_char_pos`'s
-        // doc). If that invariant is ever violated this degrades to a
-        // no-op/partial splice instead of panicking the whole editor on an
-        // out-of-bounds range.
-        let max_chars = self.buffer().content.len_chars();
-        let live_start = live_start.min(max_chars);
-        let live_end = (live_start + matched_chars).min(max_chars);
-        if live_end > live_start {
-            self.delete_with_undo(live_start, live_end);
+        if matched_chars > 0 {
+            self.delete_with_undo(live_start, live_start + matched_chars);
         }
         if !m.rendered.is_empty() {
             self.insert_with_undo(live_start, &m.rendered);
@@ -5479,6 +5497,37 @@ impl Engine {
             self.message.clear();
         }
 
+        if let Some(next) = state.chained {
+            let next = next.trim().to_string();
+            if !next.is_empty() {
+                return self.execute_command(&next);
+            }
+        }
+        EngineAction::None
+    }
+
+    /// Abort the confirm loop: either the active buffer differs from the
+    /// one it started on (a mouse click, tab switch or sidebar selection
+    /// focused a different buffer), or it's still the right buffer but its
+    /// content doesn't fit the loop's stashed offsets (e.g. an autoread
+    /// reload rewrote it in place). Either way, every offset stashed in
+    /// `state` (`mstart`/`mend`, `state.out`'s running reconstruction,
+    /// `state.copied`) is only valid against the buffer and content the
+    /// loop opened against; splicing them in anyway risks silently
+    /// corrupting unrelated text instead of failing cleanly. Leaves the
+    /// live buffer and cursor untouched, and closes out the loop's own
+    /// undo group on the buffer it actually edited -- never whatever
+    /// buffer is active *now*, which is exactly what's wrong.
+    fn abort_confirm_sub_stale(&mut self, state: ConfirmSubState) -> EngineAction {
+        if state.n_subs > 0 {
+            if let Some(buf) = self.buffer_manager.get_mut(state.buffer_id) {
+                buf.finish_undo_group(Cursor {
+                    line: state.cur,
+                    col: 0,
+                });
+            }
+        }
+        self.message = "Interrupted: :s///c cancelled, the active buffer changed".to_string();
         if let Some(next) = state.chained {
             let next = next.trim().to_string();
             if !next.is_empty() {
@@ -6998,6 +7047,12 @@ pub(crate) struct ConfirmSubMatch {
 /// `Engine::confirm_sub` between keystrokes; see that field's doc and the
 /// "confirm loop" section of `impl Engine` in this file for how it's driven.
 pub(crate) struct ConfirmSubState {
+    /// The buffer `:s///c` was invoked against — every offset below is
+    /// only ever valid against *this* buffer's live content. Checked on
+    /// every step so a mouse click, tab switch or sidebar selection that
+    /// focuses a *different* buffer mid-loop aborts the loop instead of
+    /// splicing stale offsets into whatever buffer is active now.
+    buffer_id: BufferId,
     /// The buffer's text at the moment `:s///c` was invoked, sans its
     /// trailing `\n` (that trailing newline, if any, is never touched by
     /// the confirm loop -- every match lives inside `body`, and each
@@ -7784,16 +7839,10 @@ mod confirm_sub_clamp_tests {
     fn clamped_line_col_survives_wildly_out_of_range_position() {
         // 3 lines, well under the panic report's "line index 56" overshoot.
         let rope = Rope::from_str("one\ntwo\nthree\n");
-        let (line, col) = clamped_line_col(&rope, 10_000);
-        assert!(
-            line < rope.len_lines(),
-            "clamped line {line} must be a real line in a {}-line rope",
-            rope.len_lines()
-        );
-        // The clamped position itself must also be valid -- round-tripping
-        // it back through the real (panicking) ropey APIs must not panic.
-        let line_start = rope.line_to_char(line);
-        assert!(col <= rope.line(line).len_chars() || line_start + col <= rope.len_chars());
+        // Clamps to the rope's very last char position: `len_lines()` is 4
+        // (the trailing empty line after the final "\n"), so that's
+        // line 3, col 0.
+        assert_eq!(clamped_line_col(&rope, 10_000), (3, 0));
     }
 
     /// An empty buffer (every candidate already deleted out from under the
