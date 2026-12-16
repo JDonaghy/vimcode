@@ -1634,6 +1634,95 @@ mod tests {
         }
     }
 
+    /// A 30k-line diff scrolled and edited deep inside the file still paints
+    /// both panes on the same rows: shared lines on one row each, the inserted
+    /// lines opposite blank filler.
+    #[test]
+    fn large_diff_keeps_both_panes_row_aligned_after_motions_and_an_edit_via_gtk_driver() {
+        let dir = std::env::temp_dir().join("vimcode_gtk_diff_large");
+        std::fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("left.txt");
+        let f2 = dir.join("right.txt");
+        let (mut left, mut right) = (String::new(), String::new());
+        for i in 0..30_000 {
+            left.push_str(&format!("row{i:05}\n"));
+            right.push_str(&if i == 15_000 {
+                "changed_row\n".to_string()
+            } else {
+                format!("row{i:05}\n")
+            });
+            if i == 15_200 {
+                right.push_str("inserted_a\ninserted_b\n");
+            }
+        }
+        std::fs::write(&f1, left).unwrap();
+        std::fs::write(&f2, right).unwrap();
+        let mut engine = Engine::new();
+        engine
+            .open_file_with_mode(&f1, crate::core::engine::OpenMode::Permanent)
+            .unwrap();
+        engine.execute_command(&format!("diffsplit {}", f2.display()));
+        engine.diff_toggle_hide_unchanged();
+        let (a, b) = engine.diff_window_pair.unwrap();
+        engine.active_tab_mut().active_window = a;
+        let mut h = harness(engine, 1400, 900);
+        h.driver.tick();
+        h.driver.render();
+
+        let assert_aligned = |h: &Harness<_>, ctx: &str| {
+            let (ra, rb) = (painted_rows(h, a), painted_rows(h, b));
+            let mut shared = 0;
+            for (i, (l, r)) in ra.iter().zip(&rb).enumerate() {
+                if l.starts_with("row") && r.starts_with("row") {
+                    assert_eq!(l, r, "{ctx}: row {i} differs\nleft: {ra:?}\nright: {rb:?}");
+                    shared += 1;
+                }
+                if r.starts_with("inserted_") {
+                    assert!(
+                        l.is_empty(),
+                        "{ctx}: row {i} must be blank opposite {r}\nleft: {ra:?}\nright: {rb:?}"
+                    );
+                }
+            }
+            assert!(shared > 5, "{ctx}: too few shared rows\nleft: {ra:?}");
+        };
+
+        h.driver.type_char(':');
+        for c in "15200".chars() {
+            h.driver.type_char(c);
+        }
+        h.driver.press_named(quadraui::NamedKey::Enter);
+        for _ in 0..3 {
+            h.driver.type_char('j');
+        }
+        assert!(
+            painted_rows(&h, b)
+                .iter()
+                .any(|r| r.starts_with("inserted_a")),
+            "precondition: the inserted lines must be painted: {:?}",
+            painted_rows(&h, b)
+        );
+        assert_aligned(&h, "after the jump");
+        for step in 0..30 {
+            h.driver.type_char(if step % 3 == 2 { 'k' } else { 'j' });
+        }
+        assert_aligned(&h, "after j/k");
+        h.driver.ctrl_char('e');
+        h.driver.ctrl_char('y');
+        assert_aligned(&h, "after scrolling");
+
+        for c in "iZ".chars() {
+            h.driver.type_char(c);
+        }
+        h.driver.press_named(quadraui::NamedKey::Escape);
+        assert!(
+            painted_rows(&h, a).iter().any(|r| r.starts_with("Zrow15")),
+            "the typed text must be painted: {:?}",
+            painted_rows(&h, a)
+        );
+        assert_aligned(&h, "after the edit");
+    }
+
     /// Text of line `i` on `side` (`'l'` or `'r'`) of the wrapped pair: lines
     /// 10 and 20 differ between the panes and wrap into a different number of
     /// rows on each side, line 30 is a long line both sides share. Long lines

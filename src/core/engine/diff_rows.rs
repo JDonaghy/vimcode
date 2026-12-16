@@ -23,9 +23,20 @@ use std::sync::Arc;
 /// panes' wrap widths and their text revisions.
 type HeightsKey = (bool, usize, usize, Option<DiffPaneSignature>);
 
+/// Marks a source line absent from an aligned sequence in a [`LineRows`] index.
+const NO_ROW: usize = usize::MAX;
+
+/// A window's source-line-to-aligned-row index and the aligned data
+/// (revision, length) it was built from.
+pub(crate) struct LineRows {
+    tag: (u64, usize),
+    rows: Arc<Vec<usize>>,
+}
+
 /// A cached painted-row list and the inputs it was built from.
 pub(crate) struct PaintedRows {
     key: (u64, bool, Option<HeightsKey>),
+    /// The window's closed folds in the order the view holds them.
     folds: Vec<(usize, usize)>,
     rows: Option<Arc<Vec<usize>>>,
     heights: Option<Arc<Vec<u16>>>,
@@ -59,8 +70,6 @@ impl Engine {
             return None;
         }
         let view = &self.windows.get(&window_id)?.view;
-        let mut folds: Vec<(usize, usize)> = view.folds.iter().map(|f| (f.start, f.end)).collect();
-        folds.sort_unstable();
         let heights_key = self.diff_heights_key(window_id);
         let key = (
             self.diff_aligned_rev,
@@ -69,7 +78,12 @@ impl Engine {
         );
         let mut reusable_heights = None;
         if let Some(c) = self.diff_painted_rows_cache.borrow().get(&window_id) {
-            if c.key == key && c.folds == folds {
+            let same_folds = c
+                .folds
+                .iter()
+                .copied()
+                .eq(view.folds.iter().map(|f| (f.start, f.end)));
+            if c.key == key && same_folds {
                 return Some((c.rows.clone(), c.heights.clone()));
             }
             if c.key.0 == key.0 && c.key.2 == key.2 {
@@ -78,6 +92,9 @@ impl Engine {
         }
         self.diff_painted_row_rebuilds
             .set(self.diff_painted_row_rebuilds.get() + 1);
+        let raw_folds: Vec<(usize, usize)> = view.folds.iter().map(|f| (f.start, f.end)).collect();
+        let mut folds = raw_folds.clone();
+        folds.sort_unstable();
         let heights = match (reusable_heights, heights_key) {
             (Some(h), _) => h,
             (None, Some(k)) => self.build_diff_row_heights(k),
@@ -97,7 +114,7 @@ impl Engine {
             window_id,
             PaintedRows {
                 key,
-                folds,
+                folds: raw_folds,
                 rows: rows.clone(),
                 heights: heights.clone(),
                 last_real,
@@ -290,11 +307,8 @@ impl Engine {
 
     /// Aligned row holding source `line` of `window_id`.
     pub(crate) fn diff_row_of_line(&self, window_id: WindowId, line: usize) -> Option<usize> {
-        let aligned = self.diff_aligned.get(&window_id)?;
-        let row = aligned.iter().position(|e| e.source_line == Some(line));
-        self.diff_aligned_scan_steps
-            .set(self.diff_aligned_scan_steps.get() + row.map_or(aligned.len(), |r| r + 1));
-        row
+        let index = self.diff_line_index(window_id)?;
+        index.get(line).copied().filter(|&row| row != NO_ROW)
     }
 
     /// First aligned row of `window_id` whose source line is at or after
@@ -304,13 +318,50 @@ impl Engine {
         window_id: WindowId,
         line: usize,
     ) -> Option<usize> {
-        let aligned = self.diff_aligned.get(&window_id)?;
-        let row = aligned
+        let index = self.diff_line_index(window_id)?;
+        index
+            .get(line..)?
             .iter()
-            .position(|e| e.source_line.is_some_and(|l| l >= line));
+            .copied()
+            .find(|&row| row != NO_ROW)
+    }
+
+    /// Aligned row of each source line of `window_id` (`NO_ROW` for a line the
+    /// sequence does not hold). Built once per aligned sequence.
+    fn diff_line_index(&self, window_id: WindowId) -> Option<Arc<Vec<usize>>> {
+        let aligned = self.diff_aligned.get(&window_id)?;
+        let tag = (self.diff_aligned_rev, aligned.len());
+        if let Some(c) = self.diff_line_rows_cache.borrow().get(&window_id) {
+            if c.tag == tag {
+                return Some(c.rows.clone());
+            }
+        }
         self.diff_aligned_scan_steps
-            .set(self.diff_aligned_scan_steps.get() + row.map_or(aligned.len(), |r| r + 1));
-        row
+            .set(self.diff_aligned_scan_steps.get() + aligned.len());
+        let mut rows: Vec<usize> = Vec::new();
+        for (row, line) in aligned
+            .iter()
+            .enumerate()
+            .filter_map(|(row, e)| e.source_line.map(|l| (row, l)))
+        {
+            if line >= rows.len() {
+                rows.resize(line + 1, NO_ROW);
+            }
+            if rows[line] == NO_ROW {
+                rows[line] = row;
+            }
+        }
+        let rows = Arc::new(rows);
+        let mut cache = self.diff_line_rows_cache.borrow_mut();
+        cache.retain(|id, _| self.windows.contains_key(id));
+        cache.insert(
+            window_id,
+            LineRows {
+                tag,
+                rows: rows.clone(),
+            },
+        );
+        Some(rows)
     }
 
     /// First real source line at or after aligned `row`, falling back to the
