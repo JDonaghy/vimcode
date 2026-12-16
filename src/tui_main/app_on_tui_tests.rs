@@ -1263,6 +1263,106 @@ mod tests {
             );
         }
 
+        /// A 30k-line diff scrolled and edited deep inside the file still paints
+        /// both panes on the same rows: shared lines side by side, the inserted
+        /// lines opposite blank filler.
+        #[test]
+        fn large_diff_keeps_both_panes_row_aligned_after_motions_and_an_edit_via_shell_app() {
+            let dir =
+                std::env::temp_dir().join(format!("vimcode_tui_diff_large_{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let f1 = dir.join("left.txt");
+            let f2 = dir.join("right.txt");
+            let (mut left, mut right) = (String::new(), String::new());
+            for i in 0..30_000 {
+                left.push_str(&format!("row{i:05}\n"));
+                right.push_str(&if i == 15_000 {
+                    "changed_row\n".to_string()
+                } else {
+                    format!("row{i:05}\n")
+                });
+                if i == 15_200 {
+                    right.push_str("inserted_a\ninserted_b\n");
+                }
+            }
+            std::fs::write(&f1, left).unwrap();
+            std::fs::write(&f2, right).unwrap();
+            let mut engine = plain_engine();
+            engine
+                .open_file_with_mode(&f1, crate::core::engine::OpenMode::Permanent)
+                .unwrap();
+            engine.execute_command(&format!("diffsplit {}", f2.display()));
+            engine.diff_toggle_hide_unchanged();
+            let mut h = harness_no_sidebar(engine);
+            let driver = &mut h.driver;
+
+            let assert_aligned = |driver: &quadraui::tui::testing::TuiDriver<_>, ctx: &str| {
+                let screen = driver.screen().to_string();
+                let rows: Vec<&str> = screen.lines().collect();
+                let mut shared = 0;
+                for row in &rows {
+                    if let Some(at) = row.find("row15") {
+                        let tail = &row[at + 3..];
+                        if let Some(second) = tail.find("row15") {
+                            assert_eq!(
+                                &row[at..at + 8],
+                                &tail[second..second + 8],
+                                "{ctx}: panes disagree on a row; screen:\n{screen}"
+                            );
+                            shared += 1;
+                        }
+                    }
+                    if row.contains("inserted_a") || row.contains("inserted_b") {
+                        assert_eq!(
+                            row.matches("inserted_").count(),
+                            1,
+                            "{ctx}: an inserted line must have filler opposite; screen:\n{screen}"
+                        );
+                        assert!(
+                            !row.contains("row15"),
+                            "{ctx}: an inserted line must sit opposite filler; screen:\n{screen}"
+                        );
+                    }
+                }
+                assert!(shared > 2, "{ctx}: too few shared rows; screen:\n{screen}");
+            };
+
+            // The idle tick hands the engine the painted pane geometry.
+            driver.tick();
+            driver.type_char(':');
+            for c in "15200".chars() {
+                driver.type_char(c);
+            }
+            driver.press_named(quadraui::NamedKey::Enter);
+            for _ in 0..3 {
+                driver.type_char('j');
+            }
+            assert!(
+                driver.screen_has("inserted_a"),
+                "precondition: the inserted lines must be painted; screen:\n{}",
+                driver.screen()
+            );
+            assert_aligned(driver, "after the jump");
+            for step in 0..30 {
+                driver.type_char(if step % 3 == 2 { 'k' } else { 'j' });
+            }
+            assert_aligned(driver, "after j/k");
+            driver.ctrl_char('e');
+            driver.ctrl_char('y');
+            assert_aligned(driver, "after scrolling");
+
+            for c in "iZ".chars() {
+                driver.type_char(c);
+            }
+            driver.press_named(quadraui::NamedKey::Escape);
+            assert!(
+                driver.screen_has("Zrow15"),
+                "the typed text must be painted; screen:\n{}",
+                driver.screen()
+            );
+            assert_aligned(driver, "after the edit");
+        }
+
         /// With unchanged sections hidden, editing the changed line of a diff
         /// pane to equal the other side must leave the typed text on screen and
         /// no diff highlight behind.
