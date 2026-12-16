@@ -469,9 +469,19 @@ impl Engine {
         self.ensure_cursor_visible();
     }
 
-    /// Synchronise the scroll_top of scroll-bound window pairs.
-    /// Called after every key that may move the cursor or scroll, and also
-    /// after direct scroll_top mutations (e.g. scrollbar drag).
+    /// Mirror the active window's scroll position onto its scroll-bound
+    /// partners. Called after every key that may move the cursor or scroll.
+    /// To sync from a window other than the active one (wheel over an
+    /// unfocused pane, scrollbar drag), use [`Self::sync_scroll_binds_from`].
+    pub fn sync_scroll_binds(&mut self) {
+        let active_id = self.active_window_id();
+        self.sync_scroll_binds_from(active_id);
+    }
+
+    /// Overwrite the scroll position of every window scroll-bound to
+    /// `source_id` with `source_id`'s own, leaving `source_id` untouched.
+    /// Does nothing when no windows are scroll-bound or `source_id` is not an
+    /// open window.
     ///
     /// In aligned-diff mode, also stamps `view.aligned_top` on both panes
     /// to a single shared aligned-row index so the render starts both
@@ -479,28 +489,27 @@ impl Engine {
     /// hunk drifts the panes by `(adds − removes)` rows of every prior
     /// hunk because `scroll_top` (a buffer line) cannot identify a
     /// padding row uniquely.
-    pub fn sync_scroll_binds(&mut self) {
-        if self.scroll_bind_pairs.is_empty() {
+    pub fn sync_scroll_binds_from(&mut self, source_id: WindowId) {
+        if self.scroll_bind_pairs.is_empty() || !self.windows.contains_key(&source_id) {
             return;
         }
-        let active_id = self.active_window_id();
-        let active_win = &self.windows[&active_id];
-        let active_scroll = active_win.view.scroll_top;
-        let active_buf_id = active_win.buffer_id;
-        let active_lines = self
+        let source_win = &self.windows[&source_id];
+        let source_scroll = source_win.view.scroll_top;
+        let source_buf_id = source_win.buffer_id;
+        let source_lines = self
             .buffer_manager
-            .get(active_buf_id)
+            .get(source_buf_id)
             .map(|s| s.buffer.len_lines())
             .unwrap_or(1)
             .max(1);
 
-        // Pre-compute the active pane's effective aligned-row index from
+        // Pre-compute the source pane's effective aligned-row index from
         // its scroll_top using the same seek + backup-over-padding logic
         // the render uses, so both sides see one consistent index.
-        let active_aligned_top: Option<usize> = self.diff_aligned.get(&active_id).map(|aligned| {
+        let source_aligned_top: Option<usize> = self.diff_aligned.get(&source_id).map(|aligned| {
             let seek_idx = aligned
                 .iter()
-                .position(|e| e.source_line.is_some_and(|l| l >= active_scroll))
+                .position(|e| e.source_line.is_some_and(|l| l >= source_scroll))
                 .unwrap_or(aligned.len().saturating_sub(1));
             let mut k = seek_idx;
             while k > 0 && aligned[k - 1].source_line.is_none() {
@@ -509,16 +518,16 @@ impl Engine {
             k
         });
 
-        // Stamp active's aligned_top up front; mirror onto partners below.
-        if let Some(w) = self.windows.get_mut(&active_id) {
-            w.view.aligned_top = active_aligned_top;
+        // Stamp the source's aligned_top up front; mirror onto partners below.
+        if let Some(w) = self.windows.get_mut(&source_id) {
+            w.view.aligned_top = source_aligned_top;
         }
 
         let pairs = self.scroll_bind_pairs.clone();
         for (a, b) in pairs {
-            let partner = if a == active_id {
+            let partner = if a == source_id {
                 Some(b)
-            } else if b == active_id {
+            } else if b == source_id {
                 Some(a)
             } else {
                 None
@@ -527,12 +536,12 @@ impl Engine {
                 let partner_buf_id = self.windows.get(&pid).map(|w| w.buffer_id);
                 let is_md_pair = partner_buf_id.is_some_and(|pb| {
                     self.md_preview_links.contains_key(&pb)
-                        || self.md_preview_links.contains_key(&active_buf_id)
+                        || self.md_preview_links.contains_key(&source_buf_id)
                 });
                 // Compute partner's target (line + aligned_top) ahead of
                 // taking a mutable borrow on the partner window.
                 let partner_aligned_target: Option<(usize, usize)> =
-                    match (active_aligned_top, self.diff_aligned.get(&pid)) {
+                    match (source_aligned_top, self.diff_aligned.get(&pid)) {
                         (Some(k), Some(partner_aligned)) if !partner_aligned.is_empty() => {
                             let line = if k < partner_aligned.len() {
                                 partner_aligned[k..]
@@ -563,7 +572,7 @@ impl Engine {
                             .map(|s| s.buffer.len_lines())
                             .unwrap_or(1)
                             .max(1);
-                        let ratio = active_scroll as f64 / active_lines as f64;
+                        let ratio = source_scroll as f64 / source_lines as f64;
                         w.view.scroll_top = ((ratio * partner_lines as f64).round() as usize)
                             .min(partner_lines.saturating_sub(1));
                         w.view.aligned_top = None;
@@ -571,7 +580,7 @@ impl Engine {
                         w.view.scroll_top = partner_line;
                         w.view.aligned_top = Some(aligned_top);
                     } else {
-                        w.view.scroll_top = active_scroll;
+                        w.view.scroll_top = source_scroll;
                         w.view.aligned_top = None;
                     }
                 }

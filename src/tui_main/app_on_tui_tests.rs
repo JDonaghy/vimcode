@@ -12829,6 +12829,169 @@ mod tests {
                 "hovering to scroll must not move focus"
             );
         }
+
+        /// `rowNNNN` / `extra` tokens on each screen row, left to right. Two
+        /// side-by-side diff panes show up as two tokens on one row, a filler
+        /// row as a single token with a blank pane opposite.
+        fn diff_screen_rows(screen: &str) -> Vec<Vec<String>> {
+            screen
+                .lines()
+                .map(|row| {
+                    row.split(|c: char| !c.is_ascii_alphanumeric())
+                        .filter(|t| {
+                            *t == "extra"
+                                || (t.len() == 7
+                                    && t.starts_with("row")
+                                    && t[3..].bytes().all(|b| b.is_ascii_digit()))
+                        })
+                        .map(str::to_string)
+                        .collect()
+                })
+                .filter(|toks: &Vec<String>| !toks.is_empty())
+                .collect()
+        }
+
+        /// Diff pair whose right file is the left with `edit.0` replaced by `edit.1`,
+        /// opened in a harness with no sidebar. Returns the harness plus the
+        /// (focused, unfocused) window ids.
+        fn diff_harness(
+            name: &str,
+            unfold: bool,
+            edit: (&str, &str),
+        ) -> (
+            crate::harness::ConformanceHarness<
+                quadraui::tui::testing::TuiDriver<impl quadraui::AppLogic>,
+            >,
+            crate::core::WindowId,
+            crate::core::WindowId,
+        ) {
+            use crate::core::engine::OpenMode;
+            let dir = std::env::temp_dir().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let f1 = dir.join("left.txt");
+            let f2 = dir.join("right.txt");
+            let left: String = (0..300).map(|i| format!("row{i:04}\n")).collect();
+            let right = left.replace(edit.0, edit.1);
+            std::fs::write(&f1, &left).unwrap();
+            std::fs::write(&f2, &right).unwrap();
+            let mut engine = plain_engine();
+            engine
+                .open_file_with_mode(&f1, OpenMode::Permanent)
+                .unwrap();
+            engine.execute_command(&format!("diffsplit {}", f2.display()));
+            if unfold {
+                engine.diff_toggle_hide_unchanged();
+            }
+            let (a, b) = engine.diff_window_pair.unwrap();
+            let focused = engine.active_window_id();
+            let mut h = harness_no_sidebar(engine);
+            h.driver.render();
+            (h, focused, if focused == a { b } else { a })
+        }
+
+        fn wheel_over_window(
+            h: &mut crate::harness::ConformanceHarness<
+                quadraui::tui::testing::TuiDriver<impl quadraui::AppLogic>,
+            >,
+            window: crate::core::WindowId,
+        ) {
+            let rect = h
+                .screen_layout
+                .borrow()
+                .as_ref()
+                .and_then(|s| s.windows.iter().find(|w| w.window_id == window))
+                .map(|w| w.rect)
+                .expect("the hovered diff pane must have painted a rect");
+            h.driver.dispatch(UiEvent::Scroll {
+                widget: None,
+                position: Point::new(
+                    (rect.x + rect.width / 2.0) as f32,
+                    (rect.y + rect.height / 2.0) as f32,
+                ),
+                delta: ScrollDelta::new(0.0, -1.0),
+            });
+        }
+
+        /// A wheel over the non-focused pane of a diff pair must scroll both
+        /// panes: the screen's top rows show the same line in both panes, and
+        /// the filler row has a blank pane opposite the inserted line.
+        #[test]
+        fn wheel_over_inactive_unfolded_diff_pane_keeps_both_panes_aligned_on_screen() {
+            let (mut h, _focused, hovered) = diff_harness(
+                "vimcode_tui_diff_wheel_unfolded",
+                true,
+                ("row0003\n", "extra\nrow0003\n"),
+            );
+            let before = diff_screen_rows(&h.driver.screen());
+            assert_eq!(before[0], ["row0000", "row0000"], "panes start at the top");
+
+            wheel_over_window(&mut h, hovered);
+
+            let rows = diff_screen_rows(&h.driver.screen());
+            assert_eq!(
+                rows[0],
+                ["extra"],
+                "the inserted line is on the top row with a blank pane opposite"
+            );
+            assert_eq!(
+                rows[1],
+                ["row0003", "row0003"],
+                "the next line sits on the same row in both panes"
+            );
+            assert!(
+                rows.iter().all(|r| r.len() == 2 || r == &["extra"]),
+                "every other row pairs one line from each pane: {rows:?}"
+            );
+            for pair in rows.iter().filter(|r| r.len() == 2) {
+                assert_eq!(pair[0], pair[1], "panes disagree on a row: {rows:?}");
+            }
+        }
+
+        /// Same, with the unchanged sections folded (the default diff view).
+        #[test]
+        fn wheel_over_inactive_folded_diff_pane_keeps_both_panes_aligned_on_screen() {
+            let (mut h, _focused, hovered) = diff_harness(
+                "vimcode_tui_diff_wheel_folded",
+                false,
+                ("row0100\n", "row9100\n"),
+            );
+            wheel_over_window(&mut h, hovered);
+            let rows = diff_screen_rows(&h.driver.screen());
+            assert_ne!(rows[0], ["row0000", "row0000"], "the wheel must scroll");
+            for pair in rows.iter().filter(|r| r.len() == 2) {
+                let changed_row = pair.contains(&"row0100".to_string());
+                assert!(
+                    changed_row || pair[0] == pair[1],
+                    "panes disagree on a row: {rows:?}"
+                );
+            }
+        }
+
+        /// After `:diffoff` the panes are independent: the wheel scrolls only
+        /// the pane under the pointer.
+        #[test]
+        fn wheel_after_diffoff_scrolls_only_the_hovered_pane_on_screen() {
+            let (mut h, _focused, hovered) = diff_harness(
+                "vimcode_tui_diff_wheel_diffoff",
+                false,
+                ("row0003\n", "extra\nrow0003\n"),
+            );
+            h.engine.borrow_mut().execute_command("diffoff");
+            h.driver.render();
+
+            wheel_over_window(&mut h, hovered);
+
+            let rows = diff_screen_rows(&h.driver.screen());
+            assert!(
+                rows[0].contains(&"row0000".to_string()) && rows[0].len() == 2,
+                "the other pane must stay at the top: {:?}",
+                rows[0]
+            );
+            assert_ne!(
+                rows[0][0], rows[0][1],
+                "the hovered pane must have scrolled"
+            );
+        }
     }
 
     // ─────────────────────────────────────────────────────────────────────────

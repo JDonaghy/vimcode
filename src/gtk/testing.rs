@@ -1270,6 +1270,158 @@ mod tests {
         }
     }
 
+    /// Diff pair whose right file is the left with `edit.0` replaced by
+    /// `edit.1`. Returns the harness plus the (focused, unfocused) window ids. The
+    /// panes start with unchanged sections folded; `unfold` toggles that off.
+    fn diff_harness(
+        name: &str,
+        unfold: bool,
+        edit: (&str, &str),
+    ) -> (
+        Harness<impl AppLogic>,
+        crate::core::WindowId,
+        crate::core::WindowId,
+    ) {
+        let dir = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("left.txt");
+        let f2 = dir.join("right.txt");
+        let left: String = (0..300).map(|i| format!("row{i:04}\n")).collect();
+        std::fs::write(&f1, &left).unwrap();
+        std::fs::write(&f2, left.replace(edit.0, edit.1)).unwrap();
+        let mut engine = Engine::new();
+        engine
+            .open_file_with_mode(&f1, crate::core::engine::OpenMode::Permanent)
+            .unwrap();
+        engine.execute_command(&format!("diffsplit {}", f2.display()));
+        if unfold {
+            engine.diff_toggle_hide_unchanged();
+        }
+        let (a, b) = engine.diff_window_pair.unwrap();
+        let focused = engine.active_window_id();
+        let h = harness(engine, 1400, 900);
+        (h, focused, if focused == a { b } else { a })
+    }
+
+    /// Text of each row `window` painted, trailing whitespace trimmed; a
+    /// diff filler row is the empty string.
+    fn painted_rows(h: &Harness<impl AppLogic>, window: crate::core::WindowId) -> Vec<String> {
+        let layout = h.screen_layout.borrow();
+        layout
+            .as_ref()
+            .and_then(|s| s.windows.iter().find(|w| w.window_id == window))
+            .map(|w| {
+                w.lines
+                    .iter()
+                    .map(|l| l.raw_text.trim_end().to_string())
+                    .collect()
+            })
+            .expect("the diff pane must have been painted")
+    }
+
+    fn wheel_down_over(h: &mut Harness<impl AppLogic>, window: crate::core::WindowId) {
+        let (x, y) = h
+            .window_center(window)
+            .expect("the hovered diff pane must have been painted");
+        h.driver.dispatch(UiEvent::Scroll {
+            widget: None,
+            position: Point::new(x, y),
+            delta: ScrollDelta::new(0.0, -1.0),
+        });
+    }
+
+    /// After a wheel over one pane, the other pane must paint the same line
+    /// on every row, with an empty row opposite an inserted line. A row whose text was
+    /// edited legitimately differs.
+    fn assert_panes_row_aligned(
+        h: &Harness<impl AppLogic>,
+        a: crate::core::WindowId,
+        b: crate::core::WindowId,
+    ) {
+        let (ra, rb) = (painted_rows(h, a), painted_rows(h, b));
+        let n = ra.len().min(rb.len());
+        assert!(n > 2, "both panes must paint rows");
+        for i in 0..n {
+            assert!(
+                ra[i] == rb[i]
+                    || ra[i].is_empty()
+                    || rb[i].is_empty()
+                    || ra[i] == "row0100"
+                    || rb[i] == "row0100",
+                "row {i} differs between panes: {:?} vs {:?}",
+                ra[i],
+                rb[i]
+            );
+        }
+    }
+
+    /// A wheel over the non-focused pane of a diff pair scrolls both panes:
+    /// the painted top rows match, with the filler row blank opposite the
+    /// inserted line.
+    #[test]
+    fn wheel_over_inactive_unfolded_diff_pane_keeps_both_panes_aligned_via_gtk_driver() {
+        let (mut h, focused, hovered) = diff_harness(
+            "vimcode_gtk_diff_wheel_unfolded",
+            true,
+            ("row0003\n", "extra\nrow0003\n"),
+        );
+        assert_eq!(painted_rows(&h, hovered)[0], "row0000");
+
+        wheel_down_over(&mut h, hovered);
+
+        let (hov, foc) = (painted_rows(&h, hovered), painted_rows(&h, focused));
+        let pair = |extra_side: &Vec<String>, plain: &Vec<String>| {
+            assert_eq!(extra_side[0], "extra");
+            assert_eq!(plain[0], "", "filler row opposite the inserted line");
+            assert_eq!(extra_side[1], "row0003");
+            assert_eq!(plain[1], "row0003");
+        };
+        if hov[0] == "extra" {
+            pair(&hov, &foc);
+        } else {
+            pair(&foc, &hov);
+        }
+        assert_panes_row_aligned(&h, hovered, focused);
+    }
+
+    /// Same, with the unchanged sections folded (the default diff view).
+    #[test]
+    fn wheel_over_inactive_folded_diff_pane_keeps_both_panes_aligned_via_gtk_driver() {
+        let (mut h, focused, hovered) = diff_harness(
+            "vimcode_gtk_diff_wheel_folded",
+            false,
+            ("row0100\n", "row9100\n"),
+        );
+        let before = painted_rows(&h, hovered);
+
+        wheel_down_over(&mut h, hovered);
+
+        assert_ne!(painted_rows(&h, hovered), before, "the wheel must scroll");
+        assert_panes_row_aligned(&h, hovered, focused);
+    }
+
+    /// After `:diffoff` the wheel scrolls only the pane under the pointer.
+    #[test]
+    fn wheel_after_diffoff_scrolls_only_the_hovered_pane_via_gtk_driver() {
+        let (mut h, focused, hovered) = diff_harness(
+            "vimcode_gtk_diff_wheel_diffoff",
+            false,
+            ("row0003\n", "extra\nrow0003\n"),
+        );
+        h.engine.borrow_mut().execute_command("diffoff");
+        h.driver.render();
+        let untouched = painted_rows(&h, focused);
+
+        wheel_down_over(&mut h, hovered);
+
+        assert_eq!(painted_rows(&h, focused), untouched, "other pane stays put");
+        assert_ne!(
+            painted_rows(&h, hovered)[0],
+            untouched[0],
+            "hovered pane scrolls"
+        );
+    }
+
     /// Scrolling the wheel **down** must move the viewport **down**.
     ///
     /// Drives the *real* GDK translator (`gdk_scroll_to_uievent`, re-exported
