@@ -376,7 +376,7 @@ impl Engine {
 
     /// Positions, among `rows`, of the first and last screen row of the
     /// cursor's line, and of the row holding the cursor column.
-    fn diff_cursor_span(
+    pub(crate) fn diff_cursor_span(
         &self,
         window_id: WindowId,
         rows: &[usize],

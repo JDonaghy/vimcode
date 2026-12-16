@@ -37383,6 +37383,117 @@ fn test_diff_cursor_stays_in_viewport_across_wrapped_lines() {
                              cursor row {cur} outside [{top}, {})",
                             top + 10
                         );
+                        if let Some(why) = diff_cursor_row_violation(&engine, win) {
+                            panic!(
+                                "hidden={hidden} so={scrolloff} side={side} {key} {step}: {why}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Describes where `win`'s cursor segment sits relative to its viewport, or
+/// `None` when the row holding the cursor is painted inside the viewport.
+fn diff_cursor_row_violation(engine: &Engine, win: WindowId) -> Option<String> {
+    let rows = engine.diff_painted_rows(win).unwrap();
+    let top = engine.diff_top_position(win, &rows).unwrap();
+    let (_, _, cur) = engine.diff_cursor_span(win, &rows).unwrap();
+    let vp = engine.windows[&win].view.viewport_lines;
+    if cur < top || cur >= top + vp {
+        let v = &engine.windows[&win].view;
+        Some(format!(
+            "cursor row {cur} outside [{top}, {}) (line {} col {})",
+            top + vp,
+            v.cursor.line,
+            v.cursor.col
+        ))
+    } else {
+        None
+    }
+}
+
+/// Wheel scrolling one row at a time, down the file and back up, from either
+/// pane, leaves the cursor's own screen row inside the viewport with every
+/// scrolloff and in both views.
+#[test]
+fn test_diff_wheel_keeps_cursor_row_in_viewport_across_wrapped_lines() {
+    for hidden in [false, true] {
+        for scrolloff in [0usize, 5, 999] {
+            for side in 0..2 {
+                let (mut engine, a, b) = diff_wrap_engine("vimcode_diff_wrap_wheel_cursor", hidden);
+                engine.settings.scrolloff = scrolloff;
+                let win = if side == 0 { a } else { b };
+                engine.active_tab_mut().active_window = win;
+                let n = engine.diff_painted_rows(win).unwrap().len();
+                for (delta, name) in [(1isize, "down"), (-1, "up")] {
+                    for step in 0..n {
+                        engine.scroll_viewport_with_cursor_for_window(win, delta, 1);
+                        if let Some(why) = diff_cursor_row_violation(&engine, win) {
+                            panic!(
+                                "hidden={hidden} so={scrolloff} side={side} wheel {name} {step}: {why}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Scroll and jump commands on wrapped diff lines leave the cursor's own
+/// screen row inside the viewport, with every scrolloff, in both views and
+/// from either pane.
+#[test]
+fn test_diff_scroll_commands_keep_cursor_row_in_viewport_across_wrapped_lines() {
+    enum K {
+        Ctrl(char),
+        Keys(&'static str),
+    }
+    let cmds = [
+        ("<C-d>", K::Ctrl('d')),
+        ("<C-u>", K::Ctrl('u')),
+        ("<C-e>", K::Ctrl('e')),
+        ("<C-y>", K::Ctrl('y')),
+        ("<C-f>", K::Ctrl('f')),
+        ("<C-b>", K::Ctrl('b')),
+        ("zt", K::Keys("zt")),
+        ("zz", K::Keys("zz")),
+        ("zb", K::Keys("zb")),
+        ("G", K::Keys("G")),
+        ("gg", K::Keys("gg")),
+    ];
+    for hidden in [false, true] {
+        for scrolloff in [0usize, 5, 999] {
+            for side in 0..2 {
+                for ((name, cmd), col) in cmds.iter().flat_map(|c| [(c, '0'), (c, '$')]) {
+                    let (mut engine, a, b) =
+                        diff_wrap_engine("vimcode_diff_wrap_scroll_cmds", hidden);
+                    engine.settings.scrolloff = scrolloff;
+                    let win = if side == 0 { a } else { b };
+                    engine.active_tab_mut().active_window = win;
+                    // Start part way down so both directions have room, with the
+                    // cursor at the line start or, via `$`, in its last segment.
+                    for _ in 0..7 {
+                        press_char(&mut engine, 'j');
+                    }
+                    press_char(&mut engine, col);
+                    for rep in 0..14 {
+                        match cmd {
+                            K::Ctrl(c) => press_ctrl(&mut engine, *c),
+                            K::Keys(k) => k.chars().for_each(|c| press_char(&mut engine, c)),
+                        }
+                        // Move between repeats so each press starts elsewhere.
+                        if rep % 3 == 2 {
+                            press_char(&mut engine, 'j');
+                        }
+                        if let Some(why) = diff_cursor_row_violation(&engine, win) {
+                            panic!(
+                                "hidden={hidden} so={scrolloff} side={side} {name} from {col} #{rep}: {why}"
+                            );
+                        }
                     }
                 }
             }
