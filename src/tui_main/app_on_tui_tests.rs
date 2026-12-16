@@ -13112,6 +13112,52 @@ mod tests {
                 .collect()
         }
 
+        /// Diff pair of 40 shared lines where one file also ends with five
+        /// `insNNN` lines (`extra_on_right`: the right file grew, otherwise the
+        /// left file has a tail the right file deleted).
+        fn tail_fixture(
+            name: &str,
+            extra_on_right: bool,
+            hidden: bool,
+        ) -> (
+            crate::harness::ConformanceHarness<
+                quadraui::tui::testing::TuiDriver<impl quadraui::AppLogic>,
+            >,
+            crate::core::WindowId,
+            crate::core::WindowId,
+        ) {
+            use crate::core::engine::OpenMode;
+            let dir = std::env::temp_dir().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let f1 = dir.join("left.txt");
+            let f2 = dir.join("right.txt");
+            let shared: String = (0..40).map(|i| format!("ln{i:03}\n")).collect();
+            let tail: String = (0..5).map(|i| format!("ins{i:03}\n")).collect();
+            let (left, right) = if extra_on_right {
+                (shared.clone(), format!("{shared}{tail}"))
+            } else {
+                (format!("{shared}{tail}"), shared)
+            };
+            std::fs::write(&f1, left).unwrap();
+            std::fs::write(&f2, right).unwrap();
+            let mut engine = plain_engine();
+            engine
+                .open_file_with_mode(&f1, OpenMode::Permanent)
+                .unwrap();
+            engine.execute_command(&format!("diffsplit {}", f2.display()));
+            if !hidden {
+                engine.diff_toggle_hide_unchanged();
+            }
+            assert_eq!(engine.diff_unchanged_hidden, hidden);
+            let (a, b) = engine.diff_window_pair.unwrap();
+            engine.active_tab_mut().active_window = a;
+            let mut h = harness_no_sidebar(engine);
+            h.driver.render();
+            h.driver.tick();
+            h.driver.render();
+            (h, a, b)
+        }
+
         fn wheel_down(
             h: &mut crate::harness::ConformanceHarness<
                 quadraui::tui::testing::TuiDriver<impl quadraui::AppLogic>,
@@ -13300,6 +13346,99 @@ mod tests {
                 let up = pane_tokens(&h, a);
                 assert_eq!(up, start, "hidden={hidden}: <C-u> must undo <C-d>");
                 assert_cursor_line_painted(&h, a, &format!("hidden={hidden} after <C-u>"));
+            }
+        }
+
+        /// Scrolling to the end, from either pane, shows the last painted row
+        /// at the top of both panes: the pane that has the tail paints its last
+        /// line there and the other pane paints a blank filler row, so the
+        /// panes end level whichever side has the tail and in both views.
+        #[test]
+        fn scrolling_to_the_end_leaves_both_panes_level() {
+            for hidden in [false, true] {
+                for extra_on_right in [true, false] {
+                    for side in 0..2 {
+                        let (mut h, a, b) =
+                            tail_fixture("vimcode_tui_diff_tail_end", extra_on_right, hidden);
+                        let win = if side == 0 { a } else { b };
+                        for _ in 0..40 {
+                            wheel_down(&mut h, win);
+                        }
+                        let (left, right) = (pane_tokens(&h, a), pane_tokens(&h, b));
+                        let (tail_pane, bare_pane) = if extra_on_right {
+                            (&right, &left)
+                        } else {
+                            (&left, &right)
+                        };
+                        let ctx = format!(
+                            "hidden={hidden} right_tail={extra_on_right} side={side}\nleft: {left:?}\nright: {right:?}"
+                        );
+                        assert_eq!(
+                            tail_pane.first(),
+                            Some(&Some("ins004".to_string())),
+                            "the last row of the tail must lead the pane: {ctx}"
+                        );
+                        assert!(
+                            bare_pane.iter().all(Option::is_none),
+                            "the pane without the tail must show only filler: {ctx}"
+                        );
+                        assert!(
+                            tail_pane.iter().skip(1).all(Option::is_none),
+                            "nothing may paint below the last row: {ctx}"
+                        );
+                    }
+                }
+            }
+        }
+
+        /// With the last shared line and the whole tail in view, the filler
+        /// rows opposite the tail are painted below the last shared line in the
+        /// pane without the tail, so both panes' rows line up one for one, and
+        /// the cursor line stays painted from `j` through `G`.
+        #[test]
+        fn tail_rows_sit_opposite_the_blank_filler() {
+            for hidden in [false, true] {
+                for extra_on_right in [true, false] {
+                    let (mut h, a, b) =
+                        tail_fixture("vimcode_tui_diff_tail_rows", extra_on_right, hidden);
+                    h.driver.type_char('G');
+                    h.driver.render();
+                    h.driver.tick();
+                    let (left, right) = (pane_tokens(&h, a), pane_tokens(&h, b));
+                    let (tail_pane, bare_pane) = if extra_on_right {
+                        (&right, &left)
+                    } else {
+                        (&left, &right)
+                    };
+                    let ctx = format!(
+                        "hidden={hidden} right_tail={extra_on_right}\nleft: {left:?}\nright: {right:?}"
+                    );
+                    let first = tail_pane
+                        .iter()
+                        .position(|t| t.as_deref() == Some("ins000"))
+                        .unwrap_or_else(|| panic!("the tail must be painted: {ctx}"));
+                    for k in 0..5 {
+                        assert_eq!(
+                            tail_pane[first + k].as_deref(),
+                            Some(format!("ins{k:03}").as_str()),
+                            "{ctx}"
+                        );
+                        assert!(
+                            bare_pane[first + k].is_none(),
+                            "filler opposite ins{k}: {ctx}"
+                        );
+                    }
+                    assert_eq!(
+                        bare_pane[first - 1].as_deref(),
+                        Some("ln039"),
+                        "the last shared line sits just above the filler: {ctx}"
+                    );
+                    assert_eq!(tail_pane[first - 1].as_deref(), Some("ln039"), "{ctx}");
+                    for key in ['j', 'k', 'j', 'j'] {
+                        h.driver.type_char(key);
+                        assert_cursor_line_painted(&h, a, &format!("{ctx} after {key}"));
+                    }
+                }
             }
         }
     }
