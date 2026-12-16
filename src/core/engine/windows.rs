@@ -455,7 +455,7 @@ impl Engine {
 
         let buf_id = self.buffer_manager.create();
         if let Some(state) = self.buffer_manager.get_mut(buf_id) {
-            state.buffer.content = ropey::Rope::from_str(&lines.join("\n"));
+            state.buffer.content = ropey::Rope::from_str(&lines.join("\n")).into();
             state.dirty = false;
             state.scratch_name = Some(scratch_name.to_string());
         }
@@ -530,7 +530,7 @@ impl Engine {
         };
         let buf_id = window.buffer_id;
         if let Some(state) = self.buffer_manager.get_mut(buf_id) {
-            state.buffer.content = ropey::Rope::from_str(&lines.join("\n"));
+            state.buffer.content = ropey::Rope::from_str(&lines.join("\n")).into();
             state.dirty = false;
         }
     }

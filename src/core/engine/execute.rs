@@ -499,6 +499,12 @@ impl Engine {
     }
 
     pub fn execute_command(&mut self, cmd: &str) -> EngineAction {
+        let action = self.execute_command_dispatch(cmd);
+        self.refresh_diff_if_pair_changed();
+        action
+    }
+
+    fn execute_command_dispatch(&mut self, cmd: &str) -> EngineAction {
         // Save for @: repeat (before normalization, using trimmed original).
         // `prev_ex_command` is the value *before* this overwrite — the ":"
         // register's true value while this command runs (`:h quote_:`):

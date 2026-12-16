@@ -9512,7 +9512,7 @@ fn test_set_display_all() {
 fn make_diff_engine(diff_text: &str) -> Engine {
     let mut engine = Engine::new();
     let content = ropey::Rope::from_str(diff_text);
-    engine.active_buffer_state_mut().buffer.content = content;
+    engine.active_buffer_state_mut().buffer.content = content.into();
     engine
 }
 
@@ -9585,7 +9585,7 @@ fn test_bracket_c_pending_key_routing() {
 #[test]
 fn test_open_diff_peek_no_hunks() {
     let mut engine = Engine::new();
-    engine.buffer_mut().content = ropey::Rope::from_str("hello\nworld\n");
+    engine.buffer_mut().content = ropey::Rope::from_str("hello\nworld\n").into();
     engine.update_syntax();
     engine.open_diff_peek();
     assert!(engine.diff_peek.is_none());
@@ -9595,7 +9595,7 @@ fn test_open_diff_peek_no_hunks() {
 #[test]
 fn test_open_diff_peek_with_hunks() {
     let mut engine = Engine::new();
-    engine.buffer_mut().content = ropey::Rope::from_str("line1\nline2\nline3\n");
+    engine.buffer_mut().content = ropey::Rope::from_str("line1\nline2\nline3\n").into();
     engine.update_syntax();
 
     // Simulate having diff hunks cached on the buffer.
@@ -9698,7 +9698,7 @@ fn test_diff_peek_key_unknown_closes() {
 #[test]
 fn test_jump_next_hunk_with_git_diff() {
     let mut engine = Engine::new();
-    engine.buffer_mut().content = ropey::Rope::from_str("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n");
+    engine.buffer_mut().content = ropey::Rope::from_str("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n").into();
     engine.update_syntax();
     // Simulate git_diff: lines 2-3 changed, line 7 changed.
     let bid = engine.active_window().buffer_id;
@@ -9730,7 +9730,7 @@ fn test_jump_next_hunk_with_git_diff() {
 #[test]
 fn test_jump_prev_hunk_with_git_diff() {
     let mut engine = Engine::new();
-    engine.buffer_mut().content = ropey::Rope::from_str("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n");
+    engine.buffer_mut().content = ropey::Rope::from_str("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n").into();
     engine.update_syntax();
     let bid = engine.active_window().buffer_id;
     if let Some(state) = engine.buffer_manager.get_mut(bid) {
@@ -9761,7 +9761,7 @@ fn test_jump_prev_hunk_with_git_diff() {
 #[test]
 fn test_gd_uppercase_opens_diff_peek() {
     let mut engine = Engine::new();
-    engine.buffer_mut().content = ropey::Rope::from_str("line1\nline2\n");
+    engine.buffer_mut().content = ropey::Rope::from_str("line1\nline2\n").into();
     engine.update_syntax();
     // First keypress sets pending_key to 'g'.
     engine.handle_key("g", Some('g'), false);
@@ -9778,7 +9778,7 @@ fn test_gd_uppercase_opens_diff_peek() {
 #[test]
 fn test_diff_peek_command() {
     let mut engine = Engine::new();
-    engine.buffer_mut().content = ropey::Rope::from_str("line1\nline2\n");
+    engine.buffer_mut().content = ropey::Rope::from_str("line1\nline2\n").into();
     engine.update_syntax();
     engine.execute_command("DiffPeek");
     assert!(
@@ -9801,7 +9801,7 @@ fn test_deleted_git_line_status_variant_exists() {
 
 fn make_paragraph_engine(text: &str) -> Engine {
     let mut engine = Engine::new();
-    engine.buffer_mut().content = ropey::Rope::from_str(text);
+    engine.buffer_mut().content = ropey::Rope::from_str(text).into();
     engine.update_syntax();
     engine
 }
@@ -10405,7 +10405,8 @@ fn test_run_project_replace_skip_dirty() {
     let path = dir.join("sample.txt");
     let mut engine = Engine::open(&path);
     // Dirty the buffer
-    engine.buffer_mut().content = ropey::Rope::from_str("hello world (modified)\nanother line\n");
+    engine.buffer_mut().content =
+        ropey::Rope::from_str("hello world (modified)\nanother line\n").into();
     engine
         .buffer_manager
         .get_mut(engine.active_buffer_id())
@@ -10500,7 +10501,7 @@ fn test_lsp_jump_diagnostics_navigation() {
     // Create a buffer with some content
     let text = "line 0\nline 1\nline 2\nline 3\nline 4\n";
     let buf = engine.buffer_mut();
-    buf.content = ropey::Rope::from_str(text);
+    buf.content = ropey::Rope::from_str(text).into();
     // Set file_path on the buffer
     engine.active_buffer_state_mut().file_path = Some(PathBuf::from("/tmp/test.rs"));
 
@@ -12295,7 +12296,7 @@ fn test_capital_o_then_escape_with_no_text_leaves_a_truly_empty_line() {
 
 fn make_tag_engine(html: &str) -> Engine {
     let mut engine = Engine::new();
-    engine.buffer_mut().content = ropey::Rope::from_str(html);
+    engine.buffer_mut().content = ropey::Rope::from_str(html).into();
     engine.update_syntax();
     engine
 }
@@ -17922,7 +17923,7 @@ fn test_ensure_cursor_visible_wrap_scrolls_down() {
     engine.settings.wrap = true;
     // Fill buffer with 20 short lines so the content exists.
     let text = (0..20).map(|i| format!("line {i}\n")).collect::<String>();
-    engine.buffer_mut().content = ropey::Rope::from_str(&text);
+    engine.buffer_mut().content = ropey::Rope::from_str(&text).into();
     // Viewport: 10 lines of 80 cols
     engine.view_mut().viewport_lines = 10;
     engine.view_mut().viewport_cols = 80;
@@ -17942,7 +17943,7 @@ fn test_ensure_cursor_visible_wrap_scrolls_up() {
     let mut engine = Engine::new();
     engine.settings.wrap = true;
     let text = (0..20).map(|i| format!("line {i}\n")).collect::<String>();
-    engine.buffer_mut().content = ropey::Rope::from_str(&text);
+    engine.buffer_mut().content = ropey::Rope::from_str(&text).into();
     engine.view_mut().viewport_lines = 10;
     engine.view_mut().viewport_cols = 80;
     engine.view_mut().scroll_top = 15;
@@ -17968,7 +17969,7 @@ fn test_ensure_cursor_visible_wrap_respects_scrolloff_downward() {
     engine.settings.wrap = true;
     engine.settings.scrolloff = 5;
     let text = (0..60).map(|i| format!("line {i}\n")).collect::<String>();
-    engine.buffer_mut().content = ropey::Rope::from_str(&text);
+    engine.buffer_mut().content = ropey::Rope::from_str(&text).into();
     engine.view_mut().viewport_lines = 10;
     engine.view_mut().viewport_cols = 80;
     engine.view_mut().scroll_top = 0;
@@ -17989,7 +17990,7 @@ fn test_ensure_cursor_visible_wrap_respects_scrolloff_upward() {
     engine.settings.wrap = true;
     engine.settings.scrolloff = 5;
     let text = (0..60).map(|i| format!("line {i}\n")).collect::<String>();
-    engine.buffer_mut().content = ropey::Rope::from_str(&text);
+    engine.buffer_mut().content = ropey::Rope::from_str(&text).into();
     engine.view_mut().viewport_lines = 10;
     engine.view_mut().viewport_cols = 80;
     engine.view_mut().scroll_top = 20;
@@ -18030,7 +18031,7 @@ fn test_ensure_cursor_visible_wrap_scrolloff_counts_visual_rows_not_buffer_lines
     let mut engine = Engine::new();
     engine.settings.wrap = true;
     engine.settings.scrolloff = 1;
-    engine.buffer_mut().content = ropey::Rope::from_str(&text);
+    engine.buffer_mut().content = ropey::Rope::from_str(&text).into();
     engine.view_mut().viewport_lines = 5;
     engine.view_mut().viewport_cols = 10;
     engine.view_mut().scroll_top = 0;

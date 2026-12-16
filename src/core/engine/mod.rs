@@ -2887,6 +2887,15 @@ struct PluginTimerEntry {
     seq: u64,
 }
 
+/// `(buffer id, text revision)` for each of the two diff panes.
+pub(crate) type DiffPaneSignature = (
+    (crate::core::buffer::BufferId, u64),
+    (crate::core::buffer::BufferId, u64),
+);
+
+/// Inclusive `(start, end)` buffer-line ranges of closed folds.
+pub(crate) type FoldRanges = Vec<(usize, usize)>;
+
 pub struct Engine {
     // --- Multi-buffer/window state ---
     pub buffer_manager: BufferManager,
@@ -3723,6 +3732,11 @@ pub struct Engine {
     /// row to a real buffer line or a padding filler so that matching content
     /// appears at the same row on both sides of a diff split.
     pub diff_aligned: HashMap<WindowId, Vec<AlignedDiffEntry>>,
+    /// Buffer ids and text revisions of the two diff panes as of the last
+    /// `compute_diff`, used to detect edits to a diffed buffer.
+    diff_pane_snapshot: Option<DiffPaneSignature>,
+    /// Fold regions last applied per diff window to hide unchanged sections.
+    diff_fold_applied: HashMap<WindowId, FoldRanges>,
     /// Whether unchanged sections in the diff view are hidden (folded).
     pub diff_unchanged_hidden: bool,
 
@@ -5453,6 +5467,8 @@ impl Engine {
             diff_window_pair: None,
             diff_results: HashMap::new(),
             diff_aligned: HashMap::new(),
+            diff_pane_snapshot: None,
+            diff_fold_applied: HashMap::new(),
             diff_unchanged_hidden: false,
             sc_diff_rx: None,
             sc_diff_pending_win: None,
@@ -6093,6 +6109,9 @@ impl Engine {
     ///   gesture is separate feature work.
     pub fn poll_idle(&mut self) -> bool {
         let mut redraw = false;
+        // Catch-all for edits that bypass `handle_key` / `execute_command`
+        // (mouse and paste actions, LSP edits, plugin edits, reloads).
+        redraw |= self.refresh_diff_after_external_edit();
         redraw |= self.process_pending_sidebar();
         redraw |= self.flush_cursor_move_hook();
         redraw |= self.flush_cursor_moved_event();
@@ -7001,6 +7020,8 @@ impl Engine {
     /// aligned-row index after the user exits diff mode.
     pub(crate) fn clear_all_diff_alignment(&mut self) {
         self.diff_aligned.clear();
+        self.diff_pane_snapshot = None;
+        self.diff_fold_applied.clear();
         for w in self.windows.values_mut() {
             w.view.aligned_top = None;
         }
