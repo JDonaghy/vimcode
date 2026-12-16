@@ -37042,8 +37042,9 @@ fn test_diff_trailing_filler_after_a_hunk_keeps_counts_equal() {
     }
 }
 
-/// Wheel-scrolling to the end, from either pane, leaves both panes pinned to
-/// the same last row, and the cursor sits on a real line in each.
+/// Wheel-scrolling to the end, from either pane, pins both panes to the row of
+/// the shorter pane's last real line, with the cursor on a real line in each,
+/// and scrolling back returns to the top.
 #[test]
 fn test_diff_scrolling_to_the_end_leaves_panes_level() {
     for hidden in [false, true] {
@@ -37053,13 +37054,13 @@ fn test_diff_scrolling_to_the_end_leaves_panes_level() {
                     diff_tail_engine("vimcode_diff_tail_scroll", 30, 5, extra_on_right, hidden);
                 let win = if side == 0 { a } else { b };
                 engine.active_tab_mut().active_window = win;
-                let last = engine.diff_aligned[&a].len() - 1;
+                let limit = diff_last_real_row(&engine, a).min(diff_last_real_row(&engine, b));
                 for _ in 0..80 {
                     engine.scroll_viewport_with_cursor_for_window(win, 1, 3);
                 }
                 let ctx = format!("hidden={hidden} right_tail={extra_on_right} side={side}");
-                assert_eq!(engine.diff_top_row(a), Some(last), "{ctx}: left top");
-                assert_eq!(engine.diff_top_row(b), Some(last), "{ctx}: right top");
+                assert_eq!(engine.diff_top_row(a), Some(limit), "{ctx}: left top");
+                assert_eq!(engine.diff_top_row(b), Some(limit), "{ctx}: right top");
                 for id in [a, b] {
                     let line = engine.windows[&id].view.cursor.line;
                     assert!(
