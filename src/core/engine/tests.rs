@@ -37579,6 +37579,198 @@ fn test_diff_scroll_commands_keep_cursor_row_in_viewport_across_wrapped_lines() 
     }
 }
 
+/// Diff pair without wrapping: 60 lines with changed, deleted and inserted
+/// lines at several places, so the folded view has several hunks separated by
+/// collapsed regions and filler rows.
+fn diff_folded_engine(tag: &str, hidden: bool, viewport: usize) -> (Engine, WindowId, WindowId) {
+    let dir = test_temp_path(tag);
+    std::fs::create_dir_all(&dir).unwrap();
+    let f1 = dir.join("left.txt");
+    let f2 = dir.join("right.txt");
+    let mut left = String::new();
+    let mut right = String::new();
+    for i in 0..60 {
+        match i {
+            10 | 11 | 40 | 55 => {
+                left.push_str(&format!("left changed {i}\n"));
+                right.push_str(&format!("right changed {i}\n"));
+            }
+            25 => left.push_str("only left 25\n"),
+            26 => {
+                right.push_str("only right 26a\nonly right 26b\n");
+                left.push_str(&format!("line {i}\n"));
+                right.push_str(&format!("line {i}\n"));
+            }
+            _ => {
+                left.push_str(&format!("line {i}\n"));
+                right.push_str(&format!("line {i}\n"));
+            }
+        }
+    }
+    std::fs::write(&f1, left).unwrap();
+    std::fs::write(&f2, right).unwrap();
+    let mut engine = Engine::new();
+    engine
+        .open_file_with_mode(&f1, OpenMode::Permanent)
+        .unwrap();
+    engine.execute_command(&format!("diffsplit {}", f2.display()));
+    if !hidden {
+        engine.diff_toggle_hide_unchanged();
+    }
+    assert_eq!(engine.diff_unchanged_hidden, hidden);
+    let (a, b) = engine.diff_window_pair.unwrap();
+    for id in [a, b] {
+        let w = engine.windows.get_mut(&id).unwrap();
+        w.view.viewport_lines = viewport;
+        w.view.scroll_top = 0;
+        w.view.cursor.line = 0;
+    }
+    engine.sync_scroll_binds();
+    (engine, a, b)
+}
+
+/// `G`, `<C-u>`, `<C-u>`, `<C-b>` in a 4-row folded diff viewport with
+/// `scrolloff=5` leaves the cursor on a painted row.
+#[test]
+fn test_diff_cursor_painted_after_g_ctrl_u_ctrl_u_ctrl_b_with_big_scrolloff() {
+    let (mut engine, a, _) = diff_folded_engine("vimcode_diff_so_repro", true, 4);
+    engine.settings.scrolloff = 5;
+    engine.active_tab_mut().active_window = a;
+    press_char(&mut engine, 'G');
+    for key in ['u', 'u', 'b'] {
+        press_ctrl(&mut engine, key);
+        if let Some(why) = diff_cursor_row_violation(&engine, a) {
+            panic!("after <C-{key}>: {why}");
+        }
+    }
+}
+
+/// Diff pair whose right file ends in a tail of `tail` extra lines, so the
+/// left pane ends in a run of filler rows that can be taller than the
+/// viewport.
+fn diff_filler_tail_engine(
+    tag: &str,
+    hidden: bool,
+    viewport: usize,
+    tail: usize,
+) -> (Engine, WindowId, WindowId) {
+    let dir = test_temp_path(tag);
+    std::fs::create_dir_all(&dir).unwrap();
+    let f1 = dir.join("left.txt");
+    let f2 = dir.join("right.txt");
+    let shared: String = (0..30).map(|i| format!("line {i}\n")).collect();
+    let extra: String = (0..tail).map(|i| format!("tail {i}\n")).collect();
+    std::fs::write(&f1, &shared).unwrap();
+    std::fs::write(&f2, format!("{shared}{extra}")).unwrap();
+    let mut engine = Engine::new();
+    engine
+        .open_file_with_mode(&f1, OpenMode::Permanent)
+        .unwrap();
+    engine.execute_command(&format!("diffsplit {}", f2.display()));
+    if !hidden {
+        engine.diff_toggle_hide_unchanged();
+    }
+    let (a, b) = engine.diff_window_pair.unwrap();
+    for id in [a, b] {
+        let w = engine.windows.get_mut(&id).unwrap();
+        w.view.viewport_lines = viewport;
+        w.view.scroll_top = 0;
+        w.view.cursor.line = 0;
+    }
+    engine.sync_scroll_binds();
+    (engine, a, b)
+}
+
+/// Scroll and jump keys in random order leave the cursor on a painted row
+/// for each scrolloff and viewport height of 1 to 10 rows, in the folded and
+/// expanded views and from either pane, for plain, wrapped and filler-tailed
+/// diffs.
+#[test]
+fn test_diff_cursor_stays_painted_over_random_scroll_key_sequences() {
+    #[derive(Clone, Copy)]
+    enum K {
+        Ctrl(char),
+        Keys(&'static str),
+    }
+    let cmds = [
+        ("<C-d>", K::Ctrl('d')),
+        ("<C-u>", K::Ctrl('u')),
+        ("<C-f>", K::Ctrl('f')),
+        ("<C-b>", K::Ctrl('b')),
+        ("<C-e>", K::Ctrl('e')),
+        ("<C-y>", K::Ctrl('y')),
+        ("G", K::Keys("G")),
+        ("gg", K::Keys("gg")),
+        ("j", K::Keys("j")),
+        ("k", K::Keys("k")),
+        ("$", K::Keys("$")),
+        ("zt", K::Keys("zt")),
+        ("zb", K::Keys("zb")),
+    ];
+    type Fixture = fn(bool, usize) -> (Engine, WindowId, WindowId);
+    let fixtures: [(&str, Fixture); 4] = [
+        ("plain", |h, vp| {
+            diff_folded_engine("vimcode_diff_so_plain", h, vp)
+        }),
+        ("wrapped", |h, vp| {
+            let (e, a, b) = diff_wrap_engine("vimcode_diff_so_wrap", h);
+            let mut e = e;
+            for id in [a, b] {
+                e.windows.get_mut(&id).unwrap().view.viewport_lines = vp;
+            }
+            e.sync_scroll_binds();
+            (e, a, b)
+        }),
+        ("tail3", |h, vp| {
+            diff_filler_tail_engine("vimcode_diff_so_tail3", h, vp, 3)
+        }),
+        ("tail9", |h, vp| {
+            diff_filler_tail_engine("vimcode_diff_so_tail9", h, vp, 9)
+        }),
+    ];
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for (fixture_name, fixture) in fixtures {
+        for hidden in [true, false] {
+            for scrolloff in [0usize, 5, 999] {
+                for viewport in 1..=10 {
+                    for side in 0..2 {
+                        for run in 0..3 {
+                            let (mut engine, a, b) = fixture(hidden, viewport);
+                            engine.settings.scrolloff = scrolloff;
+                            let win = if side == 0 { a } else { b };
+                            engine.active_tab_mut().active_window = win;
+                            let mut trail = Vec::new();
+                            for _ in 0..20 {
+                                let (name, cmd) = cmds[(next() % cmds.len() as u64) as usize];
+                                trail.push(name);
+                                match cmd {
+                                    K::Ctrl(c) => press_ctrl(&mut engine, c),
+                                    K::Keys(k) => {
+                                        k.chars().for_each(|c| press_char(&mut engine, c))
+                                    }
+                                }
+                                if let Some(why) = diff_cursor_row_violation(&engine, win) {
+                                    panic!(
+                                        "{fixture_name} hidden={hidden} so={scrolloff} \
+                                         vp={viewport} side={side} run={run} \
+                                         keys={trail:?}: {why}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The painted-row list follows the wrap width, `'wrap'` and `'linebreak'`,
 /// and is still reused across cursor motions at a fixed width.
 #[test]

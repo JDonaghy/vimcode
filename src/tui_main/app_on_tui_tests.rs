@@ -13800,6 +13800,178 @@ mod tests {
             }
         }
 
+        /// Diff pair of 60 lines with changed, deleted and inserted lines at
+        /// several places, folded to the hunks when `hidden`, on a terminal
+        /// `height` rows tall (a short one gives a short pane). With `wrap`,
+        /// lines 12 and 40 are long enough to wrap into several rows on one
+        /// side. Left pane focused.
+        fn folded_scroll_fixture(
+            name: &str,
+            hidden: bool,
+            wrap: bool,
+            height: u16,
+        ) -> (
+            crate::harness::ConformanceHarness<
+                quadraui::tui::testing::TuiDriver<impl quadraui::AppLogic>,
+            >,
+            crate::core::WindowId,
+            crate::core::WindowId,
+        ) {
+            use crate::core::engine::OpenMode;
+            let dir = std::env::temp_dir().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let f1 = dir.join("left.txt");
+            let f2 = dir.join("right.txt");
+            let mut left = String::new();
+            let mut right = String::new();
+            for i in 0..60 {
+                match i {
+                    10 | 11 | 40 | 55 => {
+                        left.push_str(&format!("left changed {i}\n"));
+                        right.push_str(&format!("right changed {i}\n"));
+                    }
+                    12 | 41 if wrap => {
+                        left.push_str(&format!("wrapped {i} {}\n", "x".repeat(110)));
+                        right.push_str(&format!("wrapped {i}\n"));
+                    }
+                    25 => left.push_str("only left 25\n"),
+                    26 => {
+                        right.push_str("only right 26a\nonly right 26b\n");
+                        left.push_str(&format!("line {i}\n"));
+                        right.push_str(&format!("line {i}\n"));
+                    }
+                    _ => {
+                        left.push_str(&format!("line {i}\n"));
+                        right.push_str(&format!("line {i}\n"));
+                    }
+                }
+            }
+            std::fs::write(&f1, left).unwrap();
+            std::fs::write(&f2, right).unwrap();
+            let mut engine = plain_engine();
+            engine.settings.wrap = wrap;
+            engine
+                .open_file_with_mode(&f1, OpenMode::Permanent)
+                .unwrap();
+            engine.execute_command(&format!("diffsplit {}", f2.display()));
+            if !hidden {
+                engine.diff_toggle_hide_unchanged();
+            }
+            assert_eq!(engine.diff_unchanged_hidden, hidden);
+            let (a, b) = engine.diff_window_pair.unwrap();
+            engine.active_tab_mut().active_window = a;
+            let mut h = crate::tui_main::testing::conformance_harness(engine, 80, height);
+            collapse_sidebar(&mut h.driver);
+            h.driver.render();
+            h.driver.tick();
+            h.driver.render();
+            (h, a, b)
+        }
+
+        /// After each scroll or jump key, in the order `G`, `<C-u>`, `<C-u>`,
+        /// `<C-b>` and then in seeded random orders, the cursor's line is
+        /// painted in the pane (its text is among the pane's rows) at every
+        /// scrolloff, in both views, with and without wrapping, from either
+        /// pane, on short terminals.
+        #[test]
+        fn scroll_keys_keep_the_cursor_line_painted_in_a_short_folded_diff_pane() {
+            enum K {
+                Ctrl(char),
+                Char(char),
+            }
+            let cmds = [
+                K::Ctrl('d'),
+                K::Ctrl('u'),
+                K::Ctrl('f'),
+                K::Ctrl('b'),
+                K::Ctrl('e'),
+                K::Ctrl('y'),
+                K::Char('G'),
+                K::Char('$'),
+                K::Char('j'),
+                K::Char('k'),
+                K::Char('z'),
+            ];
+            let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+            for (hidden, wrap) in [(true, false), (false, false), (true, true), (false, true)] {
+                for height in 8..=14u16 {
+                    for scrolloff in [0usize, 5, 999] {
+                        for side in 0..2 {
+                            for run in 0..5 {
+                                let (mut h, a, b) = folded_scroll_fixture(
+                                    "vimcode_tui_diff_short_pane_cursor",
+                                    hidden,
+                                    wrap,
+                                    height,
+                                );
+                                let win = if side == 0 { a } else { b };
+                                {
+                                    let mut e = h.engine.borrow_mut();
+                                    e.settings.scrolloff = scrolloff;
+                                    e.active_tab_mut().active_window = win;
+                                }
+                                h.driver.render();
+                                let keys: Vec<usize> = if run == 0 {
+                                    vec![6, 1, 1, 3]
+                                } else {
+                                    (0..16)
+                                        .map(|_| {
+                                            seed ^= seed << 13;
+                                            seed ^= seed >> 7;
+                                            seed ^= seed << 17;
+                                            (seed % cmds.len() as u64) as usize
+                                        })
+                                        .collect()
+                                };
+                                for (n, &k) in keys.iter().enumerate() {
+                                    match &cmds[k] {
+                                        K::Ctrl(c) => {
+                                            h.driver.ctrl_char(*c);
+                                        }
+                                        K::Char('z') => {
+                                            h.driver.type_char('z');
+                                            h.driver.type_char('b');
+                                        }
+                                        K::Char(c) => {
+                                            h.driver.type_char(*c);
+                                        }
+                                    }
+                                    h.driver.render();
+                                    let ctx = format!(
+                                        "hidden={hidden} wrap={wrap} height={height} so={scrolloff} \
+                                         side={side} run={run} keys={:?} (#{n})",
+                                        &keys[..=n]
+                                    );
+                                    assert_cursor_row_painted(&h, win, &ctx);
+                                    if wrap {
+                                        continue;
+                                    }
+                                    let text = {
+                                        let e = h.engine.borrow();
+                                        let line = e.windows[&win].view.cursor.line;
+                                        let id = e.windows[&win].buffer_id;
+                                        e.buffer_manager
+                                            .get(id)
+                                            .unwrap()
+                                            .buffer
+                                            .content
+                                            .line(line)
+                                            .to_string()
+                                            .trim_end()
+                                            .to_string()
+                                    };
+                                    assert!(
+                                        pane_rows(&h, win).iter().any(|r| r.contains(&text)),
+                                        "{ctx}: the cursor line {text:?} is not painted in the pane"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         /// A wheel notch scrolls both panes by exactly three screen rows
         /// through wrapped lines and their filler.
         #[test]
