@@ -313,6 +313,15 @@ impl Engine {
             return self.close_tab();
         }
 
+        // Closing either pane of a diff pair ends the diff; the partner stays
+        // open as an ordinary window.
+        if let Some((a, b)) = self.diff_window_pair {
+            if a == window_id || b == window_id {
+                self.cmd_diffoff();
+                self.message.clear();
+            }
+        }
+
         // Remove window from layout
         let tab = self.active_tab_mut();
         if let Some(new_layout) = tab.layout.remove(window_id) {
@@ -354,60 +363,6 @@ impl Engine {
                 }
             }
         }
-        if let Some((a, b)) = self.diff_window_pair.take() {
-            if a == window_id || b == window_id {
-                self.clear_diff_labels(a, b);
-                self.diff_results.clear();
-                self.clear_all_diff_alignment();
-                self.diff_unchanged_hidden = false;
-                // Close the partner diff window + clean up scratch buffers.
-                let partner = if a == window_id { b } else { a };
-                let partner_buf = self.windows.get(&partner).map(|w| w.buffer_id);
-                // Remove partner window from layout and windows map.
-                if self.windows.contains_key(&partner) {
-                    let tab = self.active_tab_mut();
-                    if let Some(new_layout) = tab.layout.remove(partner) {
-                        tab.layout = new_layout;
-                        if let Some(first) = tab.layout.window_ids().first().copied() {
-                            tab.focus_window(first);
-                        }
-                    }
-                    self.windows.remove(&partner);
-                    self.forget_closed_panel_window(partner);
-                    self.location_lists.remove(&partner);
-                    self.prune_jump_list_windows(&[partner]);
-                    self.scroll_bind_pairs
-                        .retain(|&(x, y)| x != partner && y != partner);
-                }
-                // Delete orphaned scratch buffers (the HEAD side).
-                for buf_id in [closed_buf_id, partner_buf].into_iter().flatten() {
-                    let still_used = self.windows.values().any(|w| w.buffer_id == buf_id);
-                    if !still_used {
-                        if let Some(state) = self.buffer_manager.get(buf_id) {
-                            if state.scratch_name.is_some() {
-                                let _ = self.buffer_manager.delete(buf_id, true);
-                            }
-                        }
-                    }
-                }
-                // After removing both diff windows, the tab may have no
-                // valid windows left.  Close the tab to avoid a broken state.
-                let tab_empty = self
-                    .active_tab()
-                    .layout
-                    .window_ids()
-                    .iter()
-                    .all(|wid| !self.windows.contains_key(wid));
-                if tab_empty {
-                    self.close_tab();
-                    return true;
-                }
-            } else {
-                // Not our window — restore the pair.
-                self.diff_window_pair = Some((a, b));
-            }
-        }
-
         // Ensure the active window is still valid after removal.
         self.repair_active_window();
         true
