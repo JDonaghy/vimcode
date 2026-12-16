@@ -1742,6 +1742,79 @@ mod tests {
         }
     }
 
+    /// Scrolling a diff to the limit never leaves a pane painting only
+    /// filler: both panes keep the last shared line on their top row with the
+    /// tail opposite blank filler below it, whether the scroll came from the
+    /// wheel, `<C-d>`, `<C-e>` or `G`, on either side and in both views.
+    #[test]
+    fn scrolling_a_diff_to_the_limit_keeps_the_shorter_panes_last_line_via_gtk_driver() {
+        for hidden in [false, true] {
+            for extra_on_right in [true, false] {
+                for side in 0..2 {
+                    for how in ["wheel", "ctrl-d", "ctrl-e", "G"] {
+                        let (mut h, a, b) = tail_harness(
+                            "vimcode_gtk_diff_tail_limit",
+                            120,
+                            extra_on_right,
+                            hidden,
+                        );
+                        let win = if side == 0 { a } else { b };
+                        h.engine.borrow_mut().active_tab_mut().active_window = win;
+                        for _ in 0..80 {
+                            match how {
+                                "wheel" => wheel_down_over(&mut h, win),
+                                "ctrl-d" => {
+                                    h.driver.ctrl_char('d');
+                                }
+                                "ctrl-e" => {
+                                    h.driver.ctrl_char('e');
+                                }
+                                _ => {
+                                    h.driver.type_char('G');
+                                }
+                            }
+                        }
+                        let (left, right) = (painted_row_tokens(&h, a), painted_row_tokens(&h, b));
+                        let (tail_pane, bare_pane) = if extra_on_right {
+                            (&right, &left)
+                        } else {
+                            (&left, &right)
+                        };
+                        let ctx = format!(
+                            "{how} hidden={hidden} right_tail={extra_on_right} side={side}\nleft: {left:?}\nright: {right:?}"
+                        );
+                        let last = Some("ln119".to_string());
+                        let at = bare_pane.iter().position(|t| *t == last);
+                        assert!(
+                            at.is_some(),
+                            "the pane without the tail must paint its last line: {ctx}"
+                        );
+                        assert_eq!(
+                            at,
+                            tail_pane.iter().position(|t| *t == last),
+                            "rows stay aligned: {ctx}"
+                        );
+                        if how != "G" {
+                            assert_eq!(at, Some(0), "the limit row leads: {ctx}");
+                        }
+                        let at = at.unwrap();
+                        for k in 0..5 {
+                            assert_eq!(
+                                tail_pane[at + 1 + k].as_deref(),
+                                Some(format!("ins{k:03}").as_str()),
+                                "tail row {k}: {ctx}"
+                            );
+                            assert!(
+                                bare_pane[at + 1 + k].is_none(),
+                                "filler opposite tail row {k}: {ctx}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Scrolling the wheel **down** must move the viewport **down**.
     ///
     /// Drives the *real* GDK translator (`gdk_scroll_to_uievent`, re-exported

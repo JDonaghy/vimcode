@@ -13126,12 +13126,28 @@ mod tests {
             crate::core::WindowId,
             crate::core::WindowId,
         ) {
+            sized_tail_fixture(name, 40, extra_on_right, hidden)
+        }
+
+        /// `tail_fixture` with `shared` shared lines before the tail.
+        fn sized_tail_fixture(
+            name: &str,
+            shared: usize,
+            extra_on_right: bool,
+            hidden: bool,
+        ) -> (
+            crate::harness::ConformanceHarness<
+                quadraui::tui::testing::TuiDriver<impl quadraui::AppLogic>,
+            >,
+            crate::core::WindowId,
+            crate::core::WindowId,
+        ) {
             use crate::core::engine::OpenMode;
             let dir = std::env::temp_dir().join(name);
             std::fs::create_dir_all(&dir).unwrap();
             let f1 = dir.join("left.txt");
             let f2 = dir.join("right.txt");
-            let shared: String = (0..40).map(|i| format!("ln{i:03}\n")).collect();
+            let shared: String = (0..shared).map(|i| format!("ln{i:03}\n")).collect();
             let tail: String = (0..5).map(|i| format!("ins{i:03}\n")).collect();
             let (left, right) = if extra_on_right {
                 (shared.clone(), format!("{shared}{tail}"))
@@ -13388,6 +13404,101 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+
+        /// Scrolling to the limit never leaves a pane painting only filler:
+        /// both panes keep the last shared line on their top row, the tail
+        /// sits opposite blank filler below it, and the cursor line stays
+        /// painted, whichever side has the tail, in both views and whether the
+        /// scroll came from the wheel, `<C-d>`, `<C-f>`, `<C-e>` or `G`.
+        #[test]
+        fn scrolling_to_the_limit_keeps_the_shorter_panes_last_line() {
+            for hidden in [false, true] {
+                for extra_on_right in [true, false] {
+                    for side in 0..2 {
+                        for how in ["wheel", "ctrl-d", "ctrl-f", "ctrl-e", "G"] {
+                            let (mut h, a, b) =
+                                tail_fixture("vimcode_tui_diff_tail_limit", extra_on_right, hidden);
+                            let win = if side == 0 { a } else { b };
+                            h.engine.borrow_mut().active_tab_mut().active_window = win;
+                            h.driver.tick();
+                            h.driver.render();
+                            for _ in 0..40 {
+                                match how {
+                                    "wheel" => wheel_down(&mut h, win),
+                                    "ctrl-d" => {
+                                        h.driver.ctrl_char('d');
+                                    }
+                                    "ctrl-f" => {
+                                        h.driver.ctrl_char('f');
+                                    }
+                                    "ctrl-e" => {
+                                        h.driver.ctrl_char('e');
+                                    }
+                                    _ => {
+                                        h.driver.type_char('G');
+                                    }
+                                }
+                            }
+                            h.driver.render();
+                            let (left, right) = (pane_tokens(&h, a), pane_tokens(&h, b));
+                            let (tail_pane, bare_pane) = if extra_on_right {
+                                (&right, &left)
+                            } else {
+                                (&left, &right)
+                            };
+                            let ctx = format!(
+                                "{how} hidden={hidden} right_tail={extra_on_right} side={side}\nleft: {left:?}\nright: {right:?}"
+                            );
+                            let last = Some("ln039".to_string());
+                            let bare_at = bare_pane.iter().position(|t| *t == last);
+                            let tail_at = tail_pane.iter().position(|t| *t == last);
+                            assert!(
+                                bare_at.is_some(),
+                                "the pane without the tail must paint its last line: {ctx}"
+                            );
+                            assert_eq!(bare_at, tail_at, "rows stay aligned: {ctx}");
+                            if how != "G" && how != "ctrl-f" {
+                                assert_eq!(bare_at, Some(0), "the limit row leads: {ctx}");
+                            }
+                            let at = bare_at.unwrap();
+                            for k in 0..5 {
+                                assert_eq!(
+                                    tail_pane[at + 1 + k].as_deref(),
+                                    Some(format!("ins{k:03}").as_str()),
+                                    "tail row {k}: {ctx}"
+                                );
+                                assert!(
+                                    bare_pane[at + 1 + k].is_none(),
+                                    "filler opposite tail row {k}: {ctx}"
+                                );
+                            }
+                            assert_cursor_line_painted(&h, win, &ctx);
+                        }
+                    }
+                }
+            }
+        }
+
+        /// An empty buffer opposite a tail: scrolled to the end, the tail's
+        /// first line still leads the pane that has it and its cursor line is
+        /// painted.
+        #[test]
+        fn scrolling_to_the_limit_with_an_empty_buffer_opposite_a_tail() {
+            for extra_on_right in [true, false] {
+                let (mut h, a, b) =
+                    sized_tail_fixture("vimcode_tui_diff_tail_empty", 0, extra_on_right, true);
+                let tail_win = if extra_on_right { b } else { a };
+                for _ in 0..20 {
+                    wheel_down(&mut h, tail_win);
+                }
+                let tokens = pane_tokens(&h, tail_win);
+                assert!(
+                    tokens.iter().flatten().any(|t| t == "ins000"),
+                    "the tail's first line stays painted: {tokens:?}"
+                );
+                assert_cursor_line_painted(&h, tail_win, "tail pane cursor");
             }
         }
 
