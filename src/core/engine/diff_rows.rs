@@ -374,6 +374,35 @@ impl Engine {
         Some((row, pos - Self::diff_row_span(&rows, row).0))
     }
 
+    /// Wrap segments `(start, end)` in chars of `line` as `window_id` paints
+    /// them, or `None` when the wrap geometry is not known.
+    fn diff_line_segments(&self, window_id: WindowId, line: usize) -> Option<Vec<(usize, usize)>> {
+        let &(linebreak, cols_a, cols_b, _) = self.diff_heights_key(window_id).as_ref()?;
+        let cols = if self.diff_window_pair.is_some_and(|(a, _)| a == window_id) {
+            cols_a
+        } else {
+            cols_b
+        };
+        let text = self
+            .buffer_manager
+            .get(self.windows.get(&window_id)?.buffer_id)
+            .map(|bs| bs.buffer.content.line(line).to_string())
+            .unwrap_or_default();
+        Some(compute_word_wrap_segments(
+            text.trim_end_matches(['\n', '\r']),
+            cols,
+            linebreak,
+        ))
+    }
+
+    /// Index of the segment holding char column `col`, the last one past the end.
+    fn diff_segment_at(segments: &[(usize, usize)], col: usize) -> usize {
+        segments
+            .iter()
+            .position(|&(start, end)| col >= start && col < end)
+            .unwrap_or(segments.len().saturating_sub(1))
+    }
+
     /// Positions, among `rows`, of the first and last screen row of the
     /// cursor's line, and of the row holding the cursor column.
     pub(crate) fn diff_cursor_span(
@@ -395,27 +424,8 @@ impl Engine {
         }
         let mut cur = first;
         if end - first > 1 {
-            if let Some(&(linebreak, cols_a, cols_b, _)) = self.diff_heights_key(window_id).as_ref()
-            {
-                let cols = if self.diff_window_pair.is_some_and(|(a, _)| a == window_id) {
-                    cols_a
-                } else {
-                    cols_b
-                };
-                let text = self
-                    .buffer_manager
-                    .get(self.windows.get(&window_id)?.buffer_id)
-                    .map(|bs| bs.buffer.content.line(line).to_string())
-                    .unwrap_or_default();
-                let segments = compute_word_wrap_segments(
-                    text.trim_end_matches(['\n', '\r']),
-                    cols,
-                    linebreak,
-                );
-                let seg = segments
-                    .iter()
-                    .position(|&(start, end)| col >= start && col < end)
-                    .unwrap_or(segments.len().saturating_sub(1));
+            if let Some(segments) = self.diff_line_segments(window_id, line) {
+                let seg = Self::diff_segment_at(&segments, col);
                 cur = first + seg.min(end - first - 1);
             }
         }
@@ -469,6 +479,37 @@ impl Engine {
         }
     }
 
+    /// Nearest real line, searching down from the start of `band` when
+    /// `forward` and up from its end otherwise, that paints one of its own
+    /// wrap segments on a row inside `band` (positions among `rows`). Rows a
+    /// line only pads with filler do not count.
+    fn diff_park_line(
+        &self,
+        window_id: WindowId,
+        rows: &[usize],
+        band: (usize, usize),
+        forward: bool,
+    ) -> Option<usize> {
+        let (lo, hi) = (band.0, band.1.min(rows.len().checked_sub(1)?));
+        let mut pos = if forward { lo } else { hi };
+        while pos >= lo && pos <= hi {
+            let (line, p) = self.diff_real_line_near(window_id, rows, pos, forward)?;
+            if p < lo || p > hi {
+                return None;
+            }
+            let (first, end) = Self::diff_row_span(rows, rows[p]);
+            let own = self
+                .diff_line_segments(window_id, line)
+                .map_or(1, |segs| segs.len());
+            let own_last = (first + own - 1).min(end.saturating_sub(1));
+            if first.max(lo) <= own_last.min(hi) {
+                return Some(line);
+            }
+            pos = if forward { end } else { first.checked_sub(1)? };
+        }
+        None
+    }
+
     /// Scroll `window_id` by `count` painted rows (positive `delta` = down)
     /// and pull its cursor back inside the viewport, honouring `scrolloff`
     /// in rows. Returns false when the window has no aligned-diff data.
@@ -498,10 +539,9 @@ impl Engine {
 
     /// Move `window_id`'s cursor onto the nearest real line of the viewport
     /// starting at painted position `new_top` when it sits outside it,
-    /// honouring `scrolloff`. A pane showing only filler has no real line to
-    /// park on and keeps its cursor.
+    /// honouring `scrolloff`. A pane showing only filler rows has no real
+    /// line to park on and keeps its cursor.
     fn diff_pull_cursor_into_view(&mut self, window_id: WindowId, rows: &[usize], new_top: usize) {
-        let last = rows.len() - 1;
         let vp = self.diff_viewport_rows(window_id);
         let so = self.diff_scrolloff(vp);
         // A cursor on a line the aligned sequence omits (the empty line after
@@ -510,14 +550,19 @@ impl Engine {
             .diff_cursor_position(window_id, rows)
             .unwrap_or(usize::MAX);
         let (lo, hi) = (new_top + so, new_top + vp - 1 - so);
-        let target = if cur < lo {
-            self.diff_real_line_near(window_id, rows, lo, true)
+        let forward = if cur < lo {
+            true
         } else if cur > hi {
-            self.diff_real_line_near(window_id, rows, hi.min(last), false)
+            false
         } else {
-            None
+            return;
         };
-        let Some((line, _)) = target.filter(|&(_, p)| p >= new_top && p < new_top + vp) else {
+        // The scrolloff band first, then any row of the viewport.
+        let bands = [(lo, hi), (new_top, new_top + vp - 1)];
+        let Some((line, band)) = bands.into_iter().find_map(|b| {
+            self.diff_park_line(window_id, rows, b, forward)
+                .map(|l| (l, b))
+        }) else {
             return;
         };
         if window_id == self.active_window_id() {
@@ -535,6 +580,7 @@ impl Engine {
             w.view.cursor.line = line;
             w.view.cursor.col = w.view.cursor.col.min(max_col);
         }
+        self.diff_clamp_cursor_to_rows(window_id, rows, band.0, band.1);
     }
 
     /// Pull `window_id`'s cursor onto a painted real line when its pinned
@@ -545,6 +591,48 @@ impl Engine {
         };
         if let Some(top) = self.diff_top_position(window_id, &rows) {
             self.diff_pull_cursor_into_view(window_id, &rows, top);
+        }
+    }
+
+    /// Move `window_id`'s cursor column into a wrap segment of its line whose
+    /// screen row lies in `[lo, hi]` (positions among `rows`), keeping its
+    /// offset within the segment where the segment is long enough. A line
+    /// cut by the viewport edge is only partly painted, so the segment the
+    /// column maps to may be the scrolled-off one.
+    fn diff_clamp_cursor_to_rows(
+        &mut self,
+        window_id: WindowId,
+        rows: &[usize],
+        lo: usize,
+        hi: usize,
+    ) {
+        let Some((first, last, cur)) = self.diff_cursor_span(window_id, rows) else {
+            return;
+        };
+        let own = self
+            .windows
+            .get(&window_id)
+            .and_then(|w| self.diff_line_segments(window_id, w.view.cursor.line))
+            .map_or(1, |segs| segs.len());
+        let last = last.min(first + own - 1);
+        let (from, to) = (first.max(lo), last.min(hi));
+        if cur >= from && cur <= to || from > to {
+            return;
+        }
+        let Some(view) = self.windows.get(&window_id).map(|w| &w.view) else {
+            return;
+        };
+        let (line, col) = (view.cursor.line, view.cursor.col);
+        let Some(segments) = self.diff_line_segments(window_id, line) else {
+            return;
+        };
+        let cur_seg = Self::diff_segment_at(&segments, col);
+        let want_seg = (cur.clamp(from, to) - first).min(segments.len().saturating_sub(1));
+        let (start, end) = segments[want_seg];
+        let offset = col.saturating_sub(segments[cur_seg].0);
+        let new_col = (start + offset).min(end.saturating_sub(1)).max(start);
+        if let Some(w) = self.windows.get_mut(&window_id) {
+            w.view.cursor.col = new_col;
         }
     }
 
