@@ -2806,6 +2806,7 @@ impl Engine {
 
         self.diff_aligned.insert(a_win, aligned_a);
         self.diff_aligned.insert(b_win, aligned_b);
+        self.diff_aligned_rev += 1;
 
         self.diff_results.insert(a_win, da);
         self.diff_results.insert(b_win, db);

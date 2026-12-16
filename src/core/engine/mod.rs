@@ -3742,6 +3742,12 @@ pub struct Engine {
     /// Number of times a window's painted-row list has been rebuilt from its
     /// aligned sequence.
     pub(crate) diff_painted_row_rebuilds: std::cell::Cell<usize>,
+    /// Bumped whenever `diff_aligned` is replaced or cleared; part of the
+    /// painted-row cache key.
+    diff_aligned_rev: u64,
+    /// Painted-row lists per window, each tagged with the inputs it was built
+    /// from.
+    diff_painted_rows_cache: std::cell::RefCell<HashMap<WindowId, diff_rows::PaintedRows>>,
 
     /// Receiver for background `git show HEAD:file` results used by
     /// the Source Control panel's click-to-diff flow.  The thread sends
@@ -5474,6 +5480,8 @@ impl Engine {
             diff_fold_applied: HashMap::new(),
             diff_unchanged_hidden: false,
             diff_painted_row_rebuilds: std::cell::Cell::new(0),
+            diff_aligned_rev: 0,
+            diff_painted_rows_cache: std::cell::RefCell::new(HashMap::new()),
             sc_diff_rx: None,
             sc_diff_pending_win: None,
             sc_refresh_rx: None,
@@ -7024,6 +7032,7 @@ impl Engine {
     /// aligned-row index after the user exits diff mode.
     pub(crate) fn clear_all_diff_alignment(&mut self) {
         self.diff_aligned.clear();
+        self.diff_aligned_rev += 1;
         self.diff_pane_snapshot = None;
         self.diff_fold_applied.clear();
         for w in self.windows.values_mut() {
