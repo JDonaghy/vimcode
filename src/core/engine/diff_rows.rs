@@ -184,7 +184,7 @@ impl Engine {
     /// viewport: its pinned `aligned_top` while that still matches
     /// `scroll_top`, otherwise derived from `scroll_top` (backed up over
     /// leading filler rows).
-    fn diff_top_position(&self, window_id: WindowId, rows: &[usize]) -> Option<usize> {
+    pub(crate) fn diff_top_position(&self, window_id: WindowId, rows: &[usize]) -> Option<usize> {
         let aligned = self.diff_aligned.get(&window_id)?;
         let view = &self.windows.get(&window_id)?.view;
         let pinned = view

@@ -1634,6 +1634,196 @@ mod tests {
         }
     }
 
+    /// Text of line `i` on `side` (`'l'` or `'r'`) of the wrapped pair: lines
+    /// 10 and 20 differ between the panes and wrap into a different number of
+    /// rows on each side, line 30 is a long line both sides share. Long lines
+    /// are words ending in an `ENDnnn` marker, so `'linebreak'` never splits
+    /// the marker across rows.
+    fn wrap_line(side: char, i: usize, cols: usize) -> String {
+        let long = |tag: &str, len: usize| {
+            let words = "wxyz ".repeat(len.saturating_sub(10) / 5);
+            format!("{tag}{i:03} {words}END{i:03}")
+        };
+        match (side, i) {
+            ('l', 10) => long("lnA", cols * 5 / 2),
+            ('r', 10) => long("lnB", cols * 3 / 2),
+            ('l', 20) => format!("lnA{i:03} END{i:03}"),
+            ('r', 20) => long("lnB", cols * 3 / 2),
+            (_, 30) => long("ln", cols * 5 / 2),
+            _ => format!("ln{i:03} END{i:03}"),
+        }
+    }
+
+    /// Diff pair of 40 lines at `:set wrap linebreak` described at
+    /// `wrap_line`; left pane focused.
+    fn wrap_harness(
+        name: &str,
+        wrap: bool,
+        hidden: bool,
+    ) -> (
+        Harness<impl AppLogic>,
+        crate::core::WindowId,
+        crate::core::WindowId,
+    ) {
+        let dir = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("left.txt");
+        let f2 = dir.join("right.txt");
+        let open = |cols: usize| {
+            let body = |side: char| -> String {
+                (0..40)
+                    .map(|i| format!("{}\n", wrap_line(side, i, cols)))
+                    .collect()
+            };
+            std::fs::write(&f1, body('l')).unwrap();
+            std::fs::write(&f2, body('r')).unwrap();
+            let mut engine = Engine::new();
+            engine.settings.minimap = false;
+            engine.settings.wrap = wrap;
+            engine.settings.linebreak = true;
+            engine
+                .open_file_with_mode(&f1, crate::core::engine::OpenMode::Permanent)
+                .unwrap();
+            engine.execute_command(&format!("diffsplit {}", f2.display()));
+            if !hidden {
+                engine.diff_toggle_hide_unchanged();
+            }
+            let (a, b) = engine.diff_window_pair.unwrap();
+            engine.active_tab_mut().active_window = a;
+            let mut h = harness(engine, 1400, 900);
+            h.driver.tick();
+            h.driver.render();
+            (h, a, b)
+        };
+        // The wrap width is only known once a pane has painted.
+        let (probe, a, _) = open(0);
+        let cols = probe.engine.borrow().paint_viewport_cols.borrow()[&a];
+        assert!(cols > 20, "fixture sanity: pane wrap width {cols}");
+        drop(probe);
+        open(cols)
+    }
+
+    fn row_of(rows: &[String], needle: &str) -> Option<usize> {
+        rows.iter().position(|r| r.contains(needle))
+    }
+
+    /// With wrapped lines of different heights in the two panes, every shared
+    /// line stays on one row all the way down the file, in both views, and the
+    /// pane whose line wraps into fewer rows is padded with blank rows.
+    #[test]
+    fn wrapped_diff_lines_keep_both_panes_row_aligned_via_gtk_driver() {
+        for hidden in [false, true] {
+            let (mut h, a, b) = wrap_harness("vimcode_gtk_diff_wrap_align", true, hidden);
+            let mut saw_pad = false;
+            for notch in 0..40 {
+                let (left, right) = (painted_rows(&h, a), painted_rows(&h, b));
+                for i in (0..40).filter(|i| ![10, 20].contains(i)) {
+                    let marker = format!("END{i:03}");
+                    if let (Some(l), Some(r)) = (row_of(&left, &marker), row_of(&right, &marker)) {
+                        assert_eq!(
+                            l, r,
+                            "hidden={hidden} notch {notch}: {marker} on row {l} left, {r} right\nleft: {left:#?}\nright: {right:#?}"
+                        );
+                    }
+                }
+                if let (Some(l_end), Some(r_end)) =
+                    (row_of(&left, "END010"), row_of(&right, "END010"))
+                {
+                    let next = row_of(&left, "ln011").unwrap();
+                    assert_eq!(l_end + 1, next, "left line 10 ends just above line 11");
+                    assert!(r_end + 1 < next, "right line 10 is shorter");
+                    saw_pad |= right[r_end + 1..next].iter().all(String::is_empty);
+                }
+                wheel_down_over(&mut h, a);
+            }
+            assert!(
+                saw_pad,
+                "hidden={hidden}: blank filler under the short line"
+            );
+        }
+    }
+
+    /// `j` and `k` through every line keep the whole cursor line, its first
+    /// and last wrapped row, painted in its pane, from either pane.
+    #[test]
+    fn j_across_wrapped_diff_lines_keeps_the_cursor_line_painted_via_gtk_driver() {
+        for hidden in [false, true] {
+            for side in 0..2 {
+                let (mut h, a, b) = wrap_harness("vimcode_gtk_diff_wrap_j", true, hidden);
+                let win = if side == 0 { a } else { b };
+                h.engine.borrow_mut().active_tab_mut().active_window = win;
+                h.driver.render();
+                h.driver.tick();
+                for key in ['j', 'k'] {
+                    for step in 0..42 {
+                        h.driver.type_char(key);
+                        let (first, last) = {
+                            let e = h.engine.borrow();
+                            let w = &e.windows[&win];
+                            let text = e
+                                .buffer_manager
+                                .get(w.buffer_id)
+                                .unwrap()
+                                .buffer
+                                .content
+                                .line(w.view.cursor.line)
+                                .to_string();
+                            let words: Vec<&str> = text.split_whitespace().collect();
+                            (words[0].to_string(), words[words.len() - 1].to_string())
+                        };
+                        let rows = painted_rows(&h, win);
+                        assert!(
+                            row_of(&rows, &first).is_some() && row_of(&rows, &last).is_some(),
+                            "hidden={hidden} side={side} {key} {step}: cursor line {first}..{last} not fully painted\n{rows:#?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A wheel notch scrolls both panes by exactly three screen rows through
+    /// wrapped lines and their filler.
+    #[test]
+    fn wheel_steps_screen_rows_through_wrapped_diff_lines_via_gtk_driver() {
+        for hidden in [false, true] {
+            let (mut h, a, b) = wrap_harness("vimcode_gtk_diff_wrap_wheel", true, hidden);
+            let mut before = (painted_rows(&h, a), painted_rows(&h, b));
+            for notch in 0..12 {
+                wheel_down_over(&mut h, a);
+                let after = (painted_rows(&h, a), painted_rows(&h, b));
+                for (pane, (was, now)) in [(&before.0, &after.0), (&before.1, &after.1)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let n = was.len().min(now.len()) - 3;
+                    assert!(n > 5, "too few rows painted");
+                    assert_eq!(
+                        &now[..n],
+                        &was[3..3 + n],
+                        "hidden={hidden} notch {notch} pane {pane}: rows must shift by exactly 3"
+                    );
+                }
+                before = after;
+            }
+        }
+    }
+
+    /// With `'wrap'` off every line stays on one row and shared lines are
+    /// level.
+    #[test]
+    fn nowrap_diff_rows_are_unchanged_via_gtk_driver() {
+        let (mut h, a, b) = wrap_harness("vimcode_gtk_diff_nowrap", false, false);
+        let (left, right) = (painted_rows(&h, a), painted_rows(&h, b));
+        let r9 = row_of(&left, "END009").unwrap();
+        assert_eq!(row_of(&left, "END011"), Some(r9 + 2), "{left:#?}");
+        assert_eq!(row_of(&right, "END011"), Some(r9 + 2), "{right:#?}");
+        wheel_down_over(&mut h, a);
+        let after = painted_rows(&h, a);
+        let n = after.len().min(left.len()) - 3;
+        assert_eq!(&after[..n], &left[3..3 + n]);
+    }
+
     /// Diff pair of `shared` common lines where one file also ends with five
     /// `insNNN` lines (`extra_on_right`: the right file grew, otherwise the
     /// left file has a tail the right file deleted). Left pane focused.
