@@ -7158,6 +7158,7 @@ pub(crate) use board_ops::wait_for_provider_command;
 mod buffers;
 mod dap_ops;
 pub use dap_ops::DEBUG_BUTTON_IDS;
+mod diff_rows;
 mod digraph_ops;
 mod document_ops;
 // `pub(crate)` (not the plain `mod` every sibling here uses):

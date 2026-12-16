@@ -571,6 +571,10 @@ impl Engine {
     /// Scroll the active window's viewport and adjust the cursor to stay
     /// visible, respecting `scrolloff`. Positive `delta` = down.
     pub fn scroll_viewport_with_cursor(&mut self, delta: isize, count: usize) {
+        let wid = self.active_window_id();
+        if self.diff_scroll_rows_with_cursor(wid, delta, count) {
+            return;
+        }
         let lines = self.buffer().len_lines().saturating_sub(1);
         if delta > 0 {
             self.scroll_down_visible(count);
@@ -612,6 +616,10 @@ impl Engine {
         count: usize,
     ) {
         if !self.windows.contains_key(&window_id) {
+            return;
+        }
+        if self.diff_scroll_rows_with_cursor(window_id, delta, count) {
+            self.sync_scroll_binds_from(window_id);
             return;
         }
         if delta > 0 {
