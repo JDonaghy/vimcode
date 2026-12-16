@@ -39,7 +39,9 @@ impl Engine {
         self.diff_painted_row_rebuilds
             .set(self.diff_painted_row_rebuilds.get() + 1);
         let rows = Self::build_diff_painted_rows(aligned, &folds);
-        self.diff_painted_rows_cache.borrow_mut().insert(
+        let mut cache = self.diff_painted_rows_cache.borrow_mut();
+        cache.retain(|id, _| self.windows.contains_key(id));
+        cache.insert(
             window_id,
             PaintedRows {
                 key,
@@ -50,7 +52,7 @@ impl Engine {
         rows
     }
 
-    /// Painted rows for `aligned` given its windows's sorted closed `folds`.
+    /// Painted rows for `aligned` given its window's sorted closed `folds`.
     fn build_diff_painted_rows(
         aligned: &[AlignedDiffEntry],
         folds: &[(usize, usize)],

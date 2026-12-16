@@ -36939,3 +36939,18 @@ fn test_diff_painted_rows_follow_edit_fold_and_hide_toggle() {
     walk(&mut engine, "after edit");
     assert!(engine.diff_painted_row_rebuilds.get() > rebuilds);
 }
+
+/// A closed window's cached painted rows are dropped the next time any
+/// window's rows are rebuilt.
+#[test]
+fn test_diff_painted_row_cache_drops_closed_windows() {
+    let (mut engine, a, b) = diff_insertion_engine("vimcode_diff_cache_drop", 5, false);
+    engine.active_tab_mut().active_window = a;
+    engine.scroll_viewport_with_cursor_for_window(a, 1, 1);
+    engine.scroll_viewport_with_cursor_for_window(b, 1, 1);
+    assert!(engine.diff_painted_rows_cache.borrow().contains_key(&b));
+    engine.windows.remove(&b);
+    engine.diff_aligned_rev += 1;
+    engine.scroll_viewport_with_cursor_for_window(a, 1, 1);
+    assert!(!engine.diff_painted_rows_cache.borrow().contains_key(&b));
+}
