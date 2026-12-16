@@ -13253,6 +13253,37 @@ mod tests {
             }
         }
 
+        /// In the default (folded) view both panes paint the same number of
+        /// rows for every region, so a shared line, a rewritten line and the
+        /// filler opposite an insertion stay on one screen row from the top of
+        /// the file to the bottom.
+        #[test]
+        fn folded_view_keeps_both_panes_row_aligned_while_scrolling() {
+            let (mut h, a, b) = fixture("vimcode_tui_diff_folded_align", 25, true);
+            for notch in 0..40 {
+                let (left, right) = (pane_tokens(&h, a), pane_tokens(&h, b));
+                for (row, (l, r)) in left.iter().zip(&right).enumerate() {
+                    if let (Some(l), Some(r)) = (l, r) {
+                        assert!(
+                            l == r || l.starts_with("ln") && r.starts_with("chg"),
+                            "notch {notch} row {row}: panes disagree: {l} / {r}\nleft: {left:?}\nright: {right:?}"
+                        );
+                    }
+                }
+                for (row, l) in left.iter().enumerate() {
+                    if let Some(l) = l.as_ref().filter(|l| l.starts_with("ln")) {
+                        if let Some(rrow) = right.iter().position(|r| r.as_ref() == Some(l)) {
+                            assert_eq!(
+                                row, rrow,
+                                "notch {notch}: {l} is on row {row} left but row {rrow} right"
+                            );
+                        }
+                    }
+                }
+                wheel_down(&mut h, a);
+            }
+        }
+
         /// `<C-d>` / `<C-u>` from the filler side move the painted rows by
         /// half a page and keep the cursor line painted.
         #[test]
