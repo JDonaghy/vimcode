@@ -36627,7 +36627,8 @@ fn diff_insertion_engine(tag: &str, block: usize, hidden: bool) -> (Engine, Wind
 }
 
 /// Aligned indices of the rows the renderer paints for `win`: every visible
-/// source line, plus every filler row that sits above a visible source line.
+/// source line, plus every filler row that sits above a visible source line
+/// or after the last source line.
 fn diff_painted_rows(engine: &Engine, win: WindowId) -> Vec<usize> {
     let aligned = &engine.diff_aligned[&win];
     let view = &engine.windows[&win].view;
@@ -36641,7 +36642,7 @@ fn diff_painted_rows(engine: &Engine, win: WindowId) -> Vec<usize> {
             }
             None => {
                 let next = aligned[i..].iter().find_map(|e| e.source_line);
-                if next.is_some_and(|l| !view.is_line_hidden(l)) {
+                if next.is_none_or(|l| !view.is_line_hidden(l)) {
                     rows.push(i);
                 }
             }
@@ -36953,4 +36954,189 @@ fn test_diff_painted_row_cache_drops_closed_windows() {
     engine.diff_aligned_rev += 1;
     engine.scroll_viewport_with_cursor_for_window(a, 1, 1);
     assert!(!engine.diff_painted_rows_cache.borrow().contains_key(&b));
+}
+
+/// Diff pair where `common` shared lines are followed by `extra` more lines
+/// on one side only (`extra_on_right`: the right file grew; otherwise the
+/// left file has a tail the right file deleted). Viewports are 10 rows tall.
+fn diff_tail_engine(
+    tag: &str,
+    common: usize,
+    extra: usize,
+    extra_on_right: bool,
+    hidden: bool,
+) -> (Engine, WindowId, WindowId) {
+    let dir = test_temp_path(tag);
+    std::fs::create_dir_all(&dir).unwrap();
+    let f1 = dir.join("left.txt");
+    let f2 = dir.join("right.txt");
+    let shared: String = (0..common).map(|i| format!("c{i}\n")).collect();
+    let tail: String = (0..extra).map(|i| format!("t{i}\n")).collect();
+    let (left, right) = if extra_on_right {
+        (shared.clone(), format!("{shared}{tail}"))
+    } else {
+        (format!("{shared}{tail}"), shared)
+    };
+    std::fs::write(&f1, left).unwrap();
+    std::fs::write(&f2, right).unwrap();
+    let mut engine = Engine::new();
+    engine
+        .open_file_with_mode(&f1, OpenMode::Permanent)
+        .unwrap();
+    engine.execute_command(&format!("diffsplit {}", f2.display()));
+    if !hidden {
+        engine.diff_toggle_hide_unchanged();
+    }
+    assert_eq!(engine.diff_unchanged_hidden, hidden);
+    let (a, b) = engine.diff_window_pair.unwrap();
+    for id in [a, b] {
+        let w = engine.windows.get_mut(&id).unwrap();
+        w.view.viewport_lines = 10;
+        w.view.scroll_top = 0;
+        w.view.cursor.line = 0;
+    }
+    engine.sync_scroll_binds();
+    (engine, a, b)
+}
+
+/// Both panes of a pair that differs only by a tail paint the same number of
+/// rows: the pane without the tail gets filler rows opposite it, in the
+/// expanded and the default (folded) view, whichever side has the tail.
+#[test]
+fn test_diff_trailing_filler_gives_both_panes_equal_painted_rows() {
+    for hidden in [false, true] {
+        for extra_on_right in [true, false] {
+            let (engine, a, b) =
+                diff_tail_engine("vimcode_diff_tail_counts", 30, 5, extra_on_right, hidden);
+            let (rows_a, rows_b) = (
+                engine.diff_painted_rows(a).expect("left paints rows"),
+                engine.diff_painted_rows(b).expect("right paints rows"),
+            );
+            let ctx = format!("hidden={hidden} extra_on_right={extra_on_right}");
+            assert_eq!(rows_a.len(), rows_b.len(), "{ctx}: painted-row counts");
+            assert_eq!(rows_a.last(), rows_b.last(), "{ctx}: panes end level");
+            assert_eq!(
+                rows_a.last().copied(),
+                Some(engine.diff_aligned[&a].len() - 1),
+                "{ctx}: the final aligned row is painted"
+            );
+        }
+    }
+}
+
+/// A larger tail on either side still leaves both panes with the same painted
+/// rows.
+#[test]
+fn test_diff_trailing_filler_after_a_hunk_keeps_counts_equal() {
+    for hidden in [false, true] {
+        for extra_on_right in [true, false] {
+            let (mut engine, a, b) =
+                diff_tail_engine("vimcode_diff_tail_hunk", 40, 12, extra_on_right, hidden);
+            let (rows_a, rows_b) = (
+                engine.diff_painted_rows(a).unwrap(),
+                engine.diff_painted_rows(b).unwrap(),
+            );
+            assert_eq!(rows_a.len(), rows_b.len(), "hidden={hidden}");
+            assert_eq!(rows_a.last(), rows_b.last(), "hidden={hidden}");
+        }
+    }
+}
+
+/// Wheel-scrolling to the end, from either pane, leaves both panes pinned to
+/// the same last row, and the cursor sits on a real line in each.
+#[test]
+fn test_diff_scrolling_to_the_end_leaves_panes_level() {
+    for hidden in [false, true] {
+        for extra_on_right in [true, false] {
+            for side in 0..2 {
+                let (mut engine, a, b) =
+                    diff_tail_engine("vimcode_diff_tail_scroll", 30, 5, extra_on_right, hidden);
+                let win = if side == 0 { a } else { b };
+                engine.active_tab_mut().active_window = win;
+                let last = engine.diff_aligned[&a].len() - 1;
+                for _ in 0..80 {
+                    engine.scroll_viewport_with_cursor_for_window(win, 1, 3);
+                }
+                let ctx = format!("hidden={hidden} right_tail={extra_on_right} side={side}");
+                assert_eq!(engine.diff_top_row(a), Some(last), "{ctx}: left top");
+                assert_eq!(engine.diff_top_row(b), Some(last), "{ctx}: right top");
+                for id in [a, b] {
+                    let line = engine.windows[&id].view.cursor.line;
+                    assert!(
+                        engine.diff_aligned[&id]
+                            .iter()
+                            .any(|e| e.source_line == Some(line)),
+                        "{ctx}: cursor line {line} is a real line"
+                    );
+                }
+                for _ in 0..80 {
+                    engine.scroll_viewport_with_cursor_for_window(win, -1, 3);
+                }
+                assert_eq!(engine.diff_top_row(a), Some(0), "{ctx}: back to the top");
+            }
+        }
+    }
+}
+
+/// `j` to the last line and past it keeps the cursor row inside the viewport
+/// in both panes, and `G` lands on the last real line.
+#[test]
+fn test_diff_cursor_reaches_the_end_with_trailing_filler() {
+    for hidden in [false, true] {
+        for extra_on_right in [true, false] {
+            for side in 0..2 {
+                let (mut engine, a, b) =
+                    diff_tail_engine("vimcode_diff_tail_cursor", 30, 5, extra_on_right, hidden);
+                let win = if side == 0 { a } else { b };
+                engine.active_tab_mut().active_window = win;
+                for step in 0..45 {
+                    press_char(&mut engine, 'j');
+                    let ctx = format!("hidden={hidden} side={side} j {step}");
+                    assert_diff_cursor_in_view(&engine, win, &ctx);
+                    assert_eq!(
+                        engine.windows[&a].view.aligned_top, engine.windows[&b].view.aligned_top,
+                        "{ctx}: panes share one pinned row"
+                    );
+                }
+                let last_line = engine.buffer().content.len_lines().saturating_sub(2);
+                assert_eq!(engine.view().cursor.line, last_line, "j stops on last line");
+                press_char(&mut engine, 'g');
+                press_char(&mut engine, 'g');
+                press_char(&mut engine, 'G');
+                assert_eq!(engine.view().cursor.line, last_line, "G reaches the end");
+                assert_diff_cursor_in_view(&engine, win, "after G");
+            }
+        }
+    }
+}
+
+/// A diff against an empty buffer pads the empty pane to the other pane's
+/// row count and never puts the cursor on filler; a closed diff has no
+/// painted-row list at all.
+#[test]
+fn test_diff_trailing_filler_with_empty_buffer_and_after_diffoff() {
+    for empty_left in [true, false] {
+        let (left, right) = if empty_left {
+            ("", "x\ny\nz\n")
+        } else {
+            ("x\ny\nz\n", "")
+        };
+        let (mut engine, a, b) = diff_pair_fixture("vimcode_diff_tail_empty", left, right, true);
+        let (rows_a, rows_b) = (
+            engine.diff_painted_rows(a).unwrap(),
+            engine.diff_painted_rows(b).unwrap(),
+        );
+        assert_eq!(rows_a.len(), 3, "empty_left={empty_left}");
+        assert_eq!(rows_b.len(), 3, "empty_left={empty_left}");
+        for _ in 0..5 {
+            press_char(&mut engine, 'j');
+        }
+        let line = engine.view().cursor.line;
+        assert!(line < engine.buffer().content.len_lines().max(1));
+        engine.execute_command("diffoff");
+        assert!(!engine.diff_row_scroll_active(a));
+        assert!(!engine.diff_row_scroll_active(b));
+        assert!(engine.diff_painted_rows(a).is_none());
+        assert!(engine.diff_painted_rows(b).is_none());
+    }
 }
