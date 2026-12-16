@@ -1565,6 +1565,28 @@ mod tests {
         }
     }
 
+    /// In the default (folded) diff view both panes paint the same rows for
+    /// every region, so shared lines and the filler opposite an insertion stay
+    /// on one row from the top of the file to the bottom.
+    #[test]
+    fn folded_diff_view_keeps_both_panes_row_aligned_via_gtk_driver() {
+        let (mut h, a, b) = filler_harness("vimcode_gtk_diff_folded_align", 25, true);
+        for notch in 0..40 {
+            let (left, right) = (painted_row_tokens(&h, a), painted_row_tokens(&h, b));
+            for (row, l) in left.iter().enumerate() {
+                if let Some(l) = l.as_ref().filter(|l| l.starts_with("ln")) {
+                    if let Some(rrow) = right.iter().position(|r| r.as_ref() == Some(l)) {
+                        assert_eq!(
+                            row, rrow,
+                            "notch {notch}: {l} is on row {row} left but row {rrow} right\nleft: {left:?}\nright: {right:?}"
+                        );
+                    }
+                }
+            }
+            wheel_down_over(&mut h, a);
+        }
+    }
+
     /// `j` and `k` across the filler block keep the cursor's line painted in
     /// its pane, in both diff views and from either pane.
     #[test]

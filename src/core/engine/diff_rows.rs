@@ -2,7 +2,7 @@
 //!
 //! A diff pane paints one screen row per entry of its aligned sequence that
 //! survives folding: every source line outside a closed fold, plus the filler
-//! rows standing above such a line unless unchanged sections are hidden.
+//! rows standing above such a line.
 //! Scrolling and cursor visibility are measured in those painted rows, so a
 //! block of filler rows scrolls row by row and counts toward the viewport
 //! height. All positions below are indices into the painted-row list.
@@ -38,7 +38,7 @@ impl Engine {
         }
         self.diff_painted_row_rebuilds
             .set(self.diff_painted_row_rebuilds.get() + 1);
-        let rows = Self::build_diff_painted_rows(aligned, &folds, !self.diff_unchanged_hidden);
+        let rows = Self::build_diff_painted_rows(aligned, &folds);
         self.diff_painted_rows_cache.borrow_mut().insert(
             window_id,
             PaintedRows {
@@ -54,7 +54,6 @@ impl Engine {
     fn build_diff_painted_rows(
         aligned: &[AlignedDiffEntry],
         folds: &[(usize, usize)],
-        show_filler: bool,
     ) -> Option<Arc<Vec<usize>>> {
         let (mut next_fold, mut max_end) = (0usize, None::<usize>);
         let mut rows = Vec::with_capacity(aligned.len());
@@ -70,7 +69,7 @@ impl Engine {
             }
             let hidden = max_end.is_some_and(|end| end >= line);
             if !hidden {
-                if let (true, Some(start)) = (show_filler, filler_start) {
+                if let Some(start) = filler_start {
                     rows.extend(start..i);
                 }
                 rows.push(i);

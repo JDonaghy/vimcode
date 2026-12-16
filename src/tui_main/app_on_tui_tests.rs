@@ -13004,7 +13004,7 @@ mod tests {
 
         /// Diff pair whose right file inserts `block` lines after `ln001` and
         /// rewrites every tenth line from `ln030` on, in a harness with no sidebar. `hidden` keeps the
-        /// default diff view (unchanged sections folded, filler not painted);
+        /// default diff view (unchanged sections folded);
         /// otherwise unchanged sections are expanded so filler rows paint.
         /// Returns the harness and the (left, right) window ids.
         fn fixture(
