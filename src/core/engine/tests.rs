@@ -15137,6 +15137,357 @@ fn test_diffsplit_trailing_newline_aligned_length_matches_buffer() {
     assert_eq!(db, vec![DiffLine::Added]);
 }
 
+/// Asserts the stored diff state for the active diff pair equals a fresh
+/// recompute and that its lengths match the buffers' line counts.
+fn assert_diff_state_is_fresh(engine: &mut Engine, ctx: &str) {
+    let (a_win, b_win) = engine.diff_window_pair.expect("diff pair");
+    let stored = (
+        engine.diff_results.get(&a_win).cloned().unwrap_or_default(),
+        engine.diff_results.get(&b_win).cloned().unwrap_or_default(),
+        engine.diff_aligned.get(&a_win).map(|v| v.len()),
+        engine.diff_aligned.get(&b_win).map(|v| v.len()),
+    );
+    for (win, len) in [(a_win, stored.0.len()), (b_win, stored.1.len())] {
+        let bid = engine.windows.get(&win).unwrap().buffer_id;
+        let lines = engine.buffer_manager.get(bid).unwrap().buffer.len_lines();
+        assert_eq!(len, lines, "{ctx}: diff_results length vs buffer lines");
+    }
+    engine.compute_diff();
+    let fresh = (
+        engine.diff_results.get(&a_win).cloned().unwrap_or_default(),
+        engine.diff_results.get(&b_win).cloned().unwrap_or_default(),
+        engine.diff_aligned.get(&a_win).map(|v| v.len()),
+        engine.diff_aligned.get(&b_win).map(|v| v.len()),
+    );
+    assert_eq!(
+        stored, fresh,
+        "{ctx}: stored diff differs from a fresh diff"
+    );
+}
+
+fn diff_pair_engine(tag: &str, left: &str, right: &str) -> Engine {
+    let dir = test_temp_path(tag);
+    std::fs::create_dir_all(&dir).unwrap();
+    let f1 = dir.join("left.txt");
+    let f2 = dir.join("right.txt");
+    std::fs::write(&f1, left).unwrap();
+    std::fs::write(&f2, right).unwrap();
+    let mut engine = Engine::new();
+    engine
+        .open_file_with_mode(&f1, OpenMode::Permanent)
+        .unwrap();
+    engine.execute_command(&format!("diffsplit {}", f2.display()));
+    engine
+}
+
+fn diff_edit_engine(tag: &str) -> Engine {
+    diff_pair_engine(
+        tag,
+        "one\ntwo\nthree\nfour\nfive\n",
+        "one\ntwo\nTHREE\nfour\nfive\n",
+    )
+}
+
+/// Thirty numbered lines on each side; only line 16 differs.
+fn long_diff_engine(tag: &str) -> Engine {
+    let text = |mid: &str| {
+        (1..=30)
+            .map(|n| {
+                if n == 16 {
+                    format!("{mid}\n")
+                } else {
+                    format!("line{n}\n")
+                }
+            })
+            .collect::<String>()
+    };
+    diff_pair_engine(tag, &text("left_only"), &text("right_only"))
+}
+
+fn type_in_insert_mode(engine: &mut Engine, text: &str) {
+    for c in text.chars() {
+        press_char(engine, c);
+    }
+    press_special(engine, "Escape");
+}
+
+#[test]
+fn test_diff_recomputed_after_insert_undo_redo() {
+    let mut engine = diff_edit_engine("vimcode_diff_recompute_edit");
+    assert_diff_state_is_fresh(&mut engine, "initial");
+
+    press_char(&mut engine, 'g');
+    press_char(&mut engine, 'g');
+    press_char(&mut engine, 'o');
+    type_in_insert_mode(&mut engine, "extra");
+    assert_diff_state_is_fresh(&mut engine, "after insert");
+
+    press_char(&mut engine, 'u');
+    assert_diff_state_is_fresh(&mut engine, "after undo");
+
+    press_ctrl(&mut engine, 'r');
+    assert_diff_state_is_fresh(&mut engine, "after redo");
+}
+
+#[test]
+fn test_diff_changed_line_cleared_when_edited_to_match() {
+    let mut engine = diff_edit_engine("vimcode_diff_recompute_match");
+    let (a_win, b_win) = engine.diff_window_pair.unwrap();
+    let active = engine.active_window_id();
+    let other = if active == a_win { b_win } else { a_win };
+    let other_bid = engine.windows.get(&other).unwrap().buffer_id;
+    let other_line3 = engine
+        .buffer_manager
+        .get(other_bid)
+        .unwrap()
+        .buffer
+        .content
+        .line(2)
+        .to_string();
+    let other_line3 = other_line3.trim_end().to_string();
+    assert!(engine
+        .diff_results
+        .values()
+        .any(|d| d.iter().any(|s| *s != DiffLine::Same)));
+
+    for c in ['g', 'g', 'j', 'j', 'c', 'c'] {
+        press_char(&mut engine, c);
+    }
+    type_in_insert_mode(&mut engine, &other_line3);
+    assert!(
+        engine
+            .diff_results
+            .values()
+            .all(|d| d.iter().all(|s| *s == DiffLine::Same)),
+        "identical buffers must show no changed lines: {:?}",
+        engine.diff_results
+    );
+}
+
+#[test]
+fn test_diff_recomputed_after_execute_command_edit() {
+    let mut engine = diff_edit_engine("vimcode_diff_recompute_excmd");
+    engine.execute_command("%s/one/ONE/");
+    assert_diff_state_is_fresh(&mut engine, "after :s");
+    engine.execute_command("1d");
+    assert_diff_state_is_fresh(&mut engine, "after :d");
+}
+
+#[test]
+fn test_diff_recomputed_after_edit_of_forced_reload() {
+    let mut engine = diff_edit_engine("vimcode_diff_recompute_reload");
+    press_char(&mut engine, 'g');
+    press_char(&mut engine, 'g');
+    press_char(&mut engine, 'o');
+    type_in_insert_mode(&mut engine, "unsaved");
+    assert_diff_state_is_fresh(&mut engine, "after insert");
+    engine.execute_command("e!");
+    assert_diff_state_is_fresh(&mut engine, "after :e!");
+}
+
+#[test]
+fn test_diff_recomputed_after_buffer_text_replaced_outside_the_key_path() {
+    let mut engine = diff_edit_engine("vimcode_diff_recompute_external");
+    // Text replaced the way LSP formatting, plugins and paste/mouse actions do:
+    // straight on the buffer, with no key or command involved.
+    engine.buffer_mut().content.insert(0, "inserted\nlines\n");
+    engine.poll_idle();
+    assert_diff_state_is_fresh(&mut engine, "after external insert");
+
+    let len = engine.buffer().content.len_chars();
+    engine.buffer_mut().content.remove(0..len);
+    engine.poll_idle();
+    assert_diff_state_is_fresh(&mut engine, "after external clear");
+}
+
+#[test]
+fn test_diff_recomputed_after_edit_in_the_non_active_pane() {
+    let mut engine = diff_edit_engine("vimcode_diff_recompute_other_pane");
+    let (a_win, b_win) = engine.diff_window_pair.unwrap();
+    let other = if engine.active_window_id() == a_win {
+        b_win
+    } else {
+        a_win
+    };
+    let other_bid = engine.windows.get(&other).unwrap().buffer_id;
+    engine
+        .buffer_manager
+        .get_mut(other_bid)
+        .unwrap()
+        .buffer
+        .content
+        .insert(0, "far side\n");
+    engine.poll_idle();
+    assert_diff_state_is_fresh(&mut engine, "after edit of the inactive pane");
+
+    press_ctrl(&mut engine, 'w');
+    press_char(&mut engine, 'w');
+    assert_eq!(engine.active_window_id(), other);
+    press_char(&mut engine, 'g');
+    press_char(&mut engine, 'g');
+    press_char(&mut engine, 'o');
+    type_in_insert_mode(&mut engine, "typed");
+    assert_diff_state_is_fresh(&mut engine, "after typing in the other pane");
+}
+
+#[test]
+fn test_diff_with_an_empty_pane_stays_fresh_while_editing() {
+    let mut engine = diff_pair_engine("vimcode_diff_recompute_empty", "", "one\ntwo\n");
+    assert_diff_state_is_fresh(&mut engine, "initial");
+    press_char(&mut engine, 'i');
+    type_in_insert_mode(&mut engine, "one");
+    assert_diff_state_is_fresh(&mut engine, "after typing into the empty pane");
+    for c in ['d', 'd'] {
+        press_char(&mut engine, c);
+    }
+    assert_diff_state_is_fresh(&mut engine, "after deleting back to empty");
+}
+
+#[test]
+fn test_diff_edit_after_diffoff_leaves_no_diff_state() {
+    let mut engine = diff_edit_engine("vimcode_diff_recompute_diffoff");
+    engine.execute_command("diffoff");
+    assert!(engine.diff_window_pair.is_none());
+    press_char(&mut engine, 'g');
+    press_char(&mut engine, 'g');
+    press_char(&mut engine, 'o');
+    type_in_insert_mode(&mut engine, "after off");
+    engine.poll_idle();
+    assert!(engine.diff_window_pair.is_none());
+    assert!(engine.diff_results.is_empty());
+    assert!(engine.diff_aligned.is_empty());
+}
+
+#[test]
+fn test_diff_edit_after_closing_one_diff_window_leaves_no_diff_state() {
+    let dir = test_temp_path("vimcode_diff_recompute_close");
+    std::fs::create_dir_all(&dir).unwrap();
+    let f1 = dir.join("left.txt");
+    let f2 = dir.join("right.txt");
+    std::fs::write(&f1, "one\ntwo\nthree\n").unwrap();
+    std::fs::write(&f2, "one\ntwo\nTHREE\n").unwrap();
+    let mut engine = Engine::new();
+    engine
+        .open_file_with_mode(&f1, OpenMode::Permanent)
+        .unwrap();
+    // A third window outlives the diff pair so closing a pane leaves an editor.
+    engine.execute_command("split");
+    engine.execute_command(&format!("diffsplit {}", f2.display()));
+    assert!(engine.diff_window_pair.is_some());
+    engine.execute_command("close");
+    press_char(&mut engine, 'g');
+    press_char(&mut engine, 'g');
+    press_char(&mut engine, 'o');
+    type_in_insert_mode(&mut engine, "after close");
+    engine.poll_idle();
+    assert!(engine.diff_results.is_empty());
+    assert!(engine.diff_aligned.is_empty());
+}
+
+#[test]
+fn test_diff_idle_ticks_do_not_scan_the_buffers() {
+    let big = |changed: &str| {
+        let mut text = String::new();
+        for n in 0..200_000 {
+            if n == 100_000 {
+                text.push_str(changed);
+                text.push('\n');
+            } else {
+                text.push_str("a line of ordinary text\n");
+            }
+        }
+        text
+    };
+    let mut engine = diff_pair_engine("vimcode_diff_idle_cost", &big("left"), &big("right"));
+    let start = std::time::Instant::now();
+    for _ in 0..2000 {
+        engine.poll_idle();
+    }
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(1),
+        "2000 idle ticks over 200k-line diff panes took {elapsed:?}"
+    );
+}
+
+#[test]
+fn test_diff_editing_with_unchanged_sections_hidden_keeps_cursor_visible() {
+    let mut engine = long_diff_engine("vimcode_diff_hidden_cursor");
+    assert!(engine.diff_unchanged_hidden);
+    let win = engine.active_window_id();
+    assert!(
+        !engine.windows[&win].view.folds.is_empty(),
+        "precondition: unchanged sections are folded"
+    );
+
+    // Editing the first line turns it into a changed line.
+    press_char(&mut engine, 'g');
+    press_char(&mut engine, 'g');
+    press_char(&mut engine, 'A');
+    type_in_insert_mode(&mut engine, "!");
+    let view = &engine.windows[&win].view;
+    assert!(
+        !view.is_line_hidden(view.cursor.line),
+        "the cursor line must stay visible while editing with unchanged sections hidden"
+    );
+    assert!(engine.diff_unchanged_hidden);
+    assert_diff_state_is_fresh(&mut engine, "after editing line 1");
+    assert!(
+        !engine.windows[&win].view.folds.is_empty(),
+        "sections far from every change stay hidden"
+    );
+}
+
+#[test]
+fn test_diff_editing_keeps_a_fold_the_user_opened_open() {
+    let mut engine = long_diff_engine("vimcode_diff_hidden_user_open");
+    let win = engine.active_window_id();
+    let first_fold = engine.windows[&win].view.folds[0].start;
+    engine
+        .windows
+        .get_mut(&win)
+        .unwrap()
+        .view
+        .open_fold(first_fold);
+
+    // Open a new line under the changed line (the cursor starts on the first
+    // change): the diff's line numbering shifts below it.
+    press_char(&mut engine, 'o');
+    type_in_insert_mode(&mut engine, "extra");
+    let buffer_lines = {
+        let bid = engine.windows[&win].buffer_id;
+        engine.buffer_manager.get(bid).unwrap().buffer.len_lines()
+    };
+    assert_eq!(
+        engine.diff_results[&win].len(),
+        buffer_lines,
+        "the stored diff must cover the edited buffer"
+    );
+    assert!(
+        engine.windows[&win]
+            .view
+            .folds
+            .iter()
+            .all(|f| f.start != first_fold),
+        "a fold the user opened must not be closed again by a recompute"
+    );
+    assert_diff_state_is_fresh(&mut engine, "after opening a line");
+}
+
+#[test]
+fn test_diff_typing_in_a_hidden_region_unhides_the_edit() {
+    let mut engine = long_diff_engine("vimcode_diff_hidden_unhide");
+    let win = engine.active_window_id();
+    // Move into the unchanged top region, onto a visible line, and edit it.
+    press_char(&mut engine, 'g');
+    press_char(&mut engine, 'g');
+    press_char(&mut engine, 'o');
+    type_in_insert_mode(&mut engine, "brand new");
+    let view = &engine.windows[&win].view;
+    assert!(!view.is_line_hidden(view.cursor.line));
+    assert_diff_state_is_fresh(&mut engine, "after opening a line in the hidden region");
+}
+
 // ── Diff toolbar + navigation tests ──────────────────────────────────────
 
 #[test]
