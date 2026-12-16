@@ -2,7 +2,8 @@
 //!
 //! A diff pane paints one screen row per entry of its aligned sequence that
 //! survives folding: every source line outside a closed fold, plus the filler
-//! rows standing above such a line.
+//! rows standing above such a line and the filler rows after the last source
+//! line (padding opposite a tail the other file has).
 //! Scrolling and cursor visibility are measured in those painted rows, so a
 //! block of filler rows scrolls row by row and counts toward the viewport
 //! height. All positions below are indices into the painted-row list.
@@ -77,6 +78,10 @@ impl Engine {
                 rows.push(i);
             }
             filler_start = None;
+        }
+        // Filler after the last source line is always painted.
+        if let Some(start) = filler_start {
+            rows.extend(start..aligned.len());
         }
         (!rows.is_empty()).then(|| Arc::new(rows))
     }
