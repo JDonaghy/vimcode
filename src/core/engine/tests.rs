@@ -36029,3 +36029,166 @@ fn test_find_in_selection_nav_cycles_matches_inside_selection() {
         "navigation must select a match"
     );
 }
+
+/// Opens `left` in the active window, `:diffsplit`s `right`, gives both panes
+/// a 20-line viewport and returns `(engine, focused, unfocused)`.
+fn diff_pair_fixture(
+    name: &str,
+    left: &str,
+    right: &str,
+    unfold: bool,
+) -> (Engine, WindowId, WindowId) {
+    let mut engine = Engine::new();
+    let dir = test_temp_path(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    let f1 = dir.join("left.txt");
+    let f2 = dir.join("right.txt");
+    std::fs::write(&f1, left).unwrap();
+    std::fs::write(&f2, right).unwrap();
+    engine
+        .open_file_with_mode(&f1, OpenMode::Permanent)
+        .unwrap();
+    engine.execute_command(&format!("diffsplit {}", f2.display()));
+    if unfold {
+        engine.diff_toggle_hide_unchanged();
+    }
+    let (a, b) = engine.diff_window_pair.unwrap();
+    for id in [a, b] {
+        engine.windows.get_mut(&id).unwrap().view.viewport_lines = 20;
+    }
+    let focused = engine.active_window_id();
+    let unfocused = if focused == a { b } else { a };
+    (engine, focused, unfocused)
+}
+
+fn numbered_lines(count: usize) -> String {
+    (0..count).map(|i| format!("line {i}\n")).collect()
+}
+
+/// Wheel-scrolling the non-active pane of a diff pair must move both panes
+/// together and leave them on the same aligned row.
+#[test]
+fn test_diff_wheel_scroll_on_inactive_pane_syncs_partner() {
+    let body = numbered_lines(120);
+    let (mut engine, focused, unfocused) = diff_pair_fixture(
+        "vimcode_diff_wheel_inactive",
+        &body,
+        &body.replace("line 3\n", "changed 3\n"),
+        true,
+    );
+
+    engine.scroll_viewport_with_cursor_for_window(unfocused, 1, 30);
+
+    let top = |id| engine.windows[&id].view.scroll_top;
+    assert_eq!(top(unfocused), 30, "scrolled pane must keep its scroll");
+    assert_eq!(top(focused), top(unfocused), "partner must follow");
+    assert_eq!(
+        engine.windows[&focused].view.aligned_top, engine.windows[&unfocused].view.aligned_top,
+        "panes must share one aligned row"
+    );
+}
+
+/// A fold in the scrolled pane must not stop the partner following.
+#[test]
+fn test_diff_wheel_scroll_over_folded_pane_syncs_partner() {
+    let body = numbered_lines(120);
+    let (mut engine, focused, unfocused) = diff_pair_fixture(
+        "vimcode_diff_wheel_fold",
+        &body,
+        &body.replace("line 60\n", "changed 60\n"),
+        false,
+    );
+    assert!(
+        !engine.windows[&unfocused].view.folds.is_empty(),
+        "hiding unchanged lines must fold the scrolled pane"
+    );
+
+    engine.scroll_viewport_with_cursor_for_window(unfocused, 1, 5);
+
+    assert_eq!(
+        engine.windows[&focused].view.scroll_top, engine.windows[&unfocused].view.scroll_top,
+        "partner must follow a folded pane"
+    );
+    assert_eq!(
+        engine.windows[&focused].view.aligned_top, engine.windows[&unfocused].view.aligned_top,
+        "panes must share one aligned row"
+    );
+}
+
+/// After `:diffoff` the panes are independent again: a wheel over one moves
+/// only that one.
+#[test]
+fn test_diff_wheel_scroll_after_diffoff_moves_only_that_pane() {
+    let body = numbered_lines(120);
+    let (mut engine, focused, unfocused) = diff_pair_fixture(
+        "vimcode_diff_wheel_diffoff",
+        &body,
+        &body.replace("line 3\n", "changed 3\n"),
+        false,
+    );
+    engine.execute_command("diffoff");
+
+    engine.scroll_viewport_with_cursor_for_window(unfocused, 1, 10);
+
+    assert_eq!(engine.windows[&unfocused].view.scroll_top, 10);
+    assert_eq!(
+        engine.windows[&focused].view.scroll_top, 0,
+        "an unbound partner must stay put"
+    );
+    assert_eq!(engine.windows[&unfocused].view.aligned_top, None);
+}
+
+/// An empty pane has nothing to scroll; the wheel must neither panic nor move
+/// either pane.
+#[test]
+fn test_diff_wheel_scroll_with_empty_buffer_is_a_noop() {
+    let (mut engine, focused, unfocused) =
+        diff_pair_fixture("vimcode_diff_wheel_empty", "", &numbered_lines(40), false);
+
+    let empty = [focused, unfocused]
+        .into_iter()
+        .find(|id| {
+            engine
+                .buffer_manager
+                .get(engine.windows[id].buffer_id)
+                .unwrap()
+                .buffer
+                .len_chars()
+                == 0
+        })
+        .expect("one pane shows the empty buffer");
+
+    for id in [focused, unfocused] {
+        engine.scroll_viewport_with_cursor_for_window(id, 1, 10);
+    }
+
+    assert_eq!(
+        engine.windows[&empty].view.scroll_top, 0,
+        "an empty pane has nothing to scroll to"
+    );
+}
+
+/// A window id that no longer exists is ignored without touching any pane.
+#[test]
+fn test_diff_wheel_scroll_on_stale_window_id_has_no_side_effects() {
+    let body = numbered_lines(120);
+    let (mut engine, focused, unfocused) = diff_pair_fixture(
+        "vimcode_diff_wheel_stale",
+        &body,
+        &body.replace("line 3\n", "changed 3\n"),
+        false,
+    );
+    let snapshot = |e: &Engine| {
+        [focused, unfocused].map(|id| {
+            let v = &e.windows[&id].view;
+            (v.scroll_top, v.aligned_top, v.cursor.line)
+        })
+    };
+    let before = snapshot(&engine);
+    let stale = WindowId(usize::MAX);
+    assert!(!engine.windows.contains_key(&stale));
+
+    engine.scroll_viewport_with_cursor_for_window(stale, 1, 10);
+
+    assert_eq!(snapshot(&engine), before);
+}
