@@ -13587,6 +13587,10 @@ mod tests {
                 let (mut h, a, b) = wrap_fixture("vimcode_tui_diff_wrap_wheel", true, hidden);
                 let mut before = (pane_rows(&h, a), pane_rows(&h, b));
                 for notch in 0..12 {
+                    // Stop once the viewport is within a notch of the end.
+                    if before.0.iter().rposition(|r| !r.is_empty()) < Some(3) {
+                        break;
+                    }
                     wheel_down(&mut h, a);
                     let after = (pane_rows(&h, a), pane_rows(&h, b));
                     for (pane, (was, now)) in [(&before.0, &after.0), (&before.1, &after.1)]

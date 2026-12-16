@@ -1,35 +1,59 @@
 //! Aligned-row scrolling for diff panes.
 //!
-//! A diff pane paints one screen row per entry of its aligned sequence that
+//! A diff pane paints screen rows for every entry of its aligned sequence that
 //! survives folding: every source line outside a closed fold, plus the filler
 //! rows standing above such a line and the filler rows after the last source
 //! line (padding opposite a tail the other file has).
-//! Scrolling and cursor visibility are measured in those painted rows, so a
-//! block of filler rows scrolls row by row and counts toward the viewport
-//! height. All positions below are indices into the painted-row list.
+//! With `'wrap'` on, an entry spans as many screen rows as the taller of the
+//! two panes' wrapped lines, the pane with fewer segments padding the
+//! difference with filler. Scrolling and cursor visibility are measured in
+//! those screen rows, so a block of filler rows or a wrapped line scrolls row
+//! by row and counts toward the viewport height. All positions below are
+//! indices into the painted-row list, which holds an entry's aligned index
+//! once per screen row it spans.
 //!
-//! The viewport never scrolls past the shorter pane's last real line, so no
-//! pane ever paints only filler; the longer pane's tail still scrolls into
-//! view opposite blank filler below that line.
+//! The viewport never scrolls past the first screen row of the shorter pane's
+//! last real line, so no pane ever paints only filler; the longer pane's tail
+//! still scrolls into view opposite blank filler below that line.
 
 use super::*;
 use std::sync::Arc;
 
+/// Inputs the wrapped height of every entry depends on: `'linebreak'`, both
+/// panes' wrap widths and their text revisions.
+type HeightsKey = (bool, usize, usize, Option<DiffPaneSignature>);
+
 /// A cached painted-row list and the inputs it was built from.
 pub(crate) struct PaintedRows {
-    key: (u64, bool),
+    key: (u64, bool, Option<HeightsKey>),
     folds: Vec<(usize, usize)>,
     rows: Option<Arc<Vec<usize>>>,
+    heights: Option<Arc<Vec<u16>>>,
     /// Aligned row of the last real source line the window paints.
     last_real: Option<usize>,
 }
 
 impl Engine {
-    /// Aligned-sequence indices of the rows `window_id` paints, in order, or
-    /// `None` when the window has no aligned-diff data or paints nothing.
-    /// The list is reused until the aligned data, the window's folds or the
-    /// hide-unchanged setting change.
+    /// Aligned-sequence indices of the screen rows `window_id` paints, in
+    /// order (an entry once per row it spans), or `None` when the window has
+    /// no aligned-diff data or paints nothing. The list is reused until the
+    /// aligned data, the window's folds, the hide-unchanged setting or the
+    /// wrap inputs change.
     pub(crate) fn diff_painted_rows(&self, window_id: WindowId) -> Option<Arc<Vec<usize>>> {
+        self.diff_painted(window_id).and_then(|c| c.0)
+    }
+
+    /// Screen rows each entry of `window_id`'s aligned sequence spans, or
+    /// `None` when every entry is one row (`'wrap'` off, or nothing wraps).
+    pub(crate) fn diff_row_heights(&self, window_id: WindowId) -> Option<Arc<Vec<u16>>> {
+        self.diff_painted(window_id).and_then(|c| c.1)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn diff_painted(
+        &self,
+        window_id: WindowId,
+    ) -> Option<(Option<Arc<Vec<usize>>>, Option<Arc<Vec<u16>>>)> {
         let aligned = self.diff_aligned.get(&window_id)?;
         if aligned.is_empty() {
             return None;
@@ -37,15 +61,30 @@ impl Engine {
         let view = &self.windows.get(&window_id)?.view;
         let mut folds: Vec<(usize, usize)> = view.folds.iter().map(|f| (f.start, f.end)).collect();
         folds.sort_unstable();
-        let key = (self.diff_aligned_rev, self.diff_unchanged_hidden);
+        let heights_key = self.diff_heights_key(window_id);
+        let key = (
+            self.diff_aligned_rev,
+            self.diff_unchanged_hidden,
+            heights_key,
+        );
+        let mut reusable_heights = None;
         if let Some(c) = self.diff_painted_rows_cache.borrow().get(&window_id) {
             if c.key == key && c.folds == folds {
-                return c.rows.clone();
+                return Some((c.rows.clone(), c.heights.clone()));
+            }
+            if c.key.0 == key.0 && c.key.2 == key.2 {
+                reusable_heights = Some(c.heights.clone());
             }
         }
         self.diff_painted_row_rebuilds
             .set(self.diff_painted_row_rebuilds.get() + 1);
-        let rows = Self::build_diff_painted_rows(aligned, &folds);
+        let heights = match (reusable_heights, heights_key) {
+            (Some(h), _) => h,
+            (None, Some(k)) => self.build_diff_row_heights(k),
+            (None, None) => None,
+        };
+        let rows =
+            Self::build_diff_painted_rows(aligned, &folds, heights.as_ref().map(|h| h.as_slice()));
         let last_real = rows.as_ref().and_then(|r| {
             r.iter()
                 .rev()
@@ -60,10 +99,11 @@ impl Engine {
                 key,
                 folds,
                 rows: rows.clone(),
+                heights: heights.clone(),
                 last_real,
             },
         );
-        rows
+        Some((rows, heights))
     }
 
     /// Aligned row of the last real source line `window_id` paints.
@@ -76,9 +116,9 @@ impl Engine {
     }
 
     /// Largest position, among `rows`, a viewport of `window_id` may start
-    /// at: the last painted row at or before the earliest last real line of
-    /// the window and of the windows it is scroll-bound to, so each of those
-    /// panes still paints a real line.
+    /// at: the first screen row of the earliest last real line of the window
+    /// and of the windows it is scroll-bound to, so each of those panes still
+    /// paints a real line.
     fn diff_max_top_position(&self, window_id: WindowId, rows: &[usize]) -> usize {
         let mut limit = self.diff_last_real_row(window_id);
         for &(a, b) in &self.scroll_bind_pairs {
@@ -96,27 +136,120 @@ impl Engine {
         let Some(limit) = limit else {
             return rows.len().saturating_sub(1);
         };
-        rows.partition_point(|&r| r <= limit).saturating_sub(1)
+        rows.partition_point(|&r| r < limit)
+            .min(rows.len().saturating_sub(1))
     }
 
-    /// Largest top position that keeps `window_id`'s cursor row painted even
-    /// when the cursor sits in a tail longer than the viewport, otherwise
-    /// `diff_max_top_position`.
+    /// Largest top position that keeps `window_id`'s cursor line painted
+    /// even when the cursor sits in a tail longer than the viewport,
+    /// otherwise `diff_max_top_position`.
     fn diff_top_limit(&self, window_id: WindowId, rows: &[usize]) -> usize {
         let max_top = self.diff_max_top_position(window_id, rows);
-        match self.diff_cursor_position(window_id, rows) {
-            Some(cur) => max_top.max((cur + 1).saturating_sub(self.diff_viewport_rows(window_id))),
+        match self.diff_cursor_span(window_id, rows) {
+            Some((first, last, _)) => {
+                let reach = (last + 1).saturating_sub(self.diff_viewport_rows(window_id));
+                max_top.max(reach.min(first))
+            }
             None => max_top,
         }
     }
 
-    /// Painted rows for `aligned` given its window's sorted closed `folds`.
+    /// Wrap width `window_id` paints at: the width its last paint measured,
+    /// else its viewport estimate.
+    fn diff_wrap_cols(&self, window_id: WindowId) -> usize {
+        self.paint_viewport_cols
+            .borrow()
+            .get(&window_id)
+            .copied()
+            .filter(|&c| c > 0)
+            .or_else(|| self.windows.get(&window_id).map(|w| w.view.viewport_cols))
+            .unwrap_or(0)
+    }
+
+    /// Key of the wrap inputs shared by `window_id`'s diff pair, `None` when
+    /// rows are not wrapped.
+    fn diff_heights_key(&self, window_id: WindowId) -> Option<HeightsKey> {
+        if !self.settings.wrap {
+            return None;
+        }
+        let (a, b) = self.diff_window_pair?;
+        if window_id != a && window_id != b {
+            return None;
+        }
+        let (cols_a, cols_b) = (self.diff_wrap_cols(a), self.diff_wrap_cols(b));
+        if cols_a == 0 || cols_b == 0 {
+            return None;
+        }
+        Some((
+            self.settings.linebreak,
+            cols_a,
+            cols_b,
+            self.diff_pane_signature(a, b),
+        ))
+    }
+
+    /// Screen rows `line` of `window_id` paints at wrap width `cols`: one
+    /// entry per wrap segment the renderer emits.
+    fn diff_line_rows(
+        &self,
+        window_id: WindowId,
+        line: usize,
+        cols: usize,
+        linebreak: bool,
+    ) -> usize {
+        let Some(w) = self.windows.get(&window_id) else {
+            return 1;
+        };
+        let Some(bs) = self.buffer_manager.get(w.buffer_id) else {
+            return 1;
+        };
+        let content = &bs.buffer.content;
+        if line >= content.len_lines() {
+            return 1;
+        }
+        let text = content.line(line);
+        // The EOL does not count toward a line's width, so a line that
+        // fits including it certainly fits without it.
+        if text.len_chars() <= cols {
+            return 1;
+        }
+        let text = text.to_string();
+        engine_visual_rows_for_line(text.trim_end_matches(['\n', '\r']), cols, linebreak)
+    }
+
+    /// Height of every aligned entry: the taller of the two panes' wrapped
+    /// lines (filler counts as no rows), at least one.
+    fn build_diff_row_heights(&self, key: HeightsKey) -> Option<Arc<Vec<u16>>> {
+        let (linebreak, cols_a, cols_b, _) = key;
+        let (a, b) = self.diff_window_pair?;
+        let (al_a, al_b) = (self.diff_aligned.get(&a)?, self.diff_aligned.get(&b)?);
+        let side = |win: WindowId, entry: Option<&AlignedDiffEntry>, cols: usize| {
+            entry
+                .and_then(|e| e.source_line)
+                .map_or(1, |l| self.diff_line_rows(win, l, cols, linebreak))
+        };
+        let heights: Vec<u16> = (0..al_a.len().max(al_b.len()))
+            .map(|i| {
+                let rows = side(a, al_a.get(i), cols_a).max(side(b, al_b.get(i), cols_b));
+                rows.clamp(1, u16::MAX as usize) as u16
+            })
+            .collect();
+        heights.iter().any(|&h| h > 1).then(|| Arc::new(heights))
+    }
+
+    /// Painted rows for `aligned` given its window's sorted closed `folds`
+    /// and per-entry `heights`.
     fn build_diff_painted_rows(
         aligned: &[AlignedDiffEntry],
         folds: &[(usize, usize)],
+        heights: Option<&[u16]>,
     ) -> Option<Arc<Vec<usize>>> {
         let (mut next_fold, mut max_end) = (0usize, None::<usize>);
         let mut rows = Vec::with_capacity(aligned.len());
+        let push = |rows: &mut Vec<usize>, i: usize| {
+            let n = heights.and_then(|h| h.get(i)).map_or(1, |&h| h as usize);
+            rows.extend(std::iter::repeat_n(i, n));
+        };
         let mut filler_start: Option<usize> = None;
         for (i, entry) in aligned.iter().enumerate() {
             let Some(line) = entry.source_line else {
@@ -130,15 +263,15 @@ impl Engine {
             let hidden = max_end.is_some_and(|end| end >= line);
             if !hidden {
                 if let Some(start) = filler_start {
-                    rows.extend(start..i);
+                    (start..i).for_each(|j| push(&mut rows, j));
                 }
-                rows.push(i);
+                push(&mut rows, i);
             }
             filler_start = None;
         }
         // Filler after the last source line is always painted.
         if let Some(start) = filler_start {
-            rows.extend(start..aligned.len());
+            (start..aligned.len()).for_each(|j| push(&mut rows, j));
         }
         (!rows.is_empty()).then(|| Arc::new(rows))
     }
@@ -181,9 +314,9 @@ impl Engine {
     }
 
     /// Position, among `rows`, of the first painted row of `window_id`'s
-    /// viewport: its pinned `aligned_top` while that still matches
-    /// `scroll_top`, otherwise derived from `scroll_top` (backed up over
-    /// leading filler rows).
+    /// viewport: its pinned `aligned_top` (and rows scrolled off it) while
+    /// that still matches `scroll_top`, otherwise derived from `scroll_top`
+    /// (backed up over leading filler rows).
     pub(crate) fn diff_top_position(&self, window_id: WindowId, rows: &[usize]) -> Option<usize> {
         let aligned = self.diff_aligned.get(&window_id)?;
         let view = &self.windows.get(&window_id)?.view;
@@ -191,59 +324,125 @@ impl Engine {
             .aligned_top
             .filter(|&top| top < aligned.len())
             .filter(|&top| Self::diff_line_at_or_after(aligned, top) == view.scroll_top);
-        let row = pinned.unwrap_or_else(|| {
-            let seek = aligned
-                .iter()
-                .position(|e| e.source_line.is_some_and(|l| l >= view.scroll_top))
-                .unwrap_or(aligned.len().saturating_sub(1));
-            let mut k = seek;
-            while k > 0 && aligned[k - 1].source_line.is_none() {
-                k -= 1;
+        let (row, sub) = match pinned {
+            Some(top) => (top, view.aligned_top_sub),
+            None => {
+                let seek = aligned
+                    .iter()
+                    .position(|e| e.source_line.is_some_and(|l| l >= view.scroll_top))
+                    .unwrap_or(aligned.len().saturating_sub(1));
+                let mut k = seek;
+                while k > 0 && aligned[k - 1].source_line.is_none() {
+                    k -= 1;
+                }
+                (k, 0)
             }
-            k
-        });
-        Some(
-            rows.partition_point(|&r| r < row)
-                .min(rows.len().saturating_sub(1)),
+        };
+        let (first, end) = Self::diff_row_span(rows, row);
+        let pos = if end > first {
+            (first + sub).min(end - 1)
+        } else {
+            first
+        };
+        Some(pos.min(rows.len().saturating_sub(1)))
+    }
+
+    /// Range of positions in `rows` holding aligned `row`; empty, at the
+    /// position `row` would take, when it is not painted.
+    fn diff_row_span(rows: &[usize], row: usize) -> (usize, usize) {
+        (
+            rows.partition_point(|&r| r < row),
+            rows.partition_point(|&r| r <= row),
         )
     }
 
     /// Aligned row at the top of `window_id`'s viewport, snapped to a row the
     /// pane paints.
+    #[cfg(test)]
     pub(crate) fn diff_top_row(&self, window_id: WindowId) -> Option<usize> {
+        self.diff_top_row_and_sub(window_id).map(|(row, _)| row)
+    }
+
+    /// Aligned row at the top of `window_id`'s viewport and how many of its
+    /// screen rows are scrolled off.
+    pub(crate) fn diff_top_row_and_sub(&self, window_id: WindowId) -> Option<(usize, usize)> {
         let rows = self.diff_painted_rows(window_id)?;
         let pos = self
             .diff_top_position(window_id, &rows)?
             .min(self.diff_top_limit(window_id, &rows));
-        rows.get(pos).copied()
+        let row = *rows.get(pos)?;
+        Some((row, pos - Self::diff_row_span(&rows, row).0))
     }
 
-    /// Position, among `rows`, of the row holding `window_id`'s cursor line.
-    fn diff_cursor_position(&self, window_id: WindowId, rows: &[usize]) -> Option<usize> {
-        let line = self.windows.get(&window_id)?.view.cursor.line;
+    /// Positions, among `rows`, of the first and last screen row of the
+    /// cursor's line, and of the row holding the cursor column.
+    fn diff_cursor_span(
+        &self,
+        window_id: WindowId,
+        rows: &[usize],
+    ) -> Option<(usize, usize, usize)> {
+        let view = &self.windows.get(&window_id)?.view;
+        let (line, col) = (view.cursor.line, view.cursor.col);
         let row = self
             .diff_aligned
             .get(&window_id)?
             .iter()
             .position(|e| e.source_line == Some(line))?;
-        Some(
-            rows.partition_point(|&r| r < row)
-                .min(rows.len().saturating_sub(1)),
-        )
+        let (first, end) = Self::diff_row_span(rows, row);
+        if end <= first {
+            let at = first.min(rows.len().saturating_sub(1));
+            return Some((at, at, at));
+        }
+        let mut cur = first;
+        if end - first > 1 {
+            if let Some(&(linebreak, cols_a, cols_b, _)) = self.diff_heights_key(window_id).as_ref()
+            {
+                let cols = if self.diff_window_pair.is_some_and(|(a, _)| a == window_id) {
+                    cols_a
+                } else {
+                    cols_b
+                };
+                let text = self
+                    .buffer_manager
+                    .get(self.windows.get(&window_id)?.buffer_id)
+                    .map(|bs| bs.buffer.content.line(line).to_string())
+                    .unwrap_or_default();
+                let segments = compute_word_wrap_segments(
+                    text.trim_end_matches(['\n', '\r']),
+                    cols,
+                    linebreak,
+                );
+                let seg = segments
+                    .iter()
+                    .position(|&(start, end)| col >= start && col < end)
+                    .unwrap_or(segments.len().saturating_sub(1));
+                cur = first + seg.min(end - first - 1);
+            }
+        }
+        Some((first, end - 1, cur))
+    }
+
+    /// Position, among `rows`, of the row holding `window_id`'s cursor.
+    fn diff_cursor_position(&self, window_id: WindowId, rows: &[usize]) -> Option<usize> {
+        self.diff_cursor_span(window_id, rows)
+            .map(|(_, _, cur)| cur)
     }
 
     /// Pin `window_id`'s viewport to the painted row at `pos`, keeping
     /// `scroll_top` consistent with it.
     fn diff_set_top_position(&mut self, window_id: WindowId, rows: &[usize], pos: usize) {
-        let Some(&row) = rows.get(pos.min(rows.len().saturating_sub(1))) else {
+        let pos = pos.min(rows.len().saturating_sub(1));
+        let Some(&row) = rows.get(pos) else {
             return;
         };
         let Some(aligned) = self.diff_aligned.get(&window_id) else {
             return;
         };
         let line = Self::diff_line_at_or_after(aligned, row);
+        let sub = pos - Self::diff_row_span(rows, row).0;
         if let Some(w) = self.windows.get_mut(&window_id) {
             w.view.aligned_top = Some(row);
+            w.view.aligned_top_sub = sub;
             w.view.scroll_top = line;
         }
     }
@@ -386,26 +585,27 @@ impl Engine {
         true
     }
 
-    /// Keep the active window's cursor row inside its painted-row viewport,
-    /// counting filler rows toward the viewport height. Returns false when
-    /// the window has no aligned-diff data.
+    /// Keep the active window's cursor line inside its painted-row viewport,
+    /// counting filler and wrapped rows toward the viewport height: all of a
+    /// wrapped line when it fits, else its first row. Returns false when the
+    /// window has no aligned-diff data.
     pub(crate) fn ensure_cursor_visible_diff_rows(&mut self) -> bool {
         let wid = self.active_window_id();
         let Some(rows) = self.diff_painted_rows(wid) else {
             return false;
         };
-        let (Some(top), Some(cur)) = (
+        let (Some(top), Some((first, last, _))) = (
             self.diff_top_position(wid, &rows),
-            self.diff_cursor_position(wid, &rows),
+            self.diff_cursor_span(wid, &rows),
         ) else {
             return false;
         };
         let vp = self.effective_viewport_lines();
         let so = self.diff_scrolloff(vp.max(1));
-        let new_top = if cur < top + so {
-            cur.saturating_sub(so)
-        } else if vp > 0 && cur + so + 1 > top + vp {
-            cur + so + 1 - vp
+        let new_top = if first < top + so {
+            first.saturating_sub(so)
+        } else if vp > 0 && last + so + 1 > top + vp {
+            (last + so + 1 - vp).min(first)
         } else {
             top
         };

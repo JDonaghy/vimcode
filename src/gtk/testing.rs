@@ -1789,23 +1789,32 @@ mod tests {
         for hidden in [false, true] {
             let (mut h, a, b) = wrap_harness("vimcode_gtk_diff_wrap_wheel", true, hidden);
             let mut before = (painted_rows(&h, a), painted_rows(&h, b));
-            for notch in 0..12 {
+            let mut compared = 0;
+            'notches: for notch in 0..12 {
                 wheel_down_over(&mut h, a);
                 let after = (painted_rows(&h, a), painted_rows(&h, b));
                 for (pane, (was, now)) in [(&before.0, &after.0), (&before.1, &after.1)]
                     .into_iter()
                     .enumerate()
                 {
-                    let n = was.len().min(now.len()) - 3;
-                    assert!(n > 5, "too few rows painted");
+                    // Near the end of the file the viewport has few rows left.
+                    let n = was.len().min(now.len()).saturating_sub(3);
+                    if n <= 5 {
+                        break 'notches;
+                    }
                     assert_eq!(
                         &now[..n],
                         &was[3..3 + n],
                         "hidden={hidden} notch {notch} pane {pane}: rows must shift by exactly 3"
                     );
                 }
+                compared += 1;
                 before = after;
             }
+            assert!(
+                compared >= 2,
+                "hidden={hidden}: only {compared} notches compared"
+            );
         }
     }
 
