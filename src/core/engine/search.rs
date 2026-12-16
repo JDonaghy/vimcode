@@ -516,6 +516,7 @@ impl Engine {
         }
 
         let pairs = self.scroll_bind_pairs.clone();
+        let mut pulled = Vec::new();
         for (a, b) in pairs {
             let partner = if a == source_id {
                 Some(b)
@@ -571,12 +572,16 @@ impl Engine {
                     } else if let Some((aligned_top, partner_line)) = partner_aligned_target {
                         w.view.scroll_top = partner_line;
                         w.view.aligned_top = Some(aligned_top);
+                        pulled.push(pid);
                     } else {
                         w.view.scroll_top = source_scroll;
                         w.view.aligned_top = None;
                     }
                 }
             }
+        }
+        for pid in pulled {
+            self.diff_keep_cursor_painted(pid);
         }
     }
 

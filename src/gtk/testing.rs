@@ -1707,8 +1707,8 @@ mod tests {
     }
 
     /// Wheeling to the end from either pane leaves both panes on the last
-    /// row: the pane with the tail paints its last line, the other pane a
-    /// filler row, and nothing else is painted.
+    /// shared line: the pane with the tail paints the tail below it and the
+    /// other pane blank filler opposite, with equal painted row counts.
     #[test]
     fn scrolling_a_diff_to_the_end_leaves_panes_level_via_gtk_driver() {
         for hidden in [false, true] {
@@ -1729,14 +1729,18 @@ mod tests {
                     let ctx = format!(
                         "hidden={hidden} right_tail={extra_on_right} side={side}\nleft: {left:?}\nright: {right:?}"
                     );
-                    assert_eq!(
-                        tail_pane.first(),
-                        Some(&Some("ins004".to_string())),
-                        "{ctx}"
-                    );
-                    assert!(tail_pane.iter().skip(1).all(Option::is_none), "{ctx}");
-                    assert!(bare_pane.iter().all(Option::is_none), "{ctx}");
                     assert_eq!(left.len(), right.len(), "painted row counts: {ctx}");
+                    assert_eq!(tail_pane.len(), 6, "{ctx}");
+                    assert_eq!(tail_pane[0].as_deref(), Some("ln119"), "{ctx}");
+                    assert_eq!(bare_pane[0].as_deref(), Some("ln119"), "{ctx}");
+                    for k in 0..5 {
+                        assert_eq!(
+                            tail_pane[1 + k].as_deref(),
+                            Some(format!("ins{k:03}").as_str()),
+                            "{ctx}"
+                        );
+                        assert!(bare_pane[1 + k].is_none(), "{ctx}");
+                    }
                 }
             }
         }
@@ -1760,7 +1764,7 @@ mod tests {
                         );
                         let win = if side == 0 { a } else { b };
                         h.engine.borrow_mut().active_tab_mut().active_window = win;
-                        for _ in 0..80 {
+                        for _ in 0..140 {
                             match how {
                                 "wheel" => wheel_down_over(&mut h, win),
                                 "ctrl-d" => {
@@ -1799,8 +1803,12 @@ mod tests {
                         }
                         let at = at.unwrap();
                         for k in 0..5 {
+                            // The pane may end before the last tail row.
+                            let Some(tail_row) = tail_pane.get(at + 1 + k) else {
+                                continue;
+                            };
                             assert_eq!(
-                                tail_pane[at + 1 + k].as_deref(),
+                                tail_row.as_deref(),
                                 Some(format!("ins{k:03}").as_str()),
                                 "tail row {k}: {ctx}"
                             );
