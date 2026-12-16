@@ -826,7 +826,7 @@ impl Engine {
 
         let buf_id = self.buffer_manager.create();
         if let Some(state) = self.buffer_manager.get_mut(buf_id) {
-            state.buffer.content = ropey::Rope::from_str(&text);
+            state.buffer.content = ropey::Rope::from_str(&text).into();
             state.read_only = true;
             state.md_rendered = Some(rendered);
         }
@@ -859,7 +859,7 @@ impl Engine {
 
         let buf_id = self.buffer_manager.create();
         if let Some(state) = self.buffer_manager.get_mut(buf_id) {
-            state.buffer.content = ropey::Rope::from_str(&text);
+            state.buffer.content = ropey::Rope::from_str(&text).into();
             state.read_only = true;
             state.md_rendered = Some(rendered);
         }
@@ -888,7 +888,7 @@ impl Engine {
 
         let buf_id = self.buffer_manager.create();
         if let Some(state) = self.buffer_manager.get_mut(buf_id) {
-            state.buffer.content = ropey::Rope::from_str(&text);
+            state.buffer.content = ropey::Rope::from_str(&text).into();
             state.read_only = true;
             state.md_rendered = Some(rendered);
             state.scratch_name = Some(title.to_string());
@@ -934,7 +934,7 @@ impl Engine {
 
         for prev_id in preview_ids {
             if let Some(state) = self.buffer_manager.get_mut(prev_id) {
-                state.buffer.content = ropey::Rope::from_str(&text);
+                state.buffer.content = ropey::Rope::from_str(&text).into();
                 state.md_rendered = Some(rendered.clone());
             }
         }
@@ -1033,7 +1033,7 @@ impl Engine {
         );
         let buf_id = self.buffer_manager.create();
         if let Some(state) = self.buffer_manager.get_mut(buf_id) {
-            state.buffer.content = ropey::Rope::from_str(&listing);
+            state.buffer.content = ropey::Rope::from_str(&listing).into();
             state.read_only = true;
             state.netrw_dir = Some(dir);
         }
@@ -1082,7 +1082,7 @@ impl Engine {
             let buf_id = self.active_buffer_id();
             if let Some(state) = self.buffer_manager.get_mut(buf_id) {
                 state.read_only = false; // temporarily allow write
-                state.buffer.content = ropey::Rope::from_str(&listing);
+                state.buffer.content = ropey::Rope::from_str(&listing).into();
                 state.read_only = true;
                 state.netrw_dir = Some(path);
             }
@@ -1133,7 +1133,7 @@ impl Engine {
         let buf_id = self.active_buffer_id();
         if let Some(state) = self.buffer_manager.get_mut(buf_id) {
             state.read_only = false;
-            state.buffer.content = ropey::Rope::from_str(&listing);
+            state.buffer.content = ropey::Rope::from_str(&listing).into();
             state.read_only = true;
             state.netrw_dir = Some(parent);
         }
@@ -1158,7 +1158,7 @@ impl Engine {
             Some(text) => {
                 let buf_id = self.buffer_manager.create();
                 if let Some(state) = self.buffer_manager.get_mut(buf_id) {
-                    state.buffer.content = ropey::Rope::from_str(&text);
+                    state.buffer.content = ropey::Rope::from_str(&text).into();
                     state.source_file = Some(path.clone());
                 }
                 // Split vertically; the new window (now active) shares the original buffer.
@@ -1284,7 +1284,7 @@ impl Engine {
         // Create scratch buffer with HEAD content.
         let head_buf_id = self.buffer_manager.create();
         if let Some(state) = self.buffer_manager.get_mut(head_buf_id) {
-            state.buffer.content = ropey::Rope::from_str(&head_content);
+            state.buffer.content = ropey::Rope::from_str(&head_content).into();
             state.read_only = true;
             state.scratch_name = Some(format!("{file_name} (HEAD)"));
             // Set syntax highlighting to match the file type.
@@ -1439,7 +1439,7 @@ impl Engine {
         // Create scratch buffer with HEAD content.
         let head_buf_id = self.buffer_manager.create();
         if let Some(state) = self.buffer_manager.get_mut(head_buf_id) {
-            state.buffer.content = ropey::Rope::from_str(head_content);
+            state.buffer.content = ropey::Rope::from_str(head_content).into();
             state.read_only = true;
             state.scratch_name = Some(format!("{file_name} (HEAD)"));
             if let Some(syn) = crate::core::syntax::Syntax::new_from_path_with_overrides(
@@ -1508,7 +1508,7 @@ impl Engine {
         // Create "after" buffer (right pane)
         let right_buf_id = self.buffer_manager.create();
         if let Some(state) = self.buffer_manager.get_mut(right_buf_id) {
-            state.buffer.content = ropey::Rope::from_str(&after);
+            state.buffer.content = ropey::Rope::from_str(&after).into();
             state.read_only = true;
             state.scratch_name = Some(format!("{file_name} ({short})"));
             state.diff_label = Some(format!("{file_name} ({short})"));
@@ -1530,7 +1530,7 @@ impl Engine {
         // Create "before" buffer (left pane)
         let left_buf_id = self.buffer_manager.create();
         if let Some(state) = self.buffer_manager.get_mut(left_buf_id) {
-            state.buffer.content = ropey::Rope::from_str(&before);
+            state.buffer.content = ropey::Rope::from_str(&before).into();
             state.read_only = true;
             state.scratch_name = Some(format!("{file_name} ({short}~1)"));
             if let Some(syn) = crate::core::syntax::Syntax::new_from_path_with_overrides(
@@ -1933,7 +1933,7 @@ impl Engine {
                 // Reload buffer contents from disk.
                 if let Ok(contents) = std::fs::read_to_string(&path) {
                     if let Some(state) = self.buffer_manager.get_mut(bid) {
-                        state.buffer.content = ropey::Rope::from_str(&contents);
+                        state.buffer.content = ropey::Rope::from_str(&contents).into();
                     }
                 }
                 self.refresh_git_diff(bid);
@@ -2085,7 +2085,7 @@ impl Engine {
             Some(text) => {
                 let buf_id = self.buffer_manager.create();
                 if let Some(state) = self.buffer_manager.get_mut(buf_id) {
-                    state.buffer.content = ropey::Rope::from_str(&text);
+                    state.buffer.content = ropey::Rope::from_str(&text).into();
                 }
                 self.split_window(SplitDirection::Vertical, None);
                 // Reset view so a stale cursor from the original buffer does
@@ -2241,7 +2241,7 @@ impl Engine {
         };
         let buf_id = self.buffer_manager.create();
         if let Some(state) = self.buffer_manager.get_mut(buf_id) {
-            state.buffer.content = ropey::Rope::from_str(&text);
+            state.buffer.content = ropey::Rope::from_str(&text).into();
         }
         self.split_window(SplitDirection::Vertical, None);
         // Reset cursor/scroll: the new window inherited the previous window's
@@ -2365,7 +2365,7 @@ impl Engine {
             Some(text) => {
                 let buf_id = self.buffer_manager.create();
                 if let Some(state) = self.buffer_manager.get_mut(buf_id) {
-                    state.buffer.content = ropey::Rope::from_str(&text);
+                    state.buffer.content = ropey::Rope::from_str(&text).into();
                 }
                 let source_win = self.active_window_id();
                 self.split_window(SplitDirection::Vertical, None);
@@ -2724,6 +2724,12 @@ impl Engine {
     /// `quadraui::compute_hunks`) and store results in `self.diff_results`
     /// / `self.diff_aligned`.
     pub(crate) fn compute_diff(&mut self) {
+        self.compute_diff_inner(true);
+    }
+
+    /// `compute_diff`; `apply_folds` controls whether hidden-unchanged folds
+    /// are rebuilt from scratch at the end.
+    fn compute_diff_inner(&mut self, apply_folds: bool) {
         let (a_win, b_win) = match self.diff_window_pair {
             Some(pair) => pair,
             None => return,
@@ -2803,9 +2809,53 @@ impl Engine {
 
         self.diff_results.insert(a_win, da);
         self.diff_results.insert(b_win, db);
+        self.diff_pane_snapshot = self.diff_pane_signature(a_win, b_win);
         // Re-apply folds if unchanged sections are hidden.
-        if self.diff_unchanged_hidden {
+        if apply_folds && self.diff_unchanged_hidden {
             self.diff_apply_folds();
+        }
+    }
+
+    /// O(1) signature of the two diff panes: each pane's buffer id and the
+    /// text revision of that buffer. Differs from an earlier signature
+    /// exactly when a pane shows other text than it did then.
+    fn diff_pane_signature(&self, a_win: WindowId, b_win: WindowId) -> Option<DiffPaneSignature> {
+        let side = |win: WindowId| {
+            let bid = self.windows.get(&win)?.buffer_id;
+            Some((bid, self.buffer_manager.get(bid)?.buffer.content.revision()))
+        };
+        Some((side(a_win)?, side(b_win)?))
+    }
+
+    /// `refresh_diff_if_pair_changed`, reporting whether the diff was
+    /// recomputed (so the caller repaints).
+    pub(crate) fn refresh_diff_after_external_edit(&mut self) -> bool {
+        let before = self.diff_pane_snapshot;
+        self.refresh_diff_if_pair_changed();
+        self.diff_pane_snapshot != before
+    }
+
+    /// Recomputes the diff when the text of either diff pane changed since
+    /// the last `compute_diff`. Costs O(1) when nothing changed, so it is
+    /// safe to call after every key, command and idle tick. Folds hiding
+    /// unchanged sections are rebuilt only when their layout changed, and
+    /// never close over a pane's cursor line.
+    pub(crate) fn refresh_diff_if_pair_changed(&mut self) {
+        let Some((a_win, b_win)) = self.diff_window_pair else {
+            return;
+        };
+        if a_win == b_win {
+            return;
+        }
+        let Some(signature) = self.diff_pane_signature(a_win, b_win) else {
+            return;
+        };
+        if self.diff_pane_snapshot == Some(signature) {
+            return;
+        }
+        self.compute_diff_inner(false);
+        if self.diff_unchanged_hidden {
+            self.diff_refold_keeping_cursor_visible();
         }
     }
 
@@ -3006,23 +3056,21 @@ impl Engine {
         }
     }
 
-    /// Apply folds to hide unchanged sections in both diff windows.
+    /// Fold regions (buffer-line ranges to close) that hide the unchanged
+    /// sections of each diff window, or `None` when there is nothing to hide.
     ///
     /// Uses the aligned diff sequences (same length on both sides) so that
     /// fold regions correspond correctly even when the two buffers have
     /// different line counts due to insertions/deletions.
-    pub(crate) fn diff_apply_folds(&mut self) {
-        let (a_win, b_win) = match self.diff_window_pair {
-            Some(pair) => pair,
-            None => return,
-        };
+    fn diff_fold_layout(&self) -> Option<Vec<(WindowId, FoldRanges)>> {
+        let (a_win, b_win) = self.diff_window_pair?;
         let aligned_a = self.diff_aligned.get(&a_win).cloned().unwrap_or_default();
         let aligned_b = self.diff_aligned.get(&b_win).cloned().unwrap_or_default();
         let a_results = self.diff_results.get(&a_win).cloned().unwrap_or_default();
         let b_results = self.diff_results.get(&b_win).cloned().unwrap_or_default();
         let visual_rows = aligned_a.len().max(aligned_b.len());
         if visual_rows == 0 {
-            return;
+            return None;
         }
 
         // Build a per-visual-row "changed" flag: true if either side has a
@@ -3060,11 +3108,12 @@ impl Engine {
         }
 
         if visible.iter().all(|&v| v) {
-            return; // nothing to fold
+            return None; // nothing to fold
         }
 
         // For each window, translate visible visual rows to buffer lines,
         // then fold the buffer lines that are not visible.
+        let mut layout = Vec::new();
         for (win_id, aligned) in [(a_win, &aligned_a), (b_win, &aligned_b)] {
             let buf_lines = if let Some(w) = self.windows.get(&win_id) {
                 self.buffer_manager
@@ -3105,12 +3154,74 @@ impl Engine {
                 }
             }
 
+            layout.push((win_id, folds));
+        }
+        Some(layout)
+    }
+
+    /// Apply folds to hide unchanged sections in both diff windows.
+    pub(crate) fn diff_apply_folds(&mut self) {
+        let Some(layout) = self.diff_fold_layout() else {
+            return;
+        };
+        for (win_id, folds) in layout {
             if let Some(w) = self.windows.get_mut(&win_id) {
                 w.view.open_all_folds();
-                for (start, end) in folds {
+                for &(start, end) in &folds {
                     w.view.close_fold(start, end);
                 }
             }
+            self.diff_fold_applied.insert(win_id, folds);
+        }
+    }
+
+    /// Re-hides unchanged sections after the diff was recomputed from edited
+    /// text. A window whose fold layout is unchanged keeps its folds exactly
+    /// as the user left them (opened folds stay open). Otherwise its folds are
+    /// rebuilt, except regions the user had opened and any region containing
+    /// the window's cursor line, which stay open so the text being edited never disappears.
+    fn diff_refold_keeping_cursor_visible(&mut self) {
+        let layout = self.diff_fold_layout();
+        let windows: Vec<WindowId> = self
+            .diff_window_pair
+            .map(|(a, b)| vec![a, b])
+            .unwrap_or_default();
+        for win_id in windows {
+            let folds = layout
+                .as_ref()
+                .and_then(|l| l.iter().find(|(w, _)| *w == win_id))
+                .map(|(_, f)| f.clone())
+                .unwrap_or_default();
+            if self.diff_fold_applied.get(&win_id) == Some(&folds) {
+                continue;
+            }
+            let previously_applied = self.diff_fold_applied.get(&win_id);
+            if let Some(w) = self.windows.get_mut(&win_id) {
+                let cursor_line = w.view.cursor.line;
+                // Regions the user opened since they were applied stay open.
+                let opened_by_user: Vec<(usize, usize)> = previously_applied
+                    .map(|prev| {
+                        prev.iter()
+                            .copied()
+                            .filter(|&(start, end)| {
+                                !w.view
+                                    .folds
+                                    .iter()
+                                    .any(|f| f.start == start && f.end == end)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                w.view.open_all_folds();
+                for &(start, end) in &folds {
+                    if !(start..=end).contains(&cursor_line)
+                        && !opened_by_user.contains(&(start, end))
+                    {
+                        w.view.close_fold(start, end);
+                    }
+                }
+            }
+            self.diff_fold_applied.insert(win_id, folds);
         }
     }
 

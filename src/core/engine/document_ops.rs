@@ -124,7 +124,7 @@ impl Engine {
         let content = render_tool_document_buffer(&doc);
         let buf_id = self.buffer_manager.create();
         if let Some(state) = self.buffer_manager.get_mut(buf_id) {
-            state.buffer.content = ropey::Rope::from_str(&content);
+            state.buffer.content = ropey::Rope::from_str(&content).into();
             state.syntax = crate::core::syntax::Syntax::new_from_path(Some("document.md"));
             state.tool_document = Some(ToolDocumentBinding {
                 id: id.clone(),
@@ -408,7 +408,7 @@ mod tests {
 
         // Edit: replace the whole buffer with a new title + body.
         let new_text = "# Briefing readability, revised\n\nEdited body.\n";
-        engine.active_buffer_state_mut().buffer.content = ropey::Rope::from_str(new_text);
+        engine.active_buffer_state_mut().buffer.content = ropey::Rope::from_str(new_text).into();
 
         // Now swap in a recording client to observe exactly what gets
         // pushed on save.
@@ -455,7 +455,7 @@ mod tests {
         );
 
         let text = "# Fresh issue\n\nBrand new body.\n";
-        engine.active_buffer_state_mut().buffer.content = ropey::Rope::from_str(text);
+        engine.active_buffer_state_mut().buffer.content = ropey::Rope::from_str(text).into();
 
         let recorder = RecordingToolClient::default();
         engine.set_document_client_for_test(recorder.clone());
@@ -491,7 +491,7 @@ mod tests {
         install_mock_provider(&mut engine, fixture_provider());
         engine.new_tool_document().expect("blank buffer opens");
         engine.active_buffer_state_mut().buffer.content =
-            ropey::Rope::from_str("# Fresh issue\n\nBrand new body.\n");
+            ropey::Rope::from_str("# Fresh issue\n\nBrand new body.\n").into();
 
         engine.set_document_client_for_test(MockToolClient(Ok(serde_json::json!({ "id": "99" }))));
         engine

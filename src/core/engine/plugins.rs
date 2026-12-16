@@ -1439,7 +1439,7 @@ impl Engine {
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned());
         let buf_dirty = buf_state.as_ref().map(|s| s.dirty).unwrap_or(false);
-        let buf_rope = buf_state.map(|s| s.buffer.content.clone());
+        let buf_rope = buf_state.map(|s| s.buffer.content.to_rope());
         let cursor = self.cursor();
 
         // Mode name
@@ -1856,7 +1856,7 @@ impl Engine {
         for req in ctx.scratch_buffers {
             let buf_id = self.buffer_manager.create();
             if let Some(state) = self.buffer_manager.get_mut(buf_id) {
-                state.buffer.content = ropey::Rope::from_str(&req.content);
+                state.buffer.content = ropey::Rope::from_str(&req.content).into();
                 state.dirty = false;
                 // Set a display name for the tab (e.g. "[GitFileHistory]")
                 state.file_path = None;

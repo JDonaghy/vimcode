@@ -4228,7 +4228,7 @@ mod issue_987_group_scrollbar_inert_and_click_resizes {
         let buf_left = engine.active_buffer_id();
         let left_content: String = (0..2000).map(|i| format!("leftline{i}_{tag}\n")).collect();
         if let Some(st) = engine.buffer_manager.get_mut(buf_left) {
-            st.buffer.content = ropey::Rope::from_str(&left_content);
+            st.buffer.content = ropey::Rope::from_str(&left_content).into();
         }
         let left_window = engine.active_window_id();
         let left_group = engine.active_group;
@@ -4238,7 +4238,7 @@ mod issue_987_group_scrollbar_inert_and_click_resizes {
         let buf_right = engine.buffer_manager.create();
         let right_content: String = (0..2000).map(|i| format!("rightline{i}_{tag}\n")).collect();
         if let Some(st) = engine.buffer_manager.get_mut(buf_right) {
-            st.buffer.content = ropey::Rope::from_str(&right_content);
+            st.buffer.content = ropey::Rope::from_str(&right_content).into();
         }
         if let Some(w) = engine.windows.get_mut(&right_window) {
             w.buffer_id = buf_right;
@@ -4459,7 +4459,7 @@ mod issue_1061_scrollbar_click_resolution_shared {
         let buf = engine.active_buffer_id();
         let content: String = (0..500).map(|i| format!("scr1061line{i}\n")).collect();
         if let Some(st) = engine.buffer_manager.get_mut(buf) {
-            st.buffer.content = ropey::Rope::from_str(&content);
+            st.buffer.content = ropey::Rope::from_str(&content).into();
         }
         engine
     }
@@ -4625,7 +4625,7 @@ mod issue_1429_shared_mouse_routes {
         engine.settings.use_nerd_fonts = Some(false);
         let buf = engine.active_buffer_id();
         if let Some(st) = engine.buffer_manager.get_mut(buf) {
-            st.buffer.content = ropey::Rope::from_str("z\n");
+            st.buffer.content = ropey::Rope::from_str("z\n").into();
         }
         // Hermetic in-memory clipboard — both the `tui` and `tui_prod` arms
         // build through the same `App::new_headless_with_backend`, so neither

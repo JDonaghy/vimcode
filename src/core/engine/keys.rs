@@ -119,6 +119,17 @@ impl Engine {
         unicode: Option<char>,
         ctrl: bool,
     ) -> EngineAction {
+        let action = self.handle_key_dispatch(key_name, unicode, ctrl);
+        self.refresh_diff_if_pair_changed();
+        action
+    }
+
+    fn handle_key_dispatch(
+        &mut self,
+        key_name: &str,
+        unicode: Option<char>,
+        ctrl: bool,
+    ) -> EngineAction {
         // Decide whether this keystroke should drop the remembered
         // `curswant` (Normal-mode vertical-motion desired column) before any
         // of the pending-state fields it inspects get consumed below.
