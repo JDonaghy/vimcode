@@ -37078,6 +37078,121 @@ fn test_diff_scrolling_to_the_end_leaves_panes_level() {
     }
 }
 
+/// Aligned row of the last real source line a pane paints.
+fn diff_last_real_row(engine: &Engine, win: WindowId) -> usize {
+    let rows = diff_painted_rows(engine, win);
+    let aligned = &engine.diff_aligned[&win];
+    *rows
+        .iter()
+        .rfind(|&&r| aligned[r].source_line.is_some())
+        .expect("the pane paints a real line")
+}
+
+/// At the end of a scroll both panes share one pinned row, the viewport never
+/// scrolls past the shorter pane's last real line, each pane paints a real
+/// line, and each cursor sits on a painted real line.
+fn assert_diff_end_keeps_real_lines(
+    engine: &Engine,
+    a: WindowId,
+    b: WindowId,
+    cursors: &[WindowId],
+    ctx: &str,
+) {
+    let top_a = engine.windows[&a].view.aligned_top.expect("left pinned");
+    let top_b = engine.windows[&b].view.aligned_top.expect("right pinned");
+    assert_eq!(top_a, top_b, "{ctx}: panes share one pinned row");
+    let limit = diff_last_real_row(engine, a).min(diff_last_real_row(engine, b));
+    assert!(
+        top_a <= limit,
+        "{ctx}: top row {top_a} is past the shorter pane's last real row {limit}"
+    );
+    for id in [a, b] {
+        let rows = diff_painted_rows(engine, id);
+        let pos = rows.partition_point(|&r| r < top_a);
+        let shown = &rows[pos..(pos + 10).min(rows.len())];
+        assert!(
+            shown
+                .iter()
+                .any(|&r| engine.diff_aligned[&id][r].source_line.is_some()),
+            "{ctx}: pane {id:?} paints only filler"
+        );
+    }
+    for &id in cursors {
+        assert_diff_cursor_in_view(engine, id, ctx);
+    }
+}
+
+/// Scrolling to the limit with the wheel parks both panes on the shorter
+/// pane's last real line, whichever side has the tail and in both views.
+#[test]
+fn test_diff_scroll_limit_keeps_the_shorter_panes_last_line() {
+    for hidden in [false, true] {
+        for extra_on_right in [true, false] {
+            for side in 0..2 {
+                let (mut engine, a, b) =
+                    diff_tail_engine("vimcode_diff_limit_wheel", 30, 5, extra_on_right, hidden);
+                let win = if side == 0 { a } else { b };
+                engine.active_tab_mut().active_window = win;
+                for _ in 0..80 {
+                    engine.scroll_viewport_with_cursor_for_window(win, 1, 3);
+                }
+                let ctx = format!("hidden={hidden} right_tail={extra_on_right} side={side}");
+                assert_diff_end_keeps_real_lines(&engine, a, b, &[a, b], &ctx);
+                let limit = diff_last_real_row(&engine, a).min(diff_last_real_row(&engine, b));
+                assert_eq!(engine.diff_top_row(a), Some(limit), "{ctx}: left top");
+                assert_eq!(engine.diff_top_row(b), Some(limit), "{ctx}: right top");
+            }
+        }
+    }
+}
+
+/// `G`, repeated `<C-d>`, `<C-f>` and `<C-e>` never leave a pane showing only
+/// filler.
+#[test]
+fn test_diff_keyboard_scrolls_to_the_end_keep_real_lines() {
+    for hidden in [false, true] {
+        for extra_on_right in [true, false] {
+            for side in 0..2 {
+                for how in ["G", "ctrl-d", "ctrl-f", "ctrl-e"] {
+                    let (mut engine, a, b) =
+                        diff_tail_engine("vimcode_diff_limit_keys", 30, 5, extra_on_right, hidden);
+                    let win = if side == 0 { a } else { b };
+                    engine.active_tab_mut().active_window = win;
+                    for _ in 0..40 {
+                        match how {
+                            "G" => press_char(&mut engine, 'G'),
+                            "ctrl-d" => press_ctrl(&mut engine, 'd'),
+                            "ctrl-f" => press_ctrl(&mut engine, 'f'),
+                            _ => press_ctrl(&mut engine, 'e'),
+                        }
+                    }
+                    let ctx =
+                        format!("{how} hidden={hidden} right_tail={extra_on_right} side={side}");
+                    assert_diff_end_keeps_real_lines(&engine, a, b, &[win], &ctx);
+                }
+            }
+        }
+    }
+}
+
+/// An empty buffer opposite a tail still paints its one real line when the
+/// diff is scrolled to the end.
+#[test]
+fn test_diff_scroll_limit_with_an_empty_buffer_opposite_a_tail() {
+    for extra_on_right in [true, false] {
+        let (mut engine, a, b) =
+            diff_tail_engine("vimcode_diff_limit_empty", 0, 25, extra_on_right, true);
+        for win in [a, b] {
+            engine.active_tab_mut().active_window = win;
+            for _ in 0..40 {
+                engine.scroll_viewport_with_cursor_for_window(win, 1, 3);
+            }
+            let ctx = format!("right_tail={extra_on_right} win={win:?}");
+            assert_diff_end_keeps_real_lines(&engine, a, b, &[a, b], &ctx);
+        }
+    }
+}
+
 /// `j` to the last line and past it keeps the cursor row inside the viewport
 /// in both panes, and `G` lands on the last real line.
 #[test]
