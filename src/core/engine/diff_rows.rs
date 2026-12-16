@@ -8,21 +8,54 @@
 //! height. All positions below are indices into the painted-row list.
 
 use super::*;
+use std::sync::Arc;
+
+/// A cached painted-row list and the inputs it was built from.
+pub(crate) struct PaintedRows {
+    key: (u64, bool),
+    folds: Vec<(usize, usize)>,
+    rows: Option<Arc<Vec<usize>>>,
+}
 
 impl Engine {
     /// Aligned-sequence indices of the rows `window_id` paints, in order, or
     /// `None` when the window has no aligned-diff data or paints nothing.
-    fn diff_painted_rows(&self, window_id: WindowId) -> Option<Vec<usize>> {
+    /// The list is reused until the aligned data, the window's folds or the
+    /// hide-unchanged setting change.
+    fn diff_painted_rows(&self, window_id: WindowId) -> Option<Arc<Vec<usize>>> {
         let aligned = self.diff_aligned.get(&window_id)?;
         if aligned.is_empty() {
             return None;
         }
         let view = &self.windows.get(&window_id)?.view;
-        self.diff_painted_row_rebuilds
-            .set(self.diff_painted_row_rebuilds.get() + 1);
-        let show_filler = !self.diff_unchanged_hidden;
         let mut folds: Vec<(usize, usize)> = view.folds.iter().map(|f| (f.start, f.end)).collect();
         folds.sort_unstable();
+        let key = (self.diff_aligned_rev, self.diff_unchanged_hidden);
+        if let Some(c) = self.diff_painted_rows_cache.borrow().get(&window_id) {
+            if c.key == key && c.folds == folds {
+                return c.rows.clone();
+            }
+        }
+        self.diff_painted_row_rebuilds
+            .set(self.diff_painted_row_rebuilds.get() + 1);
+        let rows = Self::build_diff_painted_rows(aligned, &folds, !self.diff_unchanged_hidden);
+        self.diff_painted_rows_cache.borrow_mut().insert(
+            window_id,
+            PaintedRows {
+                key,
+                folds,
+                rows: rows.clone(),
+            },
+        );
+        rows
+    }
+
+    /// Painted rows for `aligned` given its windows's sorted closed `folds`.
+    fn build_diff_painted_rows(
+        aligned: &[AlignedDiffEntry],
+        folds: &[(usize, usize)],
+        show_filler: bool,
+    ) -> Option<Arc<Vec<usize>>> {
         let (mut next_fold, mut max_end) = (0usize, None::<usize>);
         let mut rows = Vec::with_capacity(aligned.len());
         let mut filler_start: Option<usize> = None;
@@ -44,7 +77,7 @@ impl Engine {
             }
             filler_start = None;
         }
-        (!rows.is_empty()).then_some(rows)
+        (!rows.is_empty()).then(|| Arc::new(rows))
     }
 
     /// First real source line at or after aligned `row`, falling back to the
