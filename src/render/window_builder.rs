@@ -251,6 +251,38 @@ pub(crate) fn apply_list_glyphs(
     (out, spans, diagnostics, spell_errors)
 }
 
+/// A blank filler row of a diff pane: no buffer content, `line_idx` is the
+/// source line the row is stacked next to.
+fn diff_padding_line(gutter_char_width: usize, line_idx: usize) -> RenderedLine {
+    RenderedLine {
+        gutter_text: format!(
+            "{:>width$} ",
+            "",
+            width = gutter_char_width.saturating_sub(1)
+        ),
+        raw_text: String::new(),
+        spans: vec![],
+        line_idx,
+        git_diff: None,
+        diagnostics: vec![],
+        spell_errors: vec![],
+        diff_status: Some(DiffLine::Padding),
+        is_breakpoint: false,
+        is_conditional_bp: false,
+        is_dap_current: false,
+        is_wrap_continuation: false,
+        segment_col_offset: 0,
+        annotation: None,
+        ghost_suffix: None,
+        is_current_line: false,
+        is_fold_header: false,
+        folded_line_count: 0,
+        is_ghost_continuation: false,
+        indent_guides: vec![],
+        colorcolumns: vec![],
+    }
+}
+
 /// Slice `spans` to cover only the byte range `[seg_start_byte, seg_end_byte)`,
 /// adjusting `start_byte`/`end_byte` to be relative to `seg_start_byte`.
 /// Used when splitting a wrapped line into per-segment `RenderedLine` entries.
@@ -629,11 +661,14 @@ pub(crate) fn build_rendered_window(
     // emitting that real line. Falls back to `scroll_top` when there is
     // no aligned data (the non-diff path) or no Some entry remains
     // (trailing-padding edge case).
+    // A start inside the trailing filler run (no source line at or after it,
+    // though the pane has some) skips the line loop entirely.
     let mut line_idx = if let Some(aligned) = diff_aligned {
+        let has_source = aligned.iter().any(|e| e.source_line.is_some());
         aligned[aligned_idx..]
             .iter()
             .find_map(|e| e.source_line)
-            .unwrap_or(scroll_top)
+            .unwrap_or(if has_source { total_lines } else { scroll_top })
     } else {
         scroll_top
     };
@@ -672,34 +707,7 @@ pub(crate) fn build_rendered_window(
                     continue;
                 }
                 // Padding entry — emit an empty rendered line.
-                let padding_gutter = format!(
-                    "{:>width$} ",
-                    "",
-                    width = gutter_char_width.saturating_sub(1)
-                );
-                lines.push(RenderedLine {
-                    gutter_text: padding_gutter,
-                    raw_text: String::new(),
-                    spans: vec![],
-                    line_idx,
-                    git_diff: None,
-                    diagnostics: vec![],
-                    spell_errors: vec![],
-                    diff_status: Some(DiffLine::Padding),
-                    is_breakpoint: false,
-                    is_conditional_bp: false,
-                    is_dap_current: false,
-                    is_wrap_continuation: false,
-                    segment_col_offset: 0,
-                    annotation: None,
-                    ghost_suffix: None,
-                    is_current_line: false,
-                    is_fold_header: false,
-                    folded_line_count: 0,
-                    is_ghost_continuation: false,
-                    indent_guides: vec![],
-                    colorcolumns: vec![],
-                });
+                lines.push(diff_padding_line(gutter_char_width, line_idx));
                 aligned_idx += 1;
             }
             if lines.len() >= visible_lines {
@@ -1377,6 +1385,22 @@ pub(crate) fn build_rendered_window(
             line_idx = fold.end + 1;
         } else {
             line_idx += 1;
+        }
+    }
+
+    // Filler after the last source line pads this pane to the other pane's
+    // length; it is painted once every source line has been.
+    if let Some(aligned) = diff_aligned {
+        if let Some(last_source) = aligned.iter().rposition(|e| e.source_line.is_some()) {
+            let first = aligned_idx.max(last_source + 1);
+            let trailing = aligned.len().saturating_sub(first);
+            let room = visible_lines.saturating_sub(lines.len());
+            for _ in 0..trailing.min(room) {
+                lines.push(diff_padding_line(
+                    gutter_char_width,
+                    total_lines.saturating_sub(1),
+                ));
+            }
         }
     }
 
