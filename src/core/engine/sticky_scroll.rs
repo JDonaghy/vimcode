@@ -96,6 +96,10 @@ pub(crate) fn enclosing_scope_headers(
     let seed = (top_line..total).find(|&l| !is_blank_line(buffer, l));
     note_scanned(seed.map_or(total - top_line.min(total), |l| l - top_line + 1));
     let mut min_level = seed.map(level_of).unwrap_or(usize::MAX);
+    // Nothing is indented less than column 0, so no header can exist.
+    if min_level == 0 {
+        return Vec::new();
+    }
 
     let mut headers = Vec::new();
     let mut i = top_line;
@@ -148,6 +152,15 @@ mod tests {
         // top_line = 3 ("let y = 2;") is enclosed by "fn bar() {" (line 1)
         // which is enclosed by "impl Foo {" (line 0).
         assert_eq!(enclosing_scope_headers(&b, 3, 4), vec![0, 1]);
+    }
+
+    #[test]
+    fn column_zero_top_line_walks_no_lines_above_it() {
+        let text: String = (0..5000).map(|i| format!("line {i}\n")).collect();
+        let b = buf(&text);
+        SCAN_STEPS.with(|c| c.set(0));
+        assert!(enclosing_scope_headers(&b, 4000, 4).is_empty());
+        assert!(SCAN_STEPS.with(|c| c.get()) <= 2);
     }
 
     #[test]

@@ -3742,8 +3742,11 @@ pub struct Engine {
     /// Number of times a window's painted-row list has been rebuilt from its
     /// aligned sequence.
     pub(crate) diff_painted_row_rebuilds: std::cell::Cell<usize>,
-    /// Aligned entries visited while locating a source line's aligned row.
+    /// Aligned entries visited while building source-line-to-row indexes.
     pub(crate) diff_aligned_scan_steps: std::cell::Cell<usize>,
+    /// Source-line-to-aligned-row index per window, tagged with the aligned
+    /// data it was built from.
+    diff_line_rows_cache: std::cell::RefCell<HashMap<WindowId, diff_rows::LineRows>>,
     /// Bumped whenever `diff_aligned` is replaced or cleared; part of the
     /// painted-row cache key.
     diff_aligned_rev: u64,
@@ -5483,6 +5486,7 @@ impl Engine {
             diff_unchanged_hidden: false,
             diff_painted_row_rebuilds: std::cell::Cell::new(0),
             diff_aligned_scan_steps: std::cell::Cell::new(0),
+            diff_line_rows_cache: std::cell::RefCell::new(HashMap::new()),
             diff_aligned_rev: 0,
             diff_painted_rows_cache: std::cell::RefCell::new(HashMap::new()),
             sc_diff_rx: None,
