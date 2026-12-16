@@ -4125,6 +4125,66 @@ mod tests {
         );
     }
 
+    /// Editing the changed line of a diff pane to equal the other side must
+    /// repaint with no diff highlight left: the diff is recomputed from the
+    /// edited text, not kept from `:diffsplit` time.
+    #[test]
+    fn editing_a_diff_pane_line_to_match_clears_the_changed_highlight_via_gtk_driver() {
+        let dir =
+            std::env::temp_dir().join(format!("vimcode_gtk_diff_edit_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("left.txt");
+        let f2 = dir.join("right.txt");
+        std::fs::write(&f1, "alpha\nbeta\ngamma\ndelta\n").unwrap();
+        std::fs::write(&f2, "alpha\nbeta\nGAMMA_X\ndelta\n").unwrap();
+        let mut engine = Engine::new_for_test();
+        engine
+            .open_file_with_mode(&f1, crate::core::engine::OpenMode::Permanent)
+            .unwrap();
+        engine.execute_command(&format!("diffsplit {}", f2.display()));
+        let (a_win, _) = engine.diff_window_pair.unwrap();
+        let replacement = if engine.active_window_id() == a_win {
+            "GAMMA_X"
+        } else {
+            "gamma"
+        };
+        let theme = crate::render::Theme::from_name(&engine.settings.colorscheme);
+        let targets = [theme.diff_added_bg, theme.diff_removed_bg].map(|c| (c.r, c.g, c.b));
+        let near = |(r, g, b): (u8, u8, u8), t: (u8, u8, u8)| {
+            let close = |a: u8, b: u8| (a as i32 - b as i32).abs() <= 4;
+            close(r, t.0) && close(g, t.1) && close(b, t.2)
+        };
+        let mut h = harness(engine, 1400, 900);
+        h.driver.render();
+
+        let mut highlighted_pixels = |h: &mut Harness<_>| {
+            let stride = h.driver.stride() as usize;
+            let buf = h.driver.screen();
+            buf.chunks_exact(4)
+                .enumerate()
+                .filter(|(i, _)| i % (stride / 4) < 1400)
+                .filter(|(_, px)| targets.iter().any(|&t| near((px[2], px[1], px[0]), t)))
+                .count()
+        };
+        assert!(
+            highlighted_pixels(&mut h) > 100,
+            "precondition: the changed line must paint a diff highlight"
+        );
+        for c in ['g', 'g', 'j', 'j', 'c', 'c'] {
+            h.driver.type_char(c);
+        }
+        for c in replacement.chars() {
+            h.driver.type_char(c);
+        }
+        h.driver.press_named(quadraui::NamedKey::Escape);
+        h.driver.render();
+        assert_eq!(
+            highlighted_pixels(&mut h),
+            0,
+            "identical buffers must paint no diff highlight"
+        );
+    }
+
     /// A natively-expressible dialog (no `DialogTable`, no text input — the
     /// "Unsaved Changes" confirm is exactly this shape) must be presented via
     /// a real `PlatformServices::show_message_dialog` call *exactly once* per

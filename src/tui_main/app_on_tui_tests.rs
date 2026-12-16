@@ -1158,6 +1158,138 @@ mod tests {
             );
         }
 
+        /// Editing the changed line of a diff pane to equal the other side
+        /// must repaint with no diff highlight left: the diff is recomputed
+        /// from the edited text, not kept from `:diffsplit` time.
+        #[test]
+        fn editing_a_diff_pane_line_to_match_clears_the_changed_highlight_via_shell_app() {
+            let dir =
+                std::env::temp_dir().join(format!("vimcode_tui_diff_edit_{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let f1 = dir.join("left.txt");
+            let f2 = dir.join("right.txt");
+            std::fs::write(&f1, "alpha\nbeta\ngamma\ndelta\n").unwrap();
+            std::fs::write(&f2, "alpha\nbeta\nGAMMA_X\ndelta\n").unwrap();
+            let mut engine = plain_engine();
+            engine
+                .open_file_with_mode(&f1, crate::core::engine::OpenMode::Permanent)
+                .unwrap();
+            engine.execute_command(&format!("diffsplit {}", f2.display()));
+            let (a_win, _) = engine.diff_window_pair.unwrap();
+            let replacement = if engine.active_window_id() == a_win {
+                "GAMMA_X"
+            } else {
+                "gamma"
+            };
+            let theme = crate::render::Theme::from_name(&engine.settings.colorscheme);
+            let diff_bgs = [
+                quadraui::tui::ratatui_color(theme.diff_added_bg),
+                quadraui::tui::ratatui_color(theme.diff_removed_bg),
+            ];
+            let mut h = harness_no_sidebar(engine);
+            let driver = &mut h.driver;
+
+            let highlighted_cells = |driver: &mut quadraui::tui::testing::TuiDriver<_>| {
+                (0..24u16)
+                    .flat_map(|y| driver.styled_row(y))
+                    .filter(|(_, st)| diff_bgs.contains(&st.bg))
+                    .count()
+            };
+            assert!(
+                highlighted_cells(driver) > 0,
+                "precondition: the changed line must paint a diff highlight; screen:\n{}",
+                driver.screen()
+            );
+            for c in ['g', 'g', 'j', 'j', 'c', 'c'] {
+                driver.type_char(c);
+            }
+            for c in replacement.chars() {
+                driver.type_char(c);
+            }
+            driver.press_named(quadraui::NamedKey::Escape);
+            assert_eq!(
+                highlighted_cells(driver),
+                0,
+                "identical buffers must paint no diff highlight; screen:\n{}",
+                driver.screen()
+            );
+        }
+
+        /// With unchanged sections hidden, editing the changed line of a diff
+        /// pane to equal the other side must leave the typed text on screen and
+        /// no diff highlight behind.
+        #[test]
+        fn editing_with_unchanged_sections_hidden_clears_the_highlight_and_keeps_the_text_via_shell_app(
+        ) {
+            let dir = std::env::temp_dir().join(format!(
+                "vimcode_tui_diff_hidden_edit_{}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let f1 = dir.join("left.txt");
+            let f2 = dir.join("right.txt");
+            let text = |mid: &str| {
+                (1..=30)
+                    .map(|n| {
+                        if n == 16 {
+                            format!("{mid}\n")
+                        } else {
+                            format!("line{n}\n")
+                        }
+                    })
+                    .collect::<String>()
+            };
+            std::fs::write(&f1, text("left_only")).unwrap();
+            std::fs::write(&f2, text("right_only")).unwrap();
+            let mut engine = plain_engine();
+            engine
+                .open_file_with_mode(&f1, crate::core::engine::OpenMode::Permanent)
+                .unwrap();
+            engine.execute_command(&format!("diffsplit {}", f2.display()));
+            let (a_win, _) = engine.diff_window_pair.unwrap();
+            let replacement = if engine.active_window_id() == a_win {
+                "right_only"
+            } else {
+                "left_only"
+            };
+            let theme = crate::render::Theme::from_name(&engine.settings.colorscheme);
+            let diff_bgs = [
+                quadraui::tui::ratatui_color(theme.diff_added_bg),
+                quadraui::tui::ratatui_color(theme.diff_removed_bg),
+            ];
+            let mut h = harness_no_sidebar(engine);
+            let driver = &mut h.driver;
+            let highlighted_cells = |driver: &mut quadraui::tui::testing::TuiDriver<_>| {
+                (0..24u16)
+                    .flat_map(|y| driver.styled_row(y))
+                    .filter(|(_, st)| diff_bgs.contains(&st.bg))
+                    .count()
+            };
+            assert!(
+                highlighted_cells(driver) > 0,
+                "precondition: the changed line must paint a diff highlight; screen:\n{}",
+                driver.screen()
+            );
+
+            for c in ['c', 'c'] {
+                driver.type_char(c);
+            }
+            for c in replacement.chars() {
+                driver.type_char(c);
+            }
+            driver.press_named(quadraui::NamedKey::Escape);
+            let screen = driver.screen().to_string();
+            assert!(
+                screen.contains(replacement),
+                "the edited line must stay visible; screen:\n{screen}"
+            );
+            assert_eq!(
+                highlighted_cells(driver),
+                0,
+                "identical buffers must paint no diff highlight; screen:\n{screen}"
+            );
+        }
+
         /// `dd` on a two-line buffer must delete the current line — the
         /// Normal-mode operator-pending dispatch path, driven end to end
         /// through the real `App`+`TuiBackend` key pipeline.
