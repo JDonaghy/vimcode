@@ -1634,6 +1634,114 @@ mod tests {
         }
     }
 
+    /// Diff pair of `shared` common lines where one file also ends with five
+    /// `insNNN` lines (`extra_on_right`: the right file grew, otherwise the
+    /// left file has a tail the right file deleted). Left pane focused.
+    fn tail_harness(
+        name: &str,
+        shared: usize,
+        extra_on_right: bool,
+        hidden: bool,
+    ) -> (
+        Harness<impl AppLogic>,
+        crate::core::WindowId,
+        crate::core::WindowId,
+    ) {
+        let dir = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("left.txt");
+        let f2 = dir.join("right.txt");
+        let common: String = (0..shared).map(|i| format!("ln{i:03}\n")).collect();
+        let tail: String = (0..5).map(|i| format!("ins{i:03}\n")).collect();
+        let (left, right) = if extra_on_right {
+            (common.clone(), format!("{common}{tail}"))
+        } else {
+            (format!("{common}{tail}"), common)
+        };
+        std::fs::write(&f1, left).unwrap();
+        std::fs::write(&f2, right).unwrap();
+        let mut engine = Engine::new();
+        engine
+            .open_file_with_mode(&f1, crate::core::engine::OpenMode::Permanent)
+            .unwrap();
+        engine.execute_command(&format!("diffsplit {}", f2.display()));
+        if !hidden {
+            engine.diff_toggle_hide_unchanged();
+        }
+        assert_eq!(engine.diff_unchanged_hidden, hidden);
+        let (a, b) = engine.diff_window_pair.unwrap();
+        engine.active_tab_mut().active_window = a;
+        let mut h = harness(engine, 1400, 900);
+        h.driver.tick();
+        h.driver.render();
+        (h, a, b)
+    }
+
+    /// Both panes paint the same number of rows when one file ends with extra
+    /// lines: the pane without the tail paints blank filler rows opposite it,
+    /// in both views, whichever side has the tail.
+    #[test]
+    fn trailing_diff_tail_is_padded_with_filler_via_gtk_driver() {
+        for hidden in [false, true] {
+            for extra_on_right in [true, false] {
+                let (h, a, b) =
+                    tail_harness("vimcode_gtk_diff_tail_pad", 12, extra_on_right, hidden);
+                let (left, right) = (painted_row_tokens(&h, a), painted_row_tokens(&h, b));
+                let ctx = format!(
+                    "hidden={hidden} right_tail={extra_on_right}\nleft: {left:?}\nright: {right:?}"
+                );
+                assert_eq!(left.len(), right.len(), "painted row counts: {ctx}");
+                let (tail_pane, bare_pane) = if extra_on_right {
+                    (&right, &left)
+                } else {
+                    (&left, &right)
+                };
+                let n = tail_pane.len();
+                assert_eq!(tail_pane[n - 1].as_deref(), Some("ins004"), "{ctx}");
+                for k in 0..5 {
+                    assert!(bare_pane[n - 1 - k].is_none(), "filler row {k}: {ctx}");
+                }
+                assert_eq!(bare_pane[n - 6].as_deref(), Some("ln011"), "{ctx}");
+            }
+        }
+    }
+
+    /// Wheeling to the end from either pane leaves both panes on the last
+    /// row: the pane with the tail paints its last line, the other pane a
+    /// filler row, and nothing else is painted.
+    #[test]
+    fn scrolling_a_diff_to_the_end_leaves_panes_level_via_gtk_driver() {
+        for hidden in [false, true] {
+            for extra_on_right in [true, false] {
+                for side in 0..2 {
+                    let (mut h, a, b) =
+                        tail_harness("vimcode_gtk_diff_tail_end", 120, extra_on_right, hidden);
+                    let win = if side == 0 { a } else { b };
+                    for _ in 0..80 {
+                        wheel_down_over(&mut h, win);
+                    }
+                    let (left, right) = (painted_row_tokens(&h, a), painted_row_tokens(&h, b));
+                    let (tail_pane, bare_pane) = if extra_on_right {
+                        (&right, &left)
+                    } else {
+                        (&left, &right)
+                    };
+                    let ctx = format!(
+                        "hidden={hidden} right_tail={extra_on_right} side={side}\nleft: {left:?}\nright: {right:?}"
+                    );
+                    assert_eq!(
+                        tail_pane.first(),
+                        Some(&Some("ins004".to_string())),
+                        "{ctx}"
+                    );
+                    assert!(tail_pane.iter().skip(1).all(Option::is_none), "{ctx}");
+                    assert!(bare_pane.iter().all(Option::is_none), "{ctx}");
+                    assert_eq!(left.len(), right.len(), "painted row counts: {ctx}");
+                }
+            }
+        }
+    }
+
     /// Scrolling the wheel **down** must move the viewport **down**.
     ///
     /// Drives the *real* GDK translator (`gdk_scroll_to_uievent`, re-exported

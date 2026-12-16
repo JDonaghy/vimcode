@@ -22,7 +22,7 @@ impl Engine {
     /// `None` when the window has no aligned-diff data or paints nothing.
     /// The list is reused until the aligned data, the window's folds or the
     /// hide-unchanged setting change.
-    fn diff_painted_rows(&self, window_id: WindowId) -> Option<Arc<Vec<usize>>> {
+    pub(crate) fn diff_painted_rows(&self, window_id: WindowId) -> Option<Arc<Vec<usize>>> {
         let aligned = self.diff_aligned.get(&window_id)?;
         if aligned.is_empty() {
             return None;
