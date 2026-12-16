@@ -7,6 +7,10 @@
 //! Scrolling and cursor visibility are measured in those painted rows, so a
 //! block of filler rows scrolls row by row and counts toward the viewport
 //! height. All positions below are indices into the painted-row list.
+//!
+//! The viewport never scrolls past the shorter pane's last real line, so no
+//! pane ever paints only filler; the longer pane's tail still scrolls into
+//! view opposite blank filler below that line.
 
 use super::*;
 use std::sync::Arc;
@@ -16,6 +20,8 @@ pub(crate) struct PaintedRows {
     key: (u64, bool),
     folds: Vec<(usize, usize)>,
     rows: Option<Arc<Vec<usize>>>,
+    /// Aligned row of the last real source line the window paints.
+    last_real: Option<usize>,
 }
 
 impl Engine {
@@ -40,6 +46,12 @@ impl Engine {
         self.diff_painted_row_rebuilds
             .set(self.diff_painted_row_rebuilds.get() + 1);
         let rows = Self::build_diff_painted_rows(aligned, &folds);
+        let last_real = rows.as_ref().and_then(|r| {
+            r.iter()
+                .rev()
+                .find(|&&i| aligned[i].source_line.is_some())
+                .copied()
+        });
         let mut cache = self.diff_painted_rows_cache.borrow_mut();
         cache.retain(|id, _| self.windows.contains_key(id));
         cache.insert(
@@ -48,9 +60,54 @@ impl Engine {
                 key,
                 folds,
                 rows: rows.clone(),
+                last_real,
             },
         );
         rows
+    }
+
+    /// Aligned row of the last real source line `window_id` paints.
+    fn diff_last_real_row(&self, window_id: WindowId) -> Option<usize> {
+        self.diff_painted_rows(window_id)?;
+        self.diff_painted_rows_cache
+            .borrow()
+            .get(&window_id)
+            .and_then(|c| c.last_real)
+    }
+
+    /// Largest position, among `rows`, a viewport of `window_id` may start
+    /// at: the last painted row at or before the earliest last real line of
+    /// the window and of the windows it is scroll-bound to, so each of those
+    /// panes still paints a real line.
+    fn diff_max_top_position(&self, window_id: WindowId, rows: &[usize]) -> usize {
+        let mut limit = self.diff_last_real_row(window_id);
+        for &(a, b) in &self.scroll_bind_pairs {
+            let partner = if a == window_id {
+                b
+            } else if b == window_id {
+                a
+            } else {
+                continue;
+            };
+            if let Some(row) = self.diff_last_real_row(partner) {
+                limit = Some(limit.map_or(row, |l| l.min(row)));
+            }
+        }
+        let Some(limit) = limit else {
+            return rows.len().saturating_sub(1);
+        };
+        rows.partition_point(|&r| r <= limit).saturating_sub(1)
+    }
+
+    /// Largest top position that keeps `window_id`'s cursor row painted even
+    /// when the cursor sits in a tail longer than the viewport, otherwise
+    /// `diff_max_top_position`.
+    fn diff_top_limit(&self, window_id: WindowId, rows: &[usize]) -> usize {
+        let max_top = self.diff_max_top_position(window_id, rows);
+        match self.diff_cursor_position(window_id, rows) {
+            Some(cur) => max_top.max((cur + 1).saturating_sub(self.diff_viewport_rows(window_id))),
+            None => max_top,
+        }
     }
 
     /// Painted rows for `aligned` given its window's sorted closed `folds`.
@@ -155,7 +212,9 @@ impl Engine {
     /// pane paints.
     pub(crate) fn diff_top_row(&self, window_id: WindowId) -> Option<usize> {
         let rows = self.diff_painted_rows(window_id)?;
-        let pos = self.diff_top_position(window_id, &rows)?;
+        let pos = self
+            .diff_top_position(window_id, &rows)?
+            .min(self.diff_top_limit(window_id, &rows));
         rows.get(pos).copied()
     }
 
@@ -228,28 +287,39 @@ impl Engine {
         };
         let last = rows.len() - 1;
         let new_top = if delta > 0 {
-            (top + count).min(last)
+            let limit = self.diff_max_top_position(window_id, &rows).max(top);
+            (top + count).min(limit).min(last)
         } else {
             top.saturating_sub(count)
         };
         self.diff_set_top_position(window_id, &rows, new_top);
+        self.diff_pull_cursor_into_view(window_id, &rows, new_top);
+        true
+    }
 
+    /// Move `window_id`'s cursor onto the nearest real line of the viewport
+    /// starting at painted position `new_top` when it sits outside it,
+    /// honouring `scrolloff`. A pane showing only filler has no real line to
+    /// park on and keeps its cursor.
+    fn diff_pull_cursor_into_view(&mut self, window_id: WindowId, rows: &[usize], new_top: usize) {
+        let last = rows.len() - 1;
         let vp = self.diff_viewport_rows(window_id);
         let so = self.diff_scrolloff(vp);
-        let Some(cur) = self.diff_cursor_position(window_id, &rows) else {
-            return true;
-        };
+        // A cursor on a line the aligned sequence omits (the empty line after
+        // the final newline) counts as below the viewport.
+        let cur = self
+            .diff_cursor_position(window_id, rows)
+            .unwrap_or(usize::MAX);
         let (lo, hi) = (new_top + so, new_top + vp - 1 - so);
         let target = if cur < lo {
-            self.diff_real_line_near(window_id, &rows, lo, true)
+            self.diff_real_line_near(window_id, rows, lo, true)
         } else if cur > hi {
-            self.diff_real_line_near(window_id, &rows, hi.min(last), false)
+            self.diff_real_line_near(window_id, rows, hi.min(last), false)
         } else {
             None
         };
-        // A pane showing only filler rows has no real line to park on.
         let Some((line, _)) = target.filter(|&(_, p)| p >= new_top && p < new_top + vp) else {
-            return true;
+            return;
         };
         if window_id == self.active_window_id() {
             let want = self.curswant();
@@ -266,7 +336,17 @@ impl Engine {
             w.view.cursor.line = line;
             w.view.cursor.col = w.view.cursor.col.min(max_col);
         }
-        true
+    }
+
+    /// Pull `window_id`'s cursor onto a painted real line when its pinned
+    /// viewport has scrolled away from it.
+    pub(crate) fn diff_keep_cursor_painted(&mut self, window_id: WindowId) {
+        let Some(rows) = self.diff_painted_rows(window_id) else {
+            return;
+        };
+        if let Some(top) = self.diff_top_position(window_id, &rows) {
+            self.diff_pull_cursor_into_view(window_id, &rows, top);
+        }
     }
 
     /// `<C-d>`/`<C-u>` in a diff pane: move the viewport and the cursor by
@@ -290,10 +370,18 @@ impl Engine {
         } else {
             (top.saturating_sub(step), cur.saturating_sub(step))
         };
-        self.diff_set_top_position(wid, &rows, new_top);
-        let Some((line, _)) = self.diff_real_line_near(wid, &rows, new_cur, delta >= 0) else {
+        let Some((line, line_pos)) = self.diff_real_line_near(wid, &rows, new_cur, delta >= 0)
+        else {
             return false;
         };
+        let new_top = if delta >= 0 {
+            let reach = (line_pos + 1).saturating_sub(self.diff_viewport_rows(wid));
+            let limit = self.diff_max_top_position(wid, &rows).max(reach).max(top);
+            new_top.min(limit)
+        } else {
+            new_top
+        };
+        self.diff_set_top_position(wid, &rows, new_top);
         self.land_vertical_scroll_cursor(line);
         true
     }
@@ -321,6 +409,7 @@ impl Engine {
         } else {
             top
         };
+        let new_top = new_top.min(self.diff_top_limit(wid, &rows));
         self.diff_set_top_position(wid, &rows, new_top);
         true
     }
