@@ -2820,7 +2820,11 @@ impl Engine {
     /// O(1) signature of the two diff panes: each pane's buffer id and the
     /// text revision of that buffer. Differs from an earlier signature
     /// exactly when a pane shows other text than it did then.
-    fn diff_pane_signature(&self, a_win: WindowId, b_win: WindowId) -> Option<DiffPaneSignature> {
+    pub(crate) fn diff_pane_signature(
+        &self,
+        a_win: WindowId,
+        b_win: WindowId,
+    ) -> Option<DiffPaneSignature> {
         let side = |win: WindowId| {
             let bid = self.windows.get(&win)?.buffer_id;
             Some((bid, self.buffer_manager.get(bid)?.buffer.content.revision()))
