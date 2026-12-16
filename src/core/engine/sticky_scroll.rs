@@ -18,6 +18,18 @@ use crate::core::buffer::Buffer;
 /// explicitly in the issue.
 pub(crate) const STICKY_SCROLL_MAX_LINES: usize = 5;
 
+#[cfg(test)]
+thread_local! {
+    /// Buffer lines examined by `enclosing_scope_headers` on this thread.
+    pub(crate) static SCAN_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Records `n` examined lines for the scan-cost tests.
+fn note_scanned(_n: usize) {
+    #[cfg(test)]
+    SCAN_STEPS.with(|c| c.set(c.get() + _n));
+}
+
 /// Count leading whitespace columns on `line_idx` (spaces = 1, tabs = 4) —
 /// a buffer-generic twin of `Engine::line_indent`, needed here because
 /// sticky scroll must compute headers for *any* window's buffer, not just
@@ -81,15 +93,15 @@ pub(crate) fn enclosing_scope_headers(
     // `top_line` — if `top_line` itself is blank, its own indent is
     // meaningless (0), which would wrongly stop the scan immediately.
     let total = buffer.len_lines();
-    let mut min_level = (top_line..total)
-        .find(|&l| !is_blank_line(buffer, l))
-        .map(level_of)
-        .unwrap_or(usize::MAX);
+    let seed = (top_line..total).find(|&l| !is_blank_line(buffer, l));
+    note_scanned(seed.map_or(total - top_line.min(total), |l| l - top_line + 1));
+    let mut min_level = seed.map(level_of).unwrap_or(usize::MAX);
 
     let mut headers = Vec::new();
     let mut i = top_line;
     while i > 0 && headers.len() < STICKY_SCROLL_MAX_LINES {
         i -= 1;
+        note_scanned(1);
         if is_blank_line(buffer, i) {
             continue;
         }

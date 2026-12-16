@@ -642,9 +642,8 @@ pub(crate) fn build_rendered_window(
         if let Some(top) = view.aligned_top {
             top.min(aligned.len())
         } else {
-            let seek_idx = aligned
-                .iter()
-                .position(|e| e.source_line.is_some_and(|sl| sl >= scroll_top))
+            let seek_idx = engine
+                .diff_row_at_or_after_line(window_id, scroll_top)
                 .unwrap_or(0);
             let mut k = seek_idx;
             while k > 0 && aligned[k - 1].source_line.is_none() {

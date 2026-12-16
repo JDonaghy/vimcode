@@ -37815,3 +37815,121 @@ fn test_diff_nowrap_rows_are_unchanged() {
         assert_eq!(sorted.len(), rows_a.len(), "one row per aligned entry");
     }
 }
+
+/// Two files of `lines` unindented lines; the right one changes every 500th
+/// line and inserts two lines after every 500th, so the diff has a hunk
+/// roughly every 250 lines.
+fn diff_large_engine(tag: &str, lines: usize, hidden: bool) -> (Engine, WindowId, WindowId) {
+    let dir = test_temp_path(tag);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (f1, f2) = (dir.join("left.txt"), dir.join("right.txt"));
+    let (mut left, mut right) = (String::new(), String::new());
+    for i in 0..lines {
+        left.push_str(&format!("line {i}\n"));
+        if i % 500 == 100 {
+            right.push_str(&format!("changed {i}\n"));
+        } else {
+            right.push_str(&format!("line {i}\n"));
+        }
+        if i % 500 == 250 {
+            right.push_str(&format!("added {i}a\nadded {i}b\n"));
+        }
+    }
+    std::fs::write(&f1, left).unwrap();
+    std::fs::write(&f2, right).unwrap();
+    let mut engine = Engine::new();
+    engine
+        .open_file_with_mode(&f1, OpenMode::Permanent)
+        .unwrap();
+    engine.execute_command(&format!("diffsplit {}", f2.display()));
+    if !hidden {
+        engine.diff_toggle_hide_unchanged();
+    }
+    assert_eq!(engine.diff_unchanged_hidden, hidden);
+    let (a, b) = engine.diff_window_pair.unwrap();
+    for id in [a, b] {
+        engine.windows.get_mut(&id).unwrap().view.viewport_lines = 40;
+    }
+    engine.active_tab_mut().active_window = a;
+    engine.sync_scroll_binds();
+    (engine, a, b)
+}
+
+fn paint_diff_window(engine: &Engine, win: WindowId) -> crate::render::RenderedWindow {
+    let theme = crate::render::Theme::from_name(&engine.settings.colorscheme);
+    let rect = WindowRect::new(0.0, 0.0, 120.0, 40.0);
+    crate::render::build_rendered_window(
+        engine, &theme, win, &rect, 40, 1.0, true, true, false, 0.0, 0.0,
+    )
+}
+
+/// Motions, scrolling and repaints deep inside a large diff never scan the
+/// aligned sequence, rebuild the painted rows or walk the buffer looking for
+/// sticky-scroll headers: their cost does not grow with the file.
+#[test]
+fn test_diff_motions_and_frames_do_not_scan_the_whole_file() {
+    for hidden in [false, true] {
+        let (mut engine, a, _b) = diff_large_engine("vimcode_diff_scan_cost", 60_000, hidden);
+        press_char(&mut engine, 'G');
+        for _ in 0..3 {
+            press_ctrl(&mut engine, 'u');
+        }
+        press_char(&mut engine, 'j');
+        paint_diff_window(&engine, a);
+        assert!(
+            engine.windows[&a].view.scroll_top > 1000,
+            "hidden={hidden}: the viewport is deep inside the file"
+        );
+
+        let aligned_steps = engine.diff_aligned_scan_steps.get();
+        let rebuilds = engine.diff_painted_row_rebuilds.get();
+        let sticky_steps = crate::core::engine::sticky_scroll::SCAN_STEPS.with(|c| c.get());
+        let mut frames = 0;
+        for round in 0..100 {
+            for key in ['j', 'k'] {
+                press_char(&mut engine, key);
+            }
+            press_ctrl(&mut engine, 'e');
+            press_ctrl(&mut engine, 'y');
+            press_ctrl(&mut engine, 'd');
+            press_ctrl(&mut engine, 'u');
+            if round % 5 == 0 {
+                paint_diff_window(&engine, a);
+                frames += 1;
+            }
+        }
+        assert_eq!(
+            engine.diff_aligned_scan_steps.get(),
+            aligned_steps,
+            "hidden={hidden}: a key or frame scanned the aligned sequence"
+        );
+        assert_eq!(
+            engine.diff_painted_row_rebuilds.get(),
+            rebuilds,
+            "hidden={hidden}: painted rows rebuilt without an edit"
+        );
+        let sticky =
+            crate::core::engine::sticky_scroll::SCAN_STEPS.with(|c| c.get()) - sticky_steps;
+        assert!(
+            sticky <= frames * 64,
+            "hidden={hidden}: {sticky} lines walked for {frames} frames of sticky scroll"
+        );
+    }
+}
+
+/// Typing in a large diff recomputes the diff once per edit, never more.
+#[test]
+fn test_diff_typing_recomputes_the_diff_once_per_key() {
+    let (mut engine, a, _b) = diff_large_engine("vimcode_diff_typing_cost", 20_000, false);
+    press_char(&mut engine, 'i');
+    let before = engine.diff_aligned_rev;
+    for _ in 0..10 {
+        press_char(&mut engine, 'x');
+    }
+    assert_eq!(engine.diff_aligned_rev - before, 10);
+    let frame = paint_diff_window(&engine, a);
+    assert!(frame
+        .lines
+        .iter()
+        .any(|l| l.raw_text.starts_with("xxxxxxxxxxline ")));
+}

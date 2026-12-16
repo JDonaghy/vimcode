@@ -288,6 +288,31 @@ impl Engine {
         (!rows.is_empty()).then(|| Arc::new(rows))
     }
 
+    /// Aligned row holding source `line` of `window_id`.
+    pub(crate) fn diff_row_of_line(&self, window_id: WindowId, line: usize) -> Option<usize> {
+        let aligned = self.diff_aligned.get(&window_id)?;
+        let row = aligned.iter().position(|e| e.source_line == Some(line));
+        self.diff_aligned_scan_steps
+            .set(self.diff_aligned_scan_steps.get() + row.map_or(aligned.len(), |r| r + 1));
+        row
+    }
+
+    /// First aligned row of `window_id` whose source line is at or after
+    /// `line`.
+    pub(crate) fn diff_row_at_or_after_line(
+        &self,
+        window_id: WindowId,
+        line: usize,
+    ) -> Option<usize> {
+        let aligned = self.diff_aligned.get(&window_id)?;
+        let row = aligned
+            .iter()
+            .position(|e| e.source_line.is_some_and(|l| l >= line));
+        self.diff_aligned_scan_steps
+            .set(self.diff_aligned_scan_steps.get() + row.map_or(aligned.len(), |r| r + 1));
+        row
+    }
+
     /// First real source line at or after aligned `row`, falling back to the
     /// last real line before it.
     fn diff_line_at_or_after(aligned: &[AlignedDiffEntry], row: usize) -> usize {
@@ -339,9 +364,8 @@ impl Engine {
         let (row, sub) = match pinned {
             Some(top) => (top, view.aligned_top_sub),
             None => {
-                let seek = aligned
-                    .iter()
-                    .position(|e| e.source_line.is_some_and(|l| l >= view.scroll_top))
+                let seek = self
+                    .diff_row_at_or_after_line(window_id, view.scroll_top)
                     .unwrap_or(aligned.len().saturating_sub(1));
                 let mut k = seek;
                 while k > 0 && aligned[k - 1].source_line.is_none() {
@@ -424,11 +448,7 @@ impl Engine {
     ) -> Option<(usize, usize, usize)> {
         let view = &self.windows.get(&window_id)?.view;
         let (line, col) = (view.cursor.line, view.cursor.col);
-        let row = self
-            .diff_aligned
-            .get(&window_id)?
-            .iter()
-            .position(|e| e.source_line == Some(line))?;
+        let row = self.diff_row_of_line(window_id, line)?;
         let (first, end) = Self::diff_row_span(rows, row);
         if end <= first {
             let at = first.min(rows.len().saturating_sub(1));
