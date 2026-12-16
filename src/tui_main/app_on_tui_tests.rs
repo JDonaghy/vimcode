@@ -12995,6 +12995,285 @@ mod tests {
     }
 
     // ─────────────────────────────────────────────────────────────────────────
+    // Diff row scrolling: wheel, `<C-d>` and cursor motion step through the
+    // rows the panes actually paint, filler rows included.
+    // ─────────────────────────────────────────────────────────────────────────
+    mod diff_row_scroll {
+        use super::*;
+        use quadraui::{Point, ScrollDelta, UiEvent};
+
+        /// Diff pair whose right file inserts `block` lines after `ln001` and
+        /// rewrites every tenth line from `ln030` on, in a harness with no sidebar. `hidden` keeps the
+        /// default diff view (unchanged sections folded, filler not painted);
+        /// otherwise unchanged sections are expanded so filler rows paint.
+        /// Returns the harness and the (left, right) window ids.
+        fn fixture(
+            name: &str,
+            block: usize,
+            hidden: bool,
+        ) -> (
+            crate::harness::ConformanceHarness<
+                quadraui::tui::testing::TuiDriver<impl quadraui::AppLogic>,
+            >,
+            crate::core::WindowId,
+            crate::core::WindowId,
+        ) {
+            use crate::core::engine::OpenMode;
+            let dir = std::env::temp_dir().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let f1 = dir.join("left.txt");
+            let f2 = dir.join("right.txt");
+            let line = |i: usize| format!("ln{i:03}\n");
+            let left: String = (0..70).map(line).collect();
+            let ins: String = (0..block).map(|i| format!("ins{i:03}\n")).collect();
+            let right: String = (0..70)
+                .map(|i| match i {
+                    2 => format!("{ins}{}", line(i)),
+                    i if i >= 30 && i % 10 == 0 => format!("chg{i:03}\n"),
+                    _ => line(i),
+                })
+                .collect();
+            std::fs::write(&f1, &left).unwrap();
+            std::fs::write(&f2, &right).unwrap();
+            let mut engine = plain_engine();
+            engine
+                .open_file_with_mode(&f1, OpenMode::Permanent)
+                .unwrap();
+            engine.execute_command(&format!("diffsplit {}", f2.display()));
+            if !hidden {
+                engine.diff_toggle_hide_unchanged();
+            }
+            assert_eq!(engine.diff_unchanged_hidden, hidden);
+            let (a, b) = engine.diff_window_pair.unwrap();
+            engine.active_tab_mut().active_window = a;
+            let mut h = harness_no_sidebar(engine);
+            h.driver.render();
+            // The idle tick copies each pane's painted row capacity into the
+            // engine, as the running app does before the first key.
+            h.driver.tick();
+            h.driver.render();
+            (h, a, b)
+        }
+
+        /// Cell columns `[x, x + width)` of the window's painted rect and its
+        /// rows `[y, y + height)`.
+        fn pane_rect(
+            h: &crate::harness::ConformanceHarness<
+                quadraui::tui::testing::TuiDriver<impl quadraui::AppLogic>,
+            >,
+            window: crate::core::WindowId,
+        ) -> (usize, usize, usize, usize) {
+            let r = h
+                .screen_layout
+                .borrow()
+                .as_ref()
+                .and_then(|s| s.windows.iter().find(|w| w.window_id == window))
+                .map(|w| w.rect)
+                .expect("the diff pane must have painted a rect");
+            (
+                r.x as usize,
+                r.y as usize,
+                r.width as usize,
+                r.height as usize,
+            )
+        }
+
+        /// The `lnNNN` / `insNNN` / `chgNNN` token painted on each row of the
+        /// pane's rect, `None` for a blank row.
+        fn pane_tokens(
+            h: &crate::harness::ConformanceHarness<
+                quadraui::tui::testing::TuiDriver<impl quadraui::AppLogic>,
+            >,
+            window: crate::core::WindowId,
+        ) -> Vec<Option<String>> {
+            let (x, y, w, rows) = pane_rect(h, window);
+            let screen = h.driver.screen();
+            screen
+                .lines()
+                .skip(y)
+                // The rect's last row is the window's own status line.
+                .take(rows.saturating_sub(1))
+                .map(|row| {
+                    let cells: String = row.chars().skip(x).take(w).collect();
+                    cells
+                        .split(|c: char| !c.is_ascii_alphanumeric())
+                        .find(|t| {
+                            t.len() == 6
+                                && (t.starts_with("ln")
+                                    || t.starts_with("ins")
+                                    || t.starts_with("chg"))
+                                && t[3..].bytes().all(|b| b.is_ascii_digit())
+                                || (t.len() == 5
+                                    && t.starts_with("ln")
+                                    && t[2..].bytes().all(|b| b.is_ascii_digit()))
+                        })
+                        .map(str::to_string)
+                })
+                .collect()
+        }
+
+        fn wheel_down(
+            h: &mut crate::harness::ConformanceHarness<
+                quadraui::tui::testing::TuiDriver<impl quadraui::AppLogic>,
+            >,
+            window: crate::core::WindowId,
+        ) {
+            let (x, y, w, rows) = pane_rect(h, window);
+            h.driver.dispatch(UiEvent::Scroll {
+                widget: None,
+                position: Point::new((x + w / 2) as f32, (y + rows / 2) as f32),
+                delta: ScrollDelta::new(0.0, -1.0),
+            });
+        }
+
+        /// `after` is `before` scrolled down by exactly `by` rows.
+        fn assert_shifted(
+            before: &[Option<String>],
+            after: &[Option<String>],
+            by: usize,
+            ctx: &str,
+        ) {
+            let n = before.len() - by;
+            assert_eq!(
+                &after[..n],
+                &before[by..],
+                "{ctx}: rows must shift by exactly {by}\nbefore: {before:?}\nafter: {after:?}"
+            );
+        }
+
+        /// The cursor line's text is painted inside the pane.
+        fn assert_cursor_line_painted(
+            h: &crate::harness::ConformanceHarness<
+                quadraui::tui::testing::TuiDriver<impl quadraui::AppLogic>,
+            >,
+            window: crate::core::WindowId,
+            ctx: &str,
+        ) {
+            let text = {
+                let e = h.engine.borrow();
+                let w = &e.windows[&window];
+                let bs = e.buffer_manager.get(w.buffer_id).unwrap();
+                bs.buffer
+                    .content
+                    .line(w.view.cursor.line)
+                    .to_string()
+                    .trim()
+                    .to_string()
+            };
+            let tokens = pane_tokens(h, window);
+            assert!(
+                tokens.iter().flatten().any(|t| *t == text),
+                "{ctx}: cursor line {text} is not painted in the pane: {tokens:?}"
+            );
+        }
+
+        /// `j` through the whole file, across the filler block, keeps the
+        /// cursor's line painted in its pane, in the expanded and the default
+        /// (folded) view and from either pane.
+        #[test]
+        fn j_across_filler_keeps_cursor_line_painted() {
+            for hidden in [false, true] {
+                for side in 0..2 {
+                    let (mut h, a, b) = fixture("vimcode_tui_diff_j_filler", 25, hidden);
+                    let win = if side == 0 { a } else { b };
+                    h.engine.borrow_mut().active_tab_mut().active_window = win;
+                    h.driver.render();
+                    h.driver.tick();
+                    for key in ['j', 'k'] {
+                        for step in 0..75 {
+                            h.driver.type_char(key);
+                            assert_cursor_line_painted(
+                                &h,
+                                win,
+                                &format!("hidden={hidden} side={side} {key} step {step}"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        /// A wheel notch scrolls both panes by exactly the same number of
+        /// painted rows, every filler row of a 25-row insertion is shown on
+        /// the way, and shared lines stay on one screen row.
+        #[test]
+        fn wheel_steps_painted_rows_through_filler() {
+            let (mut h, a, b) = fixture("vimcode_tui_diff_wheel_rows", 25, false);
+            let mut seen_filler = std::collections::BTreeSet::new();
+            let mut before = (pane_tokens(&h, a), pane_tokens(&h, b));
+            seen_filler.extend(
+                before
+                    .1
+                    .iter()
+                    .flatten()
+                    .filter(|t| t.starts_with("ins"))
+                    .cloned(),
+            );
+            for notch in 0..14 {
+                wheel_down(&mut h, a);
+                let after = (pane_tokens(&h, a), pane_tokens(&h, b));
+                assert_shifted(&before.0, &after.0, 3, &format!("left notch {notch}"));
+                assert_shifted(&before.1, &after.1, 3, &format!("right notch {notch}"));
+                for (l, r) in after.0.iter().zip(&after.1) {
+                    if let (Some(l), Some(r)) = (l, r) {
+                        assert!(
+                            l == r || l.starts_with("ln") && r.starts_with("chg"),
+                            "notch {notch}: panes disagree on a row: {l} / {r}"
+                        );
+                    }
+                }
+                seen_filler.extend(
+                    after
+                        .1
+                        .iter()
+                        .flatten()
+                        .filter(|t| t.starts_with("ins"))
+                        .cloned(),
+                );
+                before = after;
+            }
+            assert_eq!(
+                seen_filler.len(),
+                25,
+                "every filler row must have been shown"
+            );
+        }
+
+        /// In the default (folded) view a wheel notch moves the pane by three
+        /// painted rows too.
+        #[test]
+        fn wheel_steps_painted_rows_in_the_folded_view() {
+            let (mut h, a, _b) = fixture("vimcode_tui_diff_wheel_folded_rows", 25, true);
+            let mut before = pane_tokens(&h, a);
+            for notch in 0..6 {
+                wheel_down(&mut h, a);
+                let after = pane_tokens(&h, a);
+                assert_shifted(&before, &after, 3, &format!("notch {notch}"));
+                before = after;
+            }
+        }
+
+        /// `<C-d>` / `<C-u>` from the filler side move the painted rows by
+        /// half a page and keep the cursor line painted.
+        #[test]
+        fn half_page_scroll_from_filler_side_moves_painted_rows() {
+            for hidden in [false, true] {
+                let (mut h, a, _b) = fixture("vimcode_tui_diff_ctrl_d", 3, hidden);
+                let half = h.engine.borrow().effective_scroll();
+                let start = pane_tokens(&h, a);
+                h.driver.ctrl_char('d');
+                let down = pane_tokens(&h, a);
+                assert_shifted(&start, &down, half, &format!("hidden={hidden} <C-d>"));
+                assert_cursor_line_painted(&h, a, &format!("hidden={hidden} after <C-d>"));
+                h.driver.ctrl_char('u');
+                let up = pane_tokens(&h, a);
+                assert_eq!(up, start, "hidden={hidden}: <C-u> must undo <C-d>");
+                assert_cursor_line_painted(&h, a, &format!("hidden={hidden} after <C-u>"));
+            }
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
     // Editor scrollbars
     // ─────────────────────────────────────────────────────────────────────────
     mod editor_scrollbars {

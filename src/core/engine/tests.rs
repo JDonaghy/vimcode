@@ -36587,3 +36587,296 @@ fn test_sync_scroll_binds_from_uses_the_given_pane_as_source() {
     assert_eq!(engine.windows[&focused].view.scroll_top, 40);
     assert_eq!(engine.windows[&unfocused].view.scroll_top, 40);
 }
+
+/// Diff pair where the right side inserts a `block`-line run after `s1` and
+/// rewrites `tail 30`, so the left side shows `block` filler rows after `s1`.
+/// Both viewports are 10 rows tall. `hidden` selects the default diff view
+/// (unchanged sections folded away, filler rows not painted) or the expanded
+/// one (every aligned row painted).
+fn diff_insertion_engine(tag: &str, block: usize, hidden: bool) -> (Engine, WindowId, WindowId) {
+    let dir = test_temp_path(tag);
+    std::fs::create_dir_all(&dir).unwrap();
+    let f1 = dir.join("left.txt");
+    let f2 = dir.join("right.txt");
+    let tail: String = (0..40).map(|i| format!("tail {i}\n")).collect();
+    let new_block: String = (0..block).map(|i| format!("new {i}\n")).collect();
+    std::fs::write(&f1, format!("s0\ns1\n{tail}")).unwrap();
+    std::fs::write(
+        &f2,
+        format!("s0\ns1\n{new_block}{tail}").replace("tail 30\n", "chg 30\n"),
+    )
+    .unwrap();
+    let mut engine = Engine::new();
+    engine
+        .open_file_with_mode(&f1, OpenMode::Permanent)
+        .unwrap();
+    engine.execute_command(&format!("diffsplit {}", f2.display()));
+    if !hidden {
+        engine.diff_toggle_hide_unchanged();
+    }
+    assert_eq!(engine.diff_unchanged_hidden, hidden);
+    let (a, b) = engine.diff_window_pair.unwrap();
+    for id in [a, b] {
+        let w = engine.windows.get_mut(&id).unwrap();
+        w.view.viewport_lines = 10;
+        w.view.scroll_top = 0;
+        w.view.cursor.line = 0;
+    }
+    engine.sync_scroll_binds();
+    (engine, a, b)
+}
+
+/// Aligned indices of the rows the renderer paints for `win`: every visible
+/// source line, plus every filler row that sits above a visible source line
+/// unless unchanged sections are hidden.
+fn diff_painted_rows(engine: &Engine, win: WindowId) -> Vec<usize> {
+    let aligned = &engine.diff_aligned[&win];
+    let view = &engine.windows[&win].view;
+    let mut rows = Vec::new();
+    for (i, entry) in aligned.iter().enumerate() {
+        match entry.source_line {
+            Some(line) => {
+                if !view.is_line_hidden(line) {
+                    rows.push(i);
+                }
+            }
+            None => {
+                if engine.diff_unchanged_hidden {
+                    continue;
+                }
+                let next = aligned[i..].iter().find_map(|e| e.source_line);
+                if next.is_some_and(|l| !view.is_line_hidden(l)) {
+                    rows.push(i);
+                }
+            }
+        }
+    }
+    rows
+}
+
+/// Index, among the painted rows, of the first painted row at or after the
+/// pane's pinned `aligned_top`.
+fn diff_top_position(engine: &Engine, win: WindowId) -> usize {
+    let top = engine.windows[&win]
+        .view
+        .aligned_top
+        .expect("aligned_top is stamped");
+    diff_painted_rows(engine, win).partition_point(|&r| r < top)
+}
+
+/// Index, among the painted rows, of the row holding `win`'s cursor line.
+fn diff_cursor_position(engine: &Engine, win: WindowId) -> usize {
+    let line = engine.windows[&win].view.cursor.line;
+    let aligned = &engine.diff_aligned[&win];
+    let row = aligned
+        .iter()
+        .position(|e| e.source_line == Some(line))
+        .expect("cursor line present in aligned sequence");
+    diff_painted_rows(engine, win)
+        .iter()
+        .position(|&r| r == row)
+        .expect("cursor line is painted")
+}
+
+fn assert_diff_cursor_in_view(engine: &Engine, win: WindowId, ctx: &str) {
+    let top = diff_top_position(engine, win);
+    let cur = diff_cursor_position(engine, win);
+    assert!(
+        cur >= top && cur < top + 10,
+        "{ctx}: cursor painted row {cur} outside [{top}, {})",
+        top + 10
+    );
+}
+
+/// One-line scrolls advance exactly one painted row at a time, through a
+/// 25-row insertion, in both the expanded and the default (folded) diff view,
+/// and both panes keep the same pinned row.
+#[test]
+fn test_diff_scroll_steps_one_painted_row_through_filler() {
+    for hidden in [false, true] {
+        let (mut engine, a, b) = diff_insertion_engine("vimcode_diff_row_scroll", 25, hidden);
+        engine.active_tab_mut().active_window = a;
+        let rows = diff_painted_rows(&engine, a);
+        for step in 1..rows.len().min(40) {
+            engine.scroll_viewport_with_cursor_for_window(a, 1, 1);
+            assert_eq!(
+                engine.windows[&a].view.aligned_top,
+                Some(rows[step]),
+                "hidden={hidden}: left top after {step} scrolls"
+            );
+            assert_eq!(
+                engine.windows[&b].view.aligned_top, engine.windows[&a].view.aligned_top,
+                "hidden={hidden}: panes share one pinned row after {step} scrolls"
+            );
+        }
+        for step in (0..rows.len().min(40) - 1).rev() {
+            engine.scroll_viewport_with_cursor_for_window(a, -1, 1);
+            assert_eq!(
+                engine.windows[&a].view.aligned_top,
+                Some(rows[step]),
+                "hidden={hidden}: scrolling back up to row {step}"
+            );
+        }
+    }
+}
+
+/// `j` and `k` across the filler block and the rest of the buffer keep the
+/// cursor's painted row inside the viewport, for every scrolloff, in both the
+/// expanded and the default (folded) diff view.
+#[test]
+fn test_diff_cursor_stays_in_viewport_across_filler() {
+    for hidden in [false, true] {
+        for scrolloff in [0usize, 3, 999] {
+            let (mut engine, a, b) = diff_insertion_engine("vimcode_diff_cursor_vis", 25, hidden);
+            engine.settings.scrolloff = scrolloff;
+            engine.active_tab_mut().active_window = a;
+            for key in ['j', 'k'] {
+                for step in 0..60 {
+                    press_char(&mut engine, key);
+                    let ctx = format!("hidden={hidden} scrolloff={scrolloff} {key} step {step}");
+                    assert_diff_cursor_in_view(&engine, a, &ctx);
+                    assert_eq!(
+                        engine.windows[&b].view.aligned_top, engine.windows[&a].view.aligned_top,
+                        "{ctx}: panes share one pinned row"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A scrolloff at or above half the viewport is capped, so the viewport
+/// settles: re-running cursor visibility never moves it, and walking `j` then
+/// `k` through the filler never shifts it back and forth.
+#[test]
+fn test_diff_large_scrolloff_is_stable() {
+    for hidden in [false, true] {
+        let (mut engine, a, _b) = diff_insertion_engine("vimcode_diff_scrolloff", 25, hidden);
+        engine.settings.scrolloff = 999;
+        engine.active_tab_mut().active_window = a;
+        for step in 0..45 {
+            press_char(&mut engine, 'j');
+            let settled = engine.windows[&a].view.aligned_top;
+            for _ in 0..3 {
+                engine.ensure_cursor_visible();
+                assert_eq!(
+                    engine.windows[&a].view.aligned_top, settled,
+                    "hidden={hidden} step {step}: ensure_cursor_visible moved the viewport"
+                );
+            }
+        }
+        let mut last = engine.windows[&a].view.aligned_top.unwrap();
+        for step in 0..45 {
+            press_char(&mut engine, 'k');
+            let top = engine.windows[&a].view.aligned_top.unwrap();
+            assert!(
+                top <= last,
+                "hidden={hidden} step {step}: viewport moved down while the cursor went up ({last} -> {top})"
+            );
+            last = top;
+        }
+    }
+}
+
+/// Folds the user closed (`zf`) hide their body lines: scrolling counts only
+/// painted rows and the cursor stays in view across the fold.
+#[test]
+fn test_diff_row_scroll_skips_user_folds() {
+    let (mut engine, a, b) = diff_insertion_engine("vimcode_diff_user_fold", 25, false);
+    engine.active_tab_mut().active_window = a;
+    engine.windows.get_mut(&a).unwrap().view.close_fold(10, 19);
+    engine.windows.get_mut(&b).unwrap().view.close_fold(40, 49);
+    let rows_a = diff_painted_rows(&engine, a);
+    assert!(
+        rows_a.len() < engine.diff_aligned[&a].len(),
+        "the fold must hide rows"
+    );
+    for step in 1..rows_a.len().min(45) {
+        engine.scroll_viewport_with_cursor_for_window(a, 1, 1);
+        assert_eq!(
+            engine.windows[&a].view.aligned_top,
+            Some(rows_a[step]),
+            "left top after {step} scrolls"
+        );
+    }
+    engine.active_tab_mut().active_window = a;
+    engine.windows.get_mut(&a).unwrap().view.cursor.line = 0;
+    engine.windows.get_mut(&a).unwrap().view.scroll_top = 0;
+    engine.windows.get_mut(&a).unwrap().view.aligned_top = None;
+    engine.sync_scroll_binds();
+    for step in 0..40 {
+        press_char(&mut engine, 'j');
+        assert_diff_cursor_in_view(&engine, a, &format!("fold j step {step}"));
+    }
+    engine.active_tab_mut().active_window = b;
+    engine.windows.get_mut(&b).unwrap().view.cursor.line = 0;
+    engine.windows.get_mut(&b).unwrap().view.scroll_top = 0;
+    engine.windows.get_mut(&b).unwrap().view.aligned_top = None;
+    engine.sync_scroll_binds();
+    for step in 0..60 {
+        press_char(&mut engine, 'j');
+        assert_diff_cursor_in_view(&engine, b, &format!("right fold j step {step}"));
+    }
+}
+
+/// `<C-d>` / `<C-u>` move the viewport by painted rows from the filler side:
+/// with a 3-row insertion each half page lands on the row `effective_scroll`
+/// rows further down, not `effective_scroll` source lines further.
+#[test]
+fn test_diff_half_page_scroll_counts_painted_rows_from_filler_side() {
+    for hidden in [false, true] {
+        let (mut engine, a, b) = diff_insertion_engine("vimcode_diff_ctrl_d", 3, hidden);
+        engine.active_tab_mut().active_window = a;
+        let half = engine.effective_scroll();
+        let rows = diff_painted_rows(&engine, a);
+        for k in 1..=2usize {
+            press_ctrl(&mut engine, 'd');
+            assert_eq!(
+                engine.windows[&a].view.aligned_top,
+                Some(rows[k * half]),
+                "hidden={hidden}: top after {k} <C-d>"
+            );
+            assert_eq!(
+                engine.windows[&b].view.aligned_top, engine.windows[&a].view.aligned_top,
+                "hidden={hidden}: panes share one pinned row after {k} <C-d>"
+            );
+            assert_diff_cursor_in_view(&engine, a, &format!("hidden={hidden} <C-d> {k}"));
+        }
+        press_ctrl(&mut engine, 'u');
+        assert_eq!(
+            engine.windows[&a].view.aligned_top,
+            Some(rows[half]),
+            "hidden={hidden}: top after <C-d><C-d><C-u>"
+        );
+        assert_diff_cursor_in_view(&engine, a, &format!("hidden={hidden} <C-u>"));
+    }
+}
+
+/// Repeated `<C-d>` through a 25-row insertion keeps making progress with the
+/// cursor in view on both sides, then `<C-u>` walks back.
+#[test]
+fn test_diff_half_page_scroll_crosses_large_filler_block() {
+    for hidden in [false, true] {
+        for side in 0..2 {
+            let (mut engine, a, b) = diff_insertion_engine("vimcode_diff_ctrl_d_big", 25, hidden);
+            let win = if side == 0 { a } else { b };
+            engine.active_tab_mut().active_window = win;
+            let mut last = 0;
+            for n in 0..4 {
+                press_ctrl(&mut engine, 'd');
+                let top = engine.windows[&win].view.aligned_top.unwrap();
+                let end = *diff_painted_rows(&engine, win).last().unwrap();
+                assert!(
+                    top > last || top == end,
+                    "hidden={hidden} side={side}: <C-d> {n} stalled at {top}"
+                );
+                last = top;
+                assert_diff_cursor_in_view(&engine, win, &format!("hidden={hidden} <C-d> {n}"));
+            }
+            for n in 0..4 {
+                press_ctrl(&mut engine, 'u');
+                assert_diff_cursor_in_view(&engine, win, &format!("hidden={hidden} <C-u> {n}"));
+            }
+        }
+    }
+}
