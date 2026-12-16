@@ -36520,7 +36520,7 @@ fn test_diff_wheel_scroll_with_empty_buffer_is_a_noop() {
     );
 }
 
-/// A window id that no longer exists is ignored without touching any pane.
+/// An unknown window id is ignored without touching any pane.
 #[test]
 fn test_diff_wheel_scroll_on_stale_window_id_has_no_side_effects() {
     let body = numbered_lines(120);
@@ -36879,4 +36879,67 @@ fn test_diff_half_page_scroll_crosses_large_filler_block() {
             }
         }
     }
+}
+
+/// Plain `j`/`k` motions on a large diff never rebuild the painted-row list:
+/// it is reused until the aligned diff, the folds or the hide-unchanged
+/// setting change.
+#[test]
+fn test_diff_cursor_motions_do_not_rebuild_painted_rows() {
+    for hidden in [false, true] {
+        let (mut engine, a, _b) = diff_insertion_engine("vimcode_diff_rows_cache", 400, hidden);
+        engine.active_tab_mut().active_window = a;
+        press_char(&mut engine, 'j');
+        let before = engine.diff_painted_row_rebuilds.get();
+        for _ in 0..100 {
+            press_char(&mut engine, 'j');
+        }
+        for _ in 0..100 {
+            press_char(&mut engine, 'k');
+        }
+        assert_eq!(
+            engine.diff_painted_row_rebuilds.get(),
+            before,
+            "hidden={hidden}: painted rows rebuilt during j/k motions"
+        );
+        assert_diff_cursor_in_view(&engine, a, &format!("hidden={hidden} after motions"));
+    }
+}
+
+/// The cached painted-row list follows an edit, a fold change and the
+/// hide-unchanged toggle: scrolling and cursor visibility stay row-accurate
+/// after each.
+#[test]
+fn test_diff_painted_rows_follow_edit_fold_and_hide_toggle() {
+    let (mut engine, a, _b) = diff_insertion_engine("vimcode_diff_rows_invalidate", 25, false);
+    engine.active_tab_mut().active_window = a;
+    let walk = |engine: &mut Engine, ctx: &str| {
+        for key in ['j', 'k'] {
+            for step in 0..30 {
+                press_char(engine, key);
+                assert_diff_cursor_in_view(engine, a, &format!("{ctx}: {key} {step}"));
+            }
+        }
+        let rows = diff_painted_rows(engine, a);
+        let pos = diff_top_position(engine, a);
+        assert_eq!(engine.diff_top_row(a), rows.get(pos).copied(), "{ctx}: top");
+    };
+    walk(&mut engine, "initial");
+
+    let rebuilds = engine.diff_painted_row_rebuilds.get();
+    engine.windows.get_mut(&a).unwrap().view.close_fold(5, 20);
+    walk(&mut engine, "after fold");
+    assert!(engine.diff_painted_row_rebuilds.get() > rebuilds);
+
+    let rebuilds = engine.diff_painted_row_rebuilds.get();
+    engine.diff_toggle_hide_unchanged();
+    walk(&mut engine, "after hide toggle");
+    assert!(engine.diff_painted_row_rebuilds.get() > rebuilds);
+
+    engine.diff_toggle_hide_unchanged();
+    let rebuilds = engine.diff_painted_row_rebuilds.get();
+    engine.buffer_mut().insert(0, "x1\nx2\nx3\n");
+    engine.refresh_diff_if_pair_changed();
+    walk(&mut engine, "after edit");
+    assert!(engine.diff_painted_row_rebuilds.get() > rebuilds);
 }
