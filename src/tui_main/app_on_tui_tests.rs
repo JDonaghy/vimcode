@@ -13490,6 +13490,95 @@ mod tests {
             }
         }
 
+        /// Diff pair at `:set wrap linebreak` whose shared last line wraps over
+        /// several rows and whose right file ends with five `insNNN` lines.
+        fn wrap_tail_fixture(
+            name: &str,
+            hidden: bool,
+        ) -> (
+            crate::harness::ConformanceHarness<
+                quadraui::tui::testing::TuiDriver<impl quadraui::AppLogic>,
+            >,
+            crate::core::WindowId,
+            crate::core::WindowId,
+        ) {
+            use crate::core::engine::OpenMode;
+            let _settings_guard = crate::core::settings::TestSettingsPathGuard::install(
+                std::env::temp_dir().join(format!(
+                    "vimcode_test_wrap_tail_no_settings_{}_{:?}.json",
+                    std::process::id(),
+                    std::thread::current().id()
+                )),
+            );
+            let dir = std::env::temp_dir().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let f1 = dir.join("left.txt");
+            let f2 = dir.join("right.txt");
+            let open = |cols: usize| {
+                let words = "wxyz ".repeat((cols * 5 / 2).saturating_sub(10) / 5);
+                let shared: String = (0..30)
+                    .map(|i| format!("ln{i:03} END{i:03}\n"))
+                    .chain([format!("lnLAST {words}ENDLAST\n")])
+                    .collect();
+                let tail: String = (0..5).map(|i| format!("ins{i:03}\n")).collect();
+                std::fs::write(&f1, &shared).unwrap();
+                std::fs::write(&f2, format!("{shared}{tail}")).unwrap();
+                let mut engine = plain_engine();
+                engine.settings.minimap = false;
+                engine.settings.wrap = true;
+                engine.settings.linebreak = true;
+                engine
+                    .open_file_with_mode(&f1, OpenMode::Permanent)
+                    .unwrap();
+                engine.execute_command(&format!("diffsplit {}", f2.display()));
+                if !hidden {
+                    engine.diff_toggle_hide_unchanged();
+                }
+                let (a, b) = engine.diff_window_pair.unwrap();
+                engine.active_tab_mut().active_window = a;
+                let mut h = harness_no_sidebar(engine);
+                h.driver.render();
+                h.driver.tick();
+                h.driver.render();
+                (h, a, b)
+            };
+            let (probe, a, _) = open(0);
+            let cols = probe.engine.borrow().paint_viewport_cols.borrow()[&a];
+            assert!(cols > 20, "fixture sanity: pane wrap width {cols}");
+            drop(probe);
+            open(cols)
+        }
+
+        /// Scrolled to the end, a diff whose shared last line wraps keeps that
+        /// line's first row on the top row of both panes, the right pane's
+        /// tail below the line's rows opposite blank filler on the left.
+        #[test]
+        fn scrolling_to_the_end_keeps_a_wrapped_last_line_and_the_tail() {
+            for hidden in [false, true] {
+                let (mut h, a, b) = wrap_tail_fixture("vimcode_tui_diff_wrap_tail", hidden);
+                for _ in 0..40 {
+                    wheel_down(&mut h, a);
+                }
+                let (left, right) = (pane_rows(&h, a), pane_rows(&h, b));
+                let ctx = format!("hidden={hidden}\nleft: {left:#?}\nright: {right:#?}");
+                assert!(left[0].contains("lnLAST"), "the last line leads: {ctx}");
+                assert!(right[0].contains("lnLAST"), "the last line leads: {ctx}");
+                let end = row_of(&right, "ENDLAST").unwrap_or_else(|| panic!("{ctx}"));
+                assert_eq!(row_of(&left, "ENDLAST"), Some(end), "{ctx}");
+                assert!(end >= 2, "the line wraps over several rows: {ctx}");
+                for k in 0..5 {
+                    assert!(
+                        right[end + 1 + k].contains(&format!("ins{k:03}")),
+                        "tail row {k}: {ctx}"
+                    );
+                    assert!(
+                        left[end + 1 + k].is_empty(),
+                        "filler opposite tail row {k}: {ctx}"
+                    );
+                }
+            }
+        }
+
         /// With wrapped lines of different heights in the two panes, every
         /// shared line stays on one screen row all the way down the file, in
         /// both views, and the shorter-wrapping pane is padded with blank rows.
