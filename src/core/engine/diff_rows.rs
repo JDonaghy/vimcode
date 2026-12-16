@@ -140,17 +140,29 @@ impl Engine {
             .min(rows.len().saturating_sub(1))
     }
 
-    /// Largest top position that keeps `window_id`'s cursor line painted
-    /// even when the cursor sits in a tail longer than the viewport,
-    /// otherwise `diff_max_top_position`.
+    /// Largest top position that keeps `window_id`'s cursor painted even
+    /// when it sits in a tail longer than the viewport, otherwise
+    /// `diff_max_top_position`.
     fn diff_top_limit(&self, window_id: WindowId, rows: &[usize]) -> usize {
         let max_top = self.diff_max_top_position(window_id, rows);
-        match self.diff_cursor_span(window_id, rows) {
-            Some((first, last, _)) => {
+        match self.diff_cursor_focus(window_id, rows) {
+            Some((first, last)) => {
                 let reach = (last + 1).saturating_sub(self.diff_viewport_rows(window_id));
                 max_top.max(reach.min(first))
             }
             None => max_top,
+        }
+    }
+
+    /// Positions, among `rows`, of the first and last screen row that must be
+    /// painted for `window_id`'s cursor: all of its line when the line fits
+    /// the viewport, otherwise just the row holding the cursor column.
+    fn diff_cursor_focus(&self, window_id: WindowId, rows: &[usize]) -> Option<(usize, usize)> {
+        let (first, last, cur) = self.diff_cursor_span(window_id, rows)?;
+        if last + 1 - first <= self.diff_viewport_rows(window_id) {
+            Some((first, last))
+        } else {
+            Some((cur, cur))
         }
     }
 
@@ -670,6 +682,8 @@ impl Engine {
         };
         self.diff_set_top_position(wid, &rows, new_top);
         self.land_vertical_scroll_cursor(line);
+        let vp = self.diff_viewport_rows(wid);
+        self.diff_clamp_cursor_to_rows(wid, &rows, new_top, new_top + vp - 1);
         true
     }
 
@@ -682,14 +696,17 @@ impl Engine {
         let Some(rows) = self.diff_painted_rows(wid) else {
             return false;
         };
-        let (Some(top), Some((first, last, _))) = (
+        let (Some(top), Some((first, last))) = (
             self.diff_top_position(wid, &rows),
-            self.diff_cursor_span(wid, &rows),
+            self.diff_cursor_focus(wid, &rows),
         ) else {
             return false;
         };
         let vp = self.effective_viewport_lines();
-        let so = self.diff_scrolloff(vp.max(1));
+        // Margins shrink so the rows the cursor needs are never pushed out.
+        let so = self
+            .diff_scrolloff(vp.max(1))
+            .min(vp.saturating_sub(last + 1 - first) / 2);
         let new_top = if first < top + so {
             first.saturating_sub(so)
         } else if vp > 0 && last + so + 1 > top + vp {
