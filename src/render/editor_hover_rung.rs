@@ -956,7 +956,7 @@ pub fn apply_scroll_offset(
             match axis {
                 "vsb" => {
                     engine.set_scroll_top_for_window(window_id, new_offset);
-                    engine.sync_scroll_binds();
+                    engine.sync_scroll_binds_from(window_id);
                     true
                 }
                 "hsb" => {
@@ -981,7 +981,7 @@ pub fn apply_scroll_offset(
             };
             let window_id = crate::core::WindowId(wid);
             engine.set_scroll_top_for_window(window_id, new_offset);
-            engine.sync_scroll_binds();
+            engine.sync_scroll_binds_from(window_id);
             true
         }
         // The minimap's viewport-highlight thumb. Armed on press; continued
@@ -1007,7 +1007,7 @@ pub fn apply_scroll_offset(
             let base: usize = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
             let window_id = crate::core::WindowId(wid);
             engine.set_scroll_top_for_window(window_id, base + new_offset);
-            engine.sync_scroll_binds();
+            engine.sync_scroll_binds_from(window_id);
             true
         }
         _ => false,

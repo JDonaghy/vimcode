@@ -602,13 +602,18 @@ impl Engine {
     }
 
     /// Scroll a specific window's viewport and adjust its cursor to stay
-    /// visible, respecting `scrolloff`. Positive `delta` = down.
+    /// visible, respecting `scrolloff`. Positive `delta` = down. Scroll-bound
+    /// partners follow `window_id`, not the active window. An unknown
+    /// `window_id` is ignored.
     pub fn scroll_viewport_with_cursor_for_window(
         &mut self,
         window_id: WindowId,
         delta: isize,
         count: usize,
     ) {
+        if !self.windows.contains_key(&window_id) {
+            return;
+        }
         if delta > 0 {
             self.scroll_down_visible_for_window(window_id, count);
         } else {
@@ -641,6 +646,7 @@ impl Engine {
                 window.view.cursor.col = max_col;
             }
         }
+        self.sync_scroll_binds_from(window_id);
     }
 
     /// Scroll a specific window down by `count` visible lines (fold-aware).
