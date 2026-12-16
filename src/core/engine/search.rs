@@ -508,11 +508,14 @@ impl Engine {
 
         // The source pane's aligned-row index: its pinned row while that
         // still matches scroll_top, else derived from scroll_top.
-        let source_aligned_top: Option<usize> = self.diff_top_row(source_id);
+        let source_top = self.diff_top_row_and_sub(source_id);
+        let source_aligned_top: Option<usize> = source_top.map(|(row, _)| row);
+        let source_sub = source_top.map_or(0, |(_, sub)| sub);
 
         // Stamp the source's aligned_top up front; mirror onto partners below.
         if let Some(w) = self.windows.get_mut(&source_id) {
             w.view.aligned_top = source_aligned_top;
+            w.view.aligned_top_sub = source_sub;
         }
 
         let pairs = self.scroll_bind_pairs.clone();
@@ -573,6 +576,7 @@ impl Engine {
                         w.view.scroll_top = partner_line;
                         w.view.aligned_top = Some(aligned_top);
                         pulled.push(pid);
+                        w.view.aligned_top_sub = source_sub;
                     } else {
                         w.view.scroll_top = source_scroll;
                         w.view.aligned_top = None;

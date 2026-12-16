@@ -672,7 +672,29 @@ pub(crate) fn build_rendered_window(
     } else {
         scroll_top
     };
-    while lines.len() < visible_lines && line_idx < total_lines {
+    // Screen rows each aligned entry spans: a wrapped line, or the filler
+    // opposite it, takes as many rows as the taller pane's segments.
+    let diff_heights = engine.diff_row_heights(window_id);
+    let entry_rows = |i: usize| {
+        diff_heights
+            .as_ref()
+            .and_then(|h| h.get(i))
+            .map_or(1usize, |&h| h as usize)
+    };
+    // A pinned viewport can start part way through its first entry: those
+    // rows are painted like any other and dropped once the frame is built.
+    let skip_rows = match (diff_aligned, view.aligned_top) {
+        (Some(aligned), Some(_)) => aligned
+            .get(aligned_idx)
+            .filter(|e| !e.source_line.is_some_and(|l| view.is_line_hidden(l)))
+            .map_or(0, |_| {
+                view.aligned_top_sub
+                    .min(entry_rows(aligned_idx).saturating_sub(1))
+            }),
+        _ => 0,
+    };
+    let row_cap = visible_lines + skip_rows;
+    while lines.len() < row_cap && line_idx < total_lines {
         // Skip hidden lines (fold bodies).
         if view.is_line_hidden(line_idx) {
             // Also advance aligned_idx past this hidden line's entry
@@ -695,8 +717,9 @@ pub(crate) fn build_rendered_window(
         }
 
         // Emit padding lines from the aligned diff sequence before this buffer line.
+        let mut line_entry: Option<usize> = None;
         if let Some(aligned) = diff_aligned {
-            while aligned_idx < aligned.len() && lines.len() < visible_lines {
+            while aligned_idx < aligned.len() && lines.len() < row_cap {
                 let entry = &aligned[aligned_idx];
                 if let Some(sl) = entry.source_line {
                     if sl >= line_idx {
@@ -706,22 +729,27 @@ pub(crate) fn build_rendered_window(
                     aligned_idx += 1;
                     continue;
                 }
-                // Padding entry — emit an empty rendered line.
-                lines.push(diff_padding_line(gutter_char_width, line_idx));
+                // Padding entry — emit empty rendered lines, one per row the
+                // entry spans.
+                for _ in 0..entry_rows(aligned_idx).min(row_cap - lines.len()) {
+                    lines.push(diff_padding_line(gutter_char_width, line_idx));
+                }
                 aligned_idx += 1;
             }
-            if lines.len() >= visible_lines {
+            if lines.len() >= row_cap {
                 break;
             }
             // Advance aligned_idx past this buffer line's entry.
             if aligned_idx < aligned.len() {
                 if let Some(sl) = aligned[aligned_idx].source_line {
                     if sl == line_idx {
+                        line_entry = Some(aligned_idx);
                         aligned_idx += 1;
                     }
                 }
             }
         }
+        let rows_before_line = lines.len();
 
         let is_fold_header = view.fold_at(line_idx).is_some();
         let folded_line_count = view.fold_at(line_idx).map(|f| f.end - f.start).unwrap_or(0);
@@ -1113,7 +1141,7 @@ pub(crate) fn build_rendered_window(
             // Blank gutter for continuation rows (same width as normal gutter).
             let blank_gutter = " ".repeat(gutter_char_width);
             for (seg, &(seg_start_char, seg_end_char)) in segment_boundaries.iter().enumerate() {
-                if lines.len() >= visible_lines {
+                if lines.len() >= row_cap {
                     break;
                 }
                 let seg_start_byte =
@@ -1205,7 +1233,7 @@ pub(crate) fn build_rendered_window(
                 // After the cursor segment, insert ghost continuation rows.
                 if line_idx == cursor_line && seg == cursor_seg {
                     for cont in &ghost_continuation_lines {
-                        if lines.len() >= visible_lines {
+                        if lines.len() >= row_cap {
                             break;
                         }
                         lines.push(RenderedLine {
@@ -1293,7 +1321,7 @@ pub(crate) fn build_rendered_window(
             if line_idx == cursor_line {
                 let blank_gutter = " ".repeat(gutter_char_width);
                 for cont in &ghost_continuation_lines {
-                    if lines.len() >= visible_lines {
+                    if lines.len() >= row_cap {
                         break;
                     }
                     lines.push(RenderedLine {
@@ -1330,7 +1358,7 @@ pub(crate) fn build_rendered_window(
         // continuation rows above use to stay invisible to cursor
         // targeting — `render.rs`'s `l.line_idx == ec.line &&
         // !l.is_wrap_continuation` cursor-row lookup already skips it).
-        if lines.len() < visible_lines {
+        if lines.len() < row_cap {
             // `hunk_last_right_line_0based` is derived from `str::split
             // ('\n')` row indices (`quadraui::compute_hunks`'s own
             // convention), which has one *more* element than a ropey
@@ -1380,6 +1408,18 @@ pub(crate) fn build_rendered_window(
             }
         }
 
+        // The pane whose line spans fewer rows than the entry pads the
+        // difference with filler.
+        if let Some(entry) = line_entry {
+            let own = lines.len() - rows_before_line;
+            for _ in 0..entry_rows(entry)
+                .saturating_sub(own)
+                .min(row_cap.saturating_sub(lines.len()))
+            {
+                lines.push(diff_padding_line(gutter_char_width, line_idx));
+            }
+        }
+
         // Jump past the fold body for fold headers.
         if let Some(fold) = view.fold_at(line_idx) {
             line_idx = fold.end + 1;
@@ -1393,9 +1433,8 @@ pub(crate) fn build_rendered_window(
     if let Some(aligned) = diff_aligned {
         if let Some(last_source) = aligned.iter().rposition(|e| e.source_line.is_some()) {
             let first = aligned_idx.max(last_source + 1);
-            let trailing = aligned.len().saturating_sub(first);
-            let room = visible_lines.saturating_sub(lines.len());
-            for _ in 0..trailing.min(room) {
+            let trailing: usize = (first..aligned.len()).map(entry_rows).sum();
+            for _ in 0..trailing.min(row_cap.saturating_sub(lines.len())) {
                 lines.push(diff_padding_line(
                     gutter_char_width,
                     total_lines.saturating_sub(1),
@@ -1403,6 +1442,7 @@ pub(crate) fn build_rendered_window(
             }
         }
     }
+    lines.drain(..skip_rows.min(lines.len()));
 
     // Cursor (only if visible) — find its index in the rendered lines array.
     let cursor = if is_active {

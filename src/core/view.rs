@@ -52,6 +52,10 @@ pub struct View {
     /// the aligned index lets both panes start at exactly the same row,
     /// eliminating the cumulative drift past hunks.
     pub aligned_top: Option<usize>,
+    /// Screen rows of the `aligned_top` entry scrolled off the top: a wrapped
+    /// line (or the filler standing in for one) can start the viewport part
+    /// way through. Only meaningful while `aligned_top` is set.
+    pub aligned_top_sub: usize,
 }
 
 impl View {
@@ -66,6 +70,7 @@ impl View {
             folds: Vec::new(),
             fold_defs: Vec::new(),
             aligned_top: None,
+            aligned_top_sub: 0,
         }
     }
 
