@@ -3651,6 +3651,9 @@ impl Engine {
     /// buffer. Column follows `curswant` like any other vertical motion
     /// (or `'startofline'`, when set — see `land_vertical_scroll_cursor`).
     pub(crate) fn scroll_and_move_by(&mut self, delta: isize) {
+        if self.diff_scroll_and_move_rows(delta) {
+            return;
+        }
         let max_line = self.buffer().len_lines().saturating_sub(1);
         let count = delta.unsigned_abs();
         let (new_line, new_top) = if delta >= 0 {

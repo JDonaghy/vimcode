@@ -133,7 +133,8 @@ impl Engine {
 
     /// Ensure the cursor is visible within the viewport, adjusting scroll_top.
     pub fn ensure_cursor_visible(&mut self) {
-        if self.settings.wrap && self.view().viewport_cols > 0 {
+        let diff_rows = self.diff_row_scroll_active(self.active_window_id());
+        if self.settings.wrap && self.view().viewport_cols > 0 && !diff_rows {
             self.ensure_cursor_visible_wrap();
         } else {
             let scrolloff = self.settings.scrolloff;
@@ -149,7 +150,9 @@ impl Engine {
             // treats a stored `0` (Neovim accepts it) the same as `1`,
             // since a zero-line "minimum jump" is not a real constraint.
             let sj = self.settings.scrolljump.max(1);
-            if cursor_line < scroll_top + scrolloff {
+            if diff_rows && self.ensure_cursor_visible_diff_rows() {
+                // Vertical position handled in painted rows.
+            } else if cursor_line < scroll_top + scrolloff {
                 let minimal = cursor_line.saturating_sub(scrolloff);
                 let jumped = scroll_top.saturating_sub(sj);
                 self.view_mut().scroll_top = jumped.min(minimal);
@@ -503,20 +506,9 @@ impl Engine {
             .unwrap_or(1)
             .max(1);
 
-        // Pre-compute the source pane's effective aligned-row index from
-        // its scroll_top using the same seek + backup-over-padding logic
-        // the render uses, so both sides see one consistent index.
-        let source_aligned_top: Option<usize> = self.diff_aligned.get(&source_id).map(|aligned| {
-            let seek_idx = aligned
-                .iter()
-                .position(|e| e.source_line.is_some_and(|l| l >= source_scroll))
-                .unwrap_or(aligned.len().saturating_sub(1));
-            let mut k = seek_idx;
-            while k > 0 && aligned[k - 1].source_line.is_none() {
-                k -= 1;
-            }
-            k
-        });
+        // The source pane's aligned-row index: its pinned row while that
+        // still matches scroll_top, else derived from scroll_top.
+        let source_aligned_top: Option<usize> = self.diff_top_row(source_id);
 
         // Stamp the source's aligned_top up front; mirror onto partners below.
         if let Some(w) = self.windows.get_mut(&source_id) {
