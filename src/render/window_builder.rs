@@ -671,13 +671,6 @@ pub(crate) fn build_rendered_window(
                     aligned_idx += 1;
                     continue;
                 }
-                // When unchanged lines are hidden (fold-filtered diff view),
-                // suppress padding lines — alignment is meaningless when
-                // the unchanged context between hunks is collapsed.
-                if engine.diff_unchanged_hidden {
-                    aligned_idx += 1;
-                    continue;
-                }
                 // Padding entry — emit an empty rendered line.
                 let padding_gutter = format!(
                     "{:>width$} ",

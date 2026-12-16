@@ -36627,8 +36627,7 @@ fn diff_insertion_engine(tag: &str, block: usize, hidden: bool) -> (Engine, Wind
 }
 
 /// Aligned indices of the rows the renderer paints for `win`: every visible
-/// source line, plus every filler row that sits above a visible source line
-/// unless unchanged sections are hidden.
+/// source line, plus every filler row that sits above a visible source line.
 fn diff_painted_rows(engine: &Engine, win: WindowId) -> Vec<usize> {
     let aligned = &engine.diff_aligned[&win];
     let view = &engine.windows[&win].view;
@@ -36641,9 +36640,6 @@ fn diff_painted_rows(engine: &Engine, win: WindowId) -> Vec<usize> {
                 }
             }
             None => {
-                if engine.diff_unchanged_hidden {
-                    continue;
-                }
                 let next = aligned[i..].iter().find_map(|e| e.source_line);
                 if next.is_some_and(|l| !view.is_line_hidden(l)) {
                     rows.push(i);
