@@ -13579,6 +13579,90 @@ mod tests {
             }
         }
 
+        fn wheel_up(
+            h: &mut crate::harness::ConformanceHarness<
+                quadraui::tui::testing::TuiDriver<impl quadraui::AppLogic>,
+            >,
+            window: crate::core::WindowId,
+        ) {
+            let (x, y, w, rows) = pane_rect(h, window);
+            h.driver.dispatch(UiEvent::Scroll {
+                widget: None,
+                position: Point::new((x + w / 2) as f32, (y + rows / 2) as f32),
+                delta: ScrollDelta::new(0.0, 1.0),
+            });
+        }
+
+        /// The cursor is painted on a row of the pane's text area, and that
+        /// row belongs to the cursor's line.
+        fn assert_cursor_row_painted(
+            h: &crate::harness::ConformanceHarness<
+                quadraui::tui::testing::TuiDriver<impl quadraui::AppLogic>,
+            >,
+            window: crate::core::WindowId,
+            ctx: &str,
+        ) {
+            let layout = h.screen_layout.borrow();
+            let w = layout
+                .as_ref()
+                .and_then(|s| s.windows.iter().find(|w| w.window_id == window))
+                .expect("the diff pane must have painted");
+            let line = h.engine.borrow().windows[&window].view.cursor.line;
+            let (pos, _) = w
+                .cursor
+                .unwrap_or_else(|| panic!("{ctx}: the cursor row is not painted in the pane"));
+            assert!(
+                pos.view_line < w.lines.len() && w.lines[pos.view_line].line_idx == line,
+                "{ctx}: cursor on painted row {} is not on line {line}",
+                pos.view_line
+            );
+        }
+
+        /// Wheeling down the file and back up, from either pane and with the
+        /// viewport starting at each phase of a notch, keeps the cursor painted
+        /// at every scrolloff and in both views.
+        #[test]
+        fn wheel_keeps_the_cursor_painted_through_wrapped_lines() {
+            for hidden in [false, true] {
+                for scrolloff in [0usize, 5, 999] {
+                    for side in 0..2 {
+                        for phase in 0..3 {
+                            let (mut h, a, b) =
+                                wrap_fixture("vimcode_tui_diff_wrap_wheel_cursor", true, hidden);
+                            let win = if side == 0 { a } else { b };
+                            {
+                                let mut e = h.engine.borrow_mut();
+                                e.settings.scrolloff = scrolloff;
+                                e.active_tab_mut().active_window = win;
+                            }
+                            h.driver.render();
+                            h.driver.tick();
+                            for _ in 0..phase {
+                                h.driver.ctrl_char('e');
+                            }
+                            for up in [false, true] {
+                                for notch in 0..30 {
+                                    if up {
+                                        wheel_up(&mut h, win);
+                                    } else {
+                                        wheel_down(&mut h, win);
+                                    }
+                                    h.driver.render();
+                                    assert_cursor_row_painted(
+                                        &h,
+                                        win,
+                                        &format!(
+                                            "hidden={hidden} so={scrolloff} side={side} phase={phase} up={up} notch {notch}"
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         /// A wheel notch scrolls both panes by exactly three screen rows
         /// through wrapped lines and their filler.
         #[test]
