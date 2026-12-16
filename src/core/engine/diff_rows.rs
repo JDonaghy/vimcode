@@ -18,6 +18,8 @@ impl Engine {
             return None;
         }
         let view = &self.windows.get(&window_id)?.view;
+        self.diff_painted_row_rebuilds
+            .set(self.diff_painted_row_rebuilds.get() + 1);
         let show_filler = !self.diff_unchanged_hidden;
         let mut folds: Vec<(usize, usize)> = view.folds.iter().map(|f| (f.start, f.end)).collect();
         folds.sort_unstable();

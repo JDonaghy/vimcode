@@ -3739,6 +3739,9 @@ pub struct Engine {
     diff_fold_applied: HashMap<WindowId, FoldRanges>,
     /// Whether unchanged sections in the diff view are hidden (folded).
     pub diff_unchanged_hidden: bool,
+    /// Number of times a window's painted-row list has been rebuilt from its
+    /// aligned sequence.
+    pub(crate) diff_painted_row_rebuilds: std::cell::Cell<usize>,
 
     /// Receiver for background `git show HEAD:file` results used by
     /// the Source Control panel's click-to-diff flow.  The thread sends
@@ -5470,6 +5473,7 @@ impl Engine {
             diff_pane_snapshot: None,
             diff_fold_applied: HashMap::new(),
             diff_unchanged_hidden: false,
+            diff_painted_row_rebuilds: std::cell::Cell::new(0),
             sc_diff_rx: None,
             sc_diff_pending_win: None,
             sc_refresh_rx: None,
