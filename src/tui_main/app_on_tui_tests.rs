@@ -13365,6 +13365,260 @@ mod tests {
             }
         }
 
+        /// Text of the line `i` on `side` (`'l'` or `'r'`) of the wrapped pair:
+        /// lines 10 and 20 differ between the panes and wrap into a different
+        /// number of rows on each side, line 30 is a long line both sides share.
+        /// Long lines are words separated by spaces and end in an `ENDnnn`
+        /// marker, so `'linebreak'` never splits the marker across rows.
+        fn wrap_line(side: char, i: usize, cols: usize) -> String {
+            let long = |tag: &str, len: usize| {
+                let words = "wxyz ".repeat(len.saturating_sub(10) / 5);
+                format!("{tag}{i:03} {words}END{i:03}")
+            };
+            match (side, i) {
+                ('l', 10) => long("lnA", cols * 5 / 2),
+                ('r', 10) => long("lnB", cols * 3 / 2),
+                ('l', 20) => format!("lnA{i:03} END{i:03}"),
+                ('r', 20) => long("lnB", cols * 3 / 2),
+                (_, 30) => long("ln", cols * 5 / 2),
+                _ => format!("ln{i:03} END{i:03}"),
+            }
+        }
+
+        /// Diff pair of 40 lines at `:set wrap linebreak`, with the lines
+        /// described at `wrap_line`. Returns the harness and the (left, right)
+        /// window ids, the left pane focused.
+        fn wrap_fixture(
+            name: &str,
+            wrap: bool,
+            hidden: bool,
+        ) -> (
+            crate::harness::ConformanceHarness<
+                quadraui::tui::testing::TuiDriver<impl quadraui::AppLogic>,
+            >,
+            crate::core::WindowId,
+            crate::core::WindowId,
+        ) {
+            use crate::core::engine::OpenMode;
+            let _settings_guard = crate::core::settings::TestSettingsPathGuard::install(
+                std::env::temp_dir().join(format!(
+                    "vimcode_test_wrap_diff_no_settings_{}_{:?}.json",
+                    std::process::id(),
+                    std::thread::current().id()
+                )),
+            );
+            let dir = std::env::temp_dir().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let f1 = dir.join("left.txt");
+            let f2 = dir.join("right.txt");
+            let open = |cols: usize| {
+                let body = |side: char| -> String {
+                    (0..40)
+                        .map(|i| format!("{}\n", wrap_line(side, i, cols)))
+                        .collect()
+                };
+                std::fs::write(&f1, body('l')).unwrap();
+                std::fs::write(&f2, body('r')).unwrap();
+                let mut engine = plain_engine();
+                engine.settings.minimap = false;
+                engine.settings.wrap = wrap;
+                engine.settings.linebreak = true;
+                engine
+                    .open_file_with_mode(&f1, OpenMode::Permanent)
+                    .unwrap();
+                engine.execute_command(&format!("diffsplit {}", f2.display()));
+                if !hidden {
+                    engine.diff_toggle_hide_unchanged();
+                }
+                let (a, b) = engine.diff_window_pair.unwrap();
+                engine.active_tab_mut().active_window = a;
+                let mut h = harness_no_sidebar(engine);
+                h.driver.render();
+                h.driver.tick();
+                h.driver.render();
+                (h, a, b)
+            };
+            // The wrap width is only known once a pane has painted.
+            let (probe, a, _) = open(0);
+            let cols = probe.engine.borrow().paint_viewport_cols.borrow()[&a];
+            assert!(cols > 20, "fixture sanity: pane wrap width {cols}");
+            drop(probe);
+            open(cols)
+        }
+
+        /// Text of each row of the pane's text area (gutter included, the
+        /// scrollbar column dropped), trailing blanks trimmed.
+        fn pane_rows(
+            h: &crate::harness::ConformanceHarness<
+                quadraui::tui::testing::TuiDriver<impl quadraui::AppLogic>,
+            >,
+            window: crate::core::WindowId,
+        ) -> Vec<String> {
+            let (x, y, w, rows) = pane_rect(h, window);
+            h.driver
+                .screen()
+                .lines()
+                .skip(y)
+                .take(rows.saturating_sub(1))
+                .map(|row| {
+                    row.chars()
+                        .skip(x)
+                        .take(w.saturating_sub(1))
+                        .collect::<String>()
+                        .trim_end()
+                        .to_string()
+                })
+                .collect()
+        }
+
+        /// Row of the first painted row containing `needle`.
+        fn row_of(rows: &[String], needle: &str) -> Option<usize> {
+            rows.iter().position(|r| r.contains(needle))
+        }
+
+        /// A shared line's marker sits on the same screen row in both panes,
+        /// wherever wrapped and filler rows have pushed it.
+        fn assert_shared_markers_level(left: &[String], right: &[String], ctx: &str) {
+            for i in (0..40).filter(|i| ![10, 20].contains(i)) {
+                let marker = format!("END{i:03}");
+                if let (Some(l), Some(r)) = (row_of(left, &marker), row_of(right, &marker)) {
+                    assert_eq!(
+                        l, r,
+                        "{ctx}: {marker} is on row {l} left but {r} right\nleft: {left:#?}\nright: {right:#?}"
+                    );
+                }
+            }
+        }
+
+        /// With wrapped lines of different heights in the two panes, every
+        /// shared line stays on one screen row all the way down the file, in
+        /// both views, and the shorter-wrapping pane is padded with blank rows.
+        #[test]
+        fn wrapped_lines_keep_both_panes_row_aligned_while_scrolling() {
+            for hidden in [false, true] {
+                let (mut h, a, b) = wrap_fixture("vimcode_tui_diff_wrap_align", true, hidden);
+                let mut saw_wrapped = false;
+                for notch in 0..40 {
+                    let (left, right) = (pane_rows(&h, a), pane_rows(&h, b));
+                    assert_shared_markers_level(
+                        &left,
+                        &right,
+                        &format!("hidden={hidden} notch {notch}"),
+                    );
+                    saw_wrapped |= row_of(&left, "END010").is_some();
+                    wheel_down(&mut h, a);
+                }
+                assert!(saw_wrapped, "the wrapped line was never painted");
+            }
+        }
+
+        /// The rows of a wrapped line are all painted: the left pane paints
+        /// line 10 over more rows than the right pane, the right pane pads the
+        /// difference with blank rows, and the line after it follows directly.
+        #[test]
+        fn wrapped_line_paints_every_row_and_pads_the_shorter_side() {
+            let (h, a, b) = wrap_fixture("vimcode_tui_diff_wrap_pad", true, false);
+            let (left, right) = (pane_rows(&h, a), pane_rows(&h, b));
+            let (l_end, r_end) = (row_of(&left, "END010"), row_of(&right, "END010"));
+            let l_start = row_of(&left, "lnA010").expect("left line 10 starts");
+            let r_start = row_of(&right, "lnB010").expect("right line 10 starts");
+            assert_eq!(l_start, r_start, "both sides start on one row");
+            let next = row_of(&left, "ln011").expect("line 11 painted");
+            assert_eq!(Some(next), row_of(&right, "ln011"), "line 11 is level");
+            assert!(next - l_start >= 3, "the left line wraps into 3 rows");
+            assert!(
+                l_end.is_some_and(|r| r + 1 == next),
+                "left ends at {l_end:?}"
+            );
+            assert!(
+                r_end.is_some_and(|r| r + 1 < next),
+                "right ends at {r_end:?}"
+            );
+            for r in r_end.unwrap() + 1..next {
+                assert!(right[r].trim().is_empty(), "filler row {r}: {:?}", right[r]);
+            }
+        }
+
+        /// `j` through every line of the file keeps the whole cursor line, its
+        /// first and last wrapped row, painted in its pane, from either pane,
+        /// in both views.
+        #[test]
+        fn j_across_wrapped_lines_keeps_the_cursor_line_painted() {
+            for hidden in [false, true] {
+                for side in 0..2 {
+                    let (mut h, a, b) = wrap_fixture("vimcode_tui_diff_wrap_j", true, hidden);
+                    let win = if side == 0 { a } else { b };
+                    h.engine.borrow_mut().active_tab_mut().active_window = win;
+                    h.driver.render();
+                    h.driver.tick();
+                    for key in ['j', 'k'] {
+                        for step in 0..42 {
+                            h.driver.type_char(key);
+                            let (first, last) = {
+                                let e = h.engine.borrow();
+                                let w = &e.windows[&win];
+                                let text = e
+                                    .buffer_manager
+                                    .get(w.buffer_id)
+                                    .unwrap()
+                                    .buffer
+                                    .content
+                                    .line(w.view.cursor.line)
+                                    .to_string();
+                                let words: Vec<&str> = text.split_whitespace().collect();
+                                (words[0].to_string(), words[words.len() - 1].to_string())
+                            };
+                            let rows = pane_rows(&h, win);
+                            assert!(
+                                row_of(&rows, &first).is_some() && row_of(&rows, &last).is_some(),
+                                "hidden={hidden} side={side} {key} {step}: cursor line {first}..{last} not fully painted\n{rows:#?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        /// A wheel notch scrolls both panes by exactly three screen rows
+        /// through wrapped lines and their filler.
+        #[test]
+        fn wheel_steps_screen_rows_through_wrapped_lines() {
+            for hidden in [false, true] {
+                let (mut h, a, b) = wrap_fixture("vimcode_tui_diff_wrap_wheel", true, hidden);
+                let mut before = (pane_rows(&h, a), pane_rows(&h, b));
+                for notch in 0..12 {
+                    wheel_down(&mut h, a);
+                    let after = (pane_rows(&h, a), pane_rows(&h, b));
+                    for (pane, (was, now)) in [(&before.0, &after.0), (&before.1, &after.1)]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let n = was.len() - 3;
+                        assert_eq!(
+                            &now[..n],
+                            &was[3..],
+                            "hidden={hidden} notch {notch} pane {pane}: rows must shift by exactly 3"
+                        );
+                    }
+                    before = after;
+                }
+            }
+        }
+
+        /// With `'wrap'` off every line stays on one row: shared lines are
+        /// level and the wheel still moves three rows.
+        #[test]
+        fn nowrap_diff_rows_are_unchanged() {
+            let (mut h, a, b) = wrap_fixture("vimcode_tui_diff_nowrap", false, false);
+            let (left, right) = (pane_rows(&h, a), pane_rows(&h, b));
+            let (r9, r11) = (row_of(&left, "END009"), row_of(&left, "END011"));
+            assert_eq!(r11, r9.map(|r| r + 2), "one row per line\n{left:#?}");
+            assert_shared_markers_level(&left, &right, "nowrap");
+            wheel_down(&mut h, a);
+            let after = pane_rows(&h, a);
+            assert_eq!(&after[..left.len() - 3], &left[3..]);
+        }
+
         /// Scrolling to the end, from either pane, stops with the last shared
         /// line on the top row of both panes: the pane with the tail paints
         /// the whole tail below it, the other pane blank filler, whichever

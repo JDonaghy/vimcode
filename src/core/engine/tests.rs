@@ -37256,3 +37256,181 @@ fn test_diff_trailing_filler_with_empty_buffer_and_after_diffoff() {
         assert!(engine.diff_painted_rows(b).is_none());
     }
 }
+
+/// Diff pair with `:set wrap` at a 20-column wrap width. Left line 5 wraps
+/// into 3 rows and right line 5 into 2, left line 8 into 2 rows and right
+/// line 8 into 1, and line 12 is the same 3-row line on both sides; every
+/// other line is short and shared. Viewports are 10 rows tall.
+fn diff_wrap_engine(tag: &str, hidden: bool) -> (Engine, WindowId, WindowId) {
+    let dir = test_temp_path(tag);
+    std::fs::create_dir_all(&dir).unwrap();
+    let f1 = dir.join("left.txt");
+    let f2 = dir.join("right.txt");
+    let x = |n: usize| "x".repeat(n);
+    let line = |side: char, i: usize| match (side, i) {
+        ('l', 5) => format!("L5{}", x(48)),
+        ('r', 5) => format!("R5{}", x(23)),
+        ('l', 8) => format!("L8{}", x(33)),
+        ('r', 8) => "r8".to_string(),
+        (_, 12) => format!("S12{}", x(42)),
+        _ => format!("s{i}"),
+    };
+    let body = |side: char| {
+        (0..30)
+            .map(|i| format!("{}\n", line(side, i)))
+            .collect::<String>()
+    };
+    std::fs::write(&f1, body('l')).unwrap();
+    std::fs::write(&f2, body('r')).unwrap();
+    let mut engine = Engine::new();
+    engine.settings.wrap = true;
+    engine
+        .open_file_with_mode(&f1, OpenMode::Permanent)
+        .unwrap();
+    engine.execute_command(&format!("diffsplit {}", f2.display()));
+    if !hidden {
+        engine.diff_toggle_hide_unchanged();
+    }
+    assert_eq!(engine.diff_unchanged_hidden, hidden);
+    let (a, b) = engine.diff_window_pair.unwrap();
+    for id in [a, b] {
+        let w = engine.windows.get_mut(&id).unwrap();
+        w.view.viewport_lines = 10;
+        w.view.viewport_cols = 20;
+        w.view.scroll_top = 0;
+        w.view.cursor.line = 0;
+        engine.paint_viewport_cols.borrow_mut().insert(id, 20);
+    }
+    engine.sync_scroll_binds();
+    (engine, a, b)
+}
+
+/// Wrapped lines count as the screen rows they paint, and the pane whose
+/// line wraps into fewer rows is padded with filler to the other pane's
+/// count: both panes have 30 + 2 + 1 + 2 painted rows when expanded, and
+/// equal counts in the folded view.
+#[test]
+fn test_diff_wrapped_lines_count_as_screen_rows_in_both_panes() {
+    let (engine, a, b) = diff_wrap_engine("vimcode_diff_wrap_counts", false);
+    let (rows_a, rows_b) = (
+        engine.diff_painted_rows(a).unwrap(),
+        engine.diff_painted_rows(b).unwrap(),
+    );
+    assert_eq!(rows_a.len(), 35);
+    assert_eq!(rows_b.len(), 35);
+    let (engine, a, b) = diff_wrap_engine("vimcode_diff_wrap_counts_folded", true);
+    assert_eq!(
+        engine.diff_painted_rows(a).unwrap().len(),
+        engine.diff_painted_rows(b).unwrap().len()
+    );
+}
+
+/// One wheel step moves the viewport by exactly one painted screen row,
+/// through wrapped and filler rows alike, from either pane; the panes stay
+/// pinned to the same row.
+#[test]
+fn test_diff_wheel_steps_one_screen_row_through_wrapped_lines() {
+    for side in 0..2 {
+        let (mut engine, a, b) = diff_wrap_engine("vimcode_diff_wrap_wheel", false);
+        let win = if side == 0 { a } else { b };
+        engine.active_tab_mut().active_window = win;
+        let rows = engine.diff_painted_rows(win).unwrap();
+        assert_eq!(rows.len(), 35, "side {side}");
+        for step in 1..rows.len() {
+            engine.scroll_viewport_with_cursor_for_window(win, 1, 1);
+            for id in [a, b] {
+                let rows = engine.diff_painted_rows(id).unwrap();
+                assert_eq!(
+                    engine.diff_top_position(id, &rows),
+                    Some(step),
+                    "side {side}: top row after {step} steps"
+                );
+            }
+        }
+        for step in (0..rows.len() - 1).rev() {
+            engine.scroll_viewport_with_cursor_for_window(win, -1, 1);
+            let rows = engine.diff_painted_rows(win).unwrap();
+            assert_eq!(engine.diff_top_position(win, &rows), Some(step));
+        }
+    }
+}
+
+/// `j` and `k` through the wrapped lines keep the cursor's first screen row
+/// inside the viewport, with every scrolloff, in both views and both panes.
+#[test]
+fn test_diff_cursor_stays_in_viewport_across_wrapped_lines() {
+    for hidden in [false, true] {
+        for scrolloff in [0usize, 2, 999] {
+            for side in 0..2 {
+                let (mut engine, a, b) = diff_wrap_engine("vimcode_diff_wrap_cursor", hidden);
+                engine.settings.scrolloff = scrolloff;
+                let win = if side == 0 { a } else { b };
+                engine.active_tab_mut().active_window = win;
+                for key in ['j', 'k'] {
+                    for step in 0..32 {
+                        press_char(&mut engine, key);
+                        let rows = engine.diff_painted_rows(win).unwrap();
+                        let top = engine.diff_top_position(win, &rows).unwrap();
+                        let line = engine.windows[&win].view.cursor.line;
+                        let aligned_row = engine.diff_aligned[&win]
+                            .iter()
+                            .position(|e| e.source_line == Some(line))
+                            .unwrap();
+                        let cur = rows.iter().position(|&r| r == aligned_row).unwrap();
+                        assert!(
+                            cur >= top && cur < top + 10,
+                            "hidden={hidden} so={scrolloff} side={side} {key} {step}: \
+                             cursor row {cur} outside [{top}, {})",
+                            top + 10
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The painted-row list follows the wrap width, `'wrap'` and `'linebreak'`,
+/// and is still reused across cursor motions at a fixed width.
+#[test]
+fn test_diff_painted_rows_follow_wrap_width_and_setting() {
+    let (mut engine, a, _b) = diff_wrap_engine("vimcode_diff_wrap_cache", false);
+    engine.active_tab_mut().active_window = a;
+    press_char(&mut engine, 'j');
+    let before = engine.diff_painted_row_rebuilds.get();
+    for _ in 0..20 {
+        press_char(&mut engine, 'j');
+    }
+    for _ in 0..20 {
+        press_char(&mut engine, 'k');
+    }
+    assert_eq!(engine.diff_painted_row_rebuilds.get(), before);
+
+    let rebuilds = engine.diff_painted_row_rebuilds.get();
+    let (a_id, b_id) = engine.diff_window_pair.unwrap();
+    for id in [a_id, b_id] {
+        engine.paint_viewport_cols.borrow_mut().insert(id, 40);
+    }
+    assert_eq!(engine.diff_painted_rows(a).unwrap().len(), 32);
+    assert!(engine.diff_painted_row_rebuilds.get() > rebuilds);
+
+    let rebuilds = engine.diff_painted_row_rebuilds.get();
+    engine.settings.wrap = false;
+    assert_eq!(engine.diff_painted_rows(a).unwrap().len(), 30);
+    assert!(engine.diff_painted_row_rebuilds.get() > rebuilds);
+}
+
+/// With `'wrap'` off every line is one row, whatever its length.
+#[test]
+fn test_diff_nowrap_rows_are_unchanged() {
+    for hidden in [false, true] {
+        let (mut engine, a, b) = diff_wrap_engine("vimcode_diff_nowrap", hidden);
+        engine.settings.wrap = false;
+        let rows_a = engine.diff_painted_rows(a).unwrap();
+        let rows_b = engine.diff_painted_rows(b).unwrap();
+        assert_eq!(rows_a.len(), rows_b.len());
+        let mut sorted = rows_a.to_vec();
+        sorted.dedup();
+        assert_eq!(sorted.len(), rows_a.len(), "one row per aligned entry");
+    }
+}
