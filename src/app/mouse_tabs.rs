@@ -604,7 +604,7 @@ impl App {
                     }
                     ScrollbarAxis::Vertical => {
                         engine.set_scroll_top_for_window(win_id, new_scroll);
-                        engine.sync_scroll_binds();
+                        engine.sync_scroll_binds_from(win_id);
                     }
                 }
             }

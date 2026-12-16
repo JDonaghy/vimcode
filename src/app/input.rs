@@ -344,14 +344,14 @@ impl App {
             let scroll_count = (delta_y * 3.0).round().abs() as usize;
             let active_id = engine.active_window_id();
             let target = hovered_window_id.unwrap_or(active_id);
+            let dir = if delta_y > 0.0 { 1 } else { -1 };
             if target == active_id {
-                let dir = if delta_y > 0.0 { 1 } else { -1 };
                 engine.scroll_viewport_with_cursor(dir, scroll_count);
+                engine.sync_scroll_binds();
             } else {
-                let dir = if delta_y > 0.0 { 1 } else { -1 };
+                // Syncs scroll-bound partners from `target` itself.
                 engine.scroll_viewport_with_cursor_for_window(target, dir, scroll_count);
             }
-            engine.sync_scroll_binds();
         }
         if delta_x.abs() > 0.01 {
             let win_id = engine.active_window_id();

@@ -36544,3 +36544,46 @@ fn test_diff_wheel_scroll_on_stale_window_id_has_no_side_effects() {
 
     assert_eq!(snapshot(&engine), before);
 }
+
+/// Syncing from a window id that is not open leaves every pane as it was.
+#[test]
+fn test_sync_scroll_binds_from_stale_window_id_has_no_side_effects() {
+    let body = numbered_lines(120);
+    let (mut engine, focused, unfocused) = diff_pair_fixture(
+        "vimcode_sync_binds_stale",
+        &body,
+        &body.replace("line 3\n", "changed 3\n"),
+        true,
+    );
+    engine.windows.get_mut(&unfocused).unwrap().view.scroll_top = 12;
+    let snapshot = |e: &Engine| {
+        [focused, unfocused].map(|id| {
+            let v = &e.windows[&id].view;
+            (v.scroll_top, v.aligned_top)
+        })
+    };
+    let before = snapshot(&engine);
+
+    engine.sync_scroll_binds_from(WindowId(usize::MAX));
+
+    assert_eq!(snapshot(&engine), before);
+}
+
+/// Syncing from the unfocused pane overwrites the focused pane, not the
+/// other way round.
+#[test]
+fn test_sync_scroll_binds_from_uses_the_given_pane_as_source() {
+    let body = numbered_lines(120);
+    let (mut engine, focused, unfocused) = diff_pair_fixture(
+        "vimcode_sync_binds_source",
+        &body,
+        &body.replace("line 3\n", "changed 3\n"),
+        true,
+    );
+    engine.windows.get_mut(&unfocused).unwrap().view.scroll_top = 40;
+
+    engine.sync_scroll_binds_from(unfocused);
+
+    assert_eq!(engine.windows[&focused].view.scroll_top, 40);
+    assert_eq!(engine.windows[&unfocused].view.scroll_top, 40);
+}
