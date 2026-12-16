@@ -15385,6 +15385,84 @@ fn test_diff_edit_after_closing_one_diff_window_leaves_no_diff_state() {
     assert!(engine.diff_aligned.is_empty());
 }
 
+/// Two files in a single-tab, two-pane diff, returning the engine.
+fn engine_with_lone_diff_pair(tag: &str) -> Engine {
+    let dir = test_temp_path(tag);
+    std::fs::create_dir_all(&dir).unwrap();
+    let f1 = dir.join("left.txt");
+    let f2 = dir.join("right.txt");
+    std::fs::write(&f1, "one\ntwo\nLEFTMARK\nfour\n").unwrap();
+    std::fs::write(&f2, "one\ntwo\nRIGHTMARK\nfour\n").unwrap();
+    let mut engine = Engine::new();
+    engine
+        .open_file_with_mode(&f1, OpenMode::Permanent)
+        .unwrap();
+    engine.execute_command(&format!("diffsplit {}", f2.display()));
+    assert!(engine.diff_window_pair.is_some());
+    engine
+}
+
+fn assert_diff_state_cleared_and_one_pane_left(engine: &mut Engine) {
+    assert_eq!(engine.active_tab().layout.window_ids().len(), 1);
+    assert!(engine.windows.contains_key(&engine.active_window_id()));
+    assert!(engine.diff_window_pair.is_none());
+    assert!(engine.diff_results.is_empty());
+    assert!(engine.diff_aligned.is_empty());
+    assert!(engine.scroll_bind_pairs.is_empty());
+    assert!(engine
+        .windows
+        .values()
+        .all(|w| w.view.aligned_top.is_none()));
+    let _ = engine.buffer();
+}
+
+#[test]
+fn test_close_on_a_lone_diff_pane_keeps_the_partner_and_clears_diff_state() {
+    let mut engine = engine_with_lone_diff_pair("vimcode_diff_close_lone");
+    engine.execute_command("close");
+    assert_diff_state_cleared_and_one_pane_left(&mut engine);
+}
+
+#[test]
+fn test_ctrl_w_c_on_a_lone_diff_pane_keeps_the_partner_and_clears_diff_state() {
+    let mut engine = engine_with_lone_diff_pair("vimcode_diff_ctrlwc_lone");
+    press_ctrl(&mut engine, 'w');
+    press_char(&mut engine, 'c');
+    assert_diff_state_cleared_and_one_pane_left(&mut engine);
+}
+
+#[test]
+fn test_q_on_a_lone_diff_pane_keeps_the_partner_and_clears_diff_state() {
+    let mut engine = engine_with_lone_diff_pair("vimcode_diff_q_lone");
+    engine.execute_command("q");
+    assert_diff_state_cleared_and_one_pane_left(&mut engine);
+}
+
+#[test]
+fn test_only_on_a_diff_pane_clears_diff_state() {
+    let mut engine = engine_with_lone_diff_pair("vimcode_diff_only_lone");
+    engine.execute_command("only");
+    assert_diff_state_cleared_and_one_pane_left(&mut engine);
+}
+
+#[test]
+fn test_diffoff_after_closing_a_diff_pane_does_not_panic() {
+    let mut engine = engine_with_lone_diff_pair("vimcode_diff_off_after_close");
+    engine.execute_command("close");
+    engine.execute_command("diffoff");
+    assert_diff_state_cleared_and_one_pane_left(&mut engine);
+}
+
+#[test]
+fn test_close_on_a_third_window_leaves_the_diff_pair_intact() {
+    let mut engine = engine_with_lone_diff_pair("vimcode_diff_close_third");
+    engine.execute_command("split");
+    engine.execute_command("close");
+    assert_eq!(engine.active_tab().layout.window_ids().len(), 2);
+    assert!(engine.diff_window_pair.is_some());
+    let _ = engine.buffer();
+}
+
 #[test]
 fn test_diff_idle_ticks_do_not_scan_the_buffers() {
     let big = |changed: &str| {

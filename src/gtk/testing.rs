@@ -5016,6 +5016,56 @@ mod tests {
         );
     }
 
+    /// `:close` on one pane of a lone diff pair leaves the other pane
+    /// painting its buffer with no diff highlight.
+    #[test]
+    fn close_on_a_diff_pane_leaves_the_partner_painting_without_highlights_via_gtk_driver() {
+        let dir =
+            std::env::temp_dir().join(format!("vimcode_gtk_diff_close_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("left.txt");
+        let f2 = dir.join("right.txt");
+        std::fs::write(&f1, "one\ntwo\nLEFTMARK\nfour\n").unwrap();
+        std::fs::write(&f2, "one\ntwo\nRIGHTMARK\nfour\n").unwrap();
+        let mut engine = Engine::new_for_test();
+        engine
+            .open_file_with_mode(&f1, crate::core::engine::OpenMode::Permanent)
+            .unwrap();
+        engine.execute_command(&format!("diffsplit {}", f2.display()));
+        let theme = crate::render::Theme::from_name(&engine.settings.colorscheme);
+        let targets = [theme.diff_added_bg, theme.diff_removed_bg].map(|c| (c.r, c.g, c.b));
+        let near = |(r, g, b): (u8, u8, u8), t: (u8, u8, u8)| {
+            let close = |a: u8, b: u8| (a as i32 - b as i32).abs() <= 4;
+            close(r, t.0) && close(g, t.1) && close(b, t.2)
+        };
+        let mut h = harness(engine, 1400, 900);
+        h.driver.render();
+        assert!(
+            h.driver.screen_contains("LEFTMARK") && h.driver.screen_contains("RIGHTMARK"),
+            "precondition: both panes paint"
+        );
+        for c in ":close".chars() {
+            h.driver.type_char(c);
+        }
+        h.driver.press_named(quadraui::NamedKey::Enter);
+        h.driver.render();
+        assert!(
+            h.driver.screen_contains("LEFTMARK") != h.driver.screen_contains("RIGHTMARK"),
+            "exactly one pane must remain painted"
+        );
+        assert!(h.driver.screen_contains("four"));
+        let stride = h.driver.stride() as usize;
+        let highlighted = h
+            .driver
+            .screen()
+            .chunks_exact(4)
+            .enumerate()
+            .filter(|(i, _)| i % (stride / 4) < 1400)
+            .filter(|(_, px)| targets.iter().any(|&t| near((px[2], px[1], px[0]), t)))
+            .count();
+        assert_eq!(highlighted, 0, "no diff highlight may remain");
+    }
+
     /// A natively-expressible dialog (no `DialogTable`, no text input — the
     /// "Unsaved Changes" confirm is exactly this shape) must be presented via
     /// a real `PlatformServices::show_message_dialog` call *exactly once* per
