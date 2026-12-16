@@ -661,7 +661,7 @@ impl Engine {
         };
         if let Ok(contents) = std::fs::read_to_string(&path) {
             if let Some(state) = self.buffer_manager.get_mut(bid) {
-                state.buffer.content = ropey::Rope::from_str(&contents);
+                state.buffer.content = ropey::Rope::from_str(&contents).into();
             }
             self.refresh_git_diff(bid);
             // Notify the LSP that the buffer contents changed so it updates its

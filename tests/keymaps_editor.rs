@@ -79,7 +79,7 @@ fn save_keymaps_buffer_updates_settings() {
 
     // Replace buffer content with new keymaps
     e.active_buffer_state_mut().buffer.content =
-        ropey::Rope::from_str("n K :join\nv gc :Commentary\n");
+        ropey::Rope::from_str("n K :join\nv gc :Commentary\n").into();
     e.active_buffer_state_mut().dirty = true;
 
     let result = e.save();
@@ -97,7 +97,7 @@ fn save_keymaps_buffer_rejects_invalid_lines() {
     exec(&mut e, "Keymaps");
 
     // Invalid keymap: unrecognised mode letter.
-    e.active_buffer_state_mut().buffer.content = ropey::Rope::from_str("z K :join\n");
+    e.active_buffer_state_mut().buffer.content = ropey::Rope::from_str("z K :join\n").into();
     e.active_buffer_state_mut().dirty = true;
 
     let result = e.save();
@@ -111,7 +111,8 @@ fn save_keymaps_buffer_skips_blank_lines() {
     let mut e = engine_with("hello\n");
     exec(&mut e, "Keymaps");
 
-    e.active_buffer_state_mut().buffer.content = ropey::Rope::from_str("n K :join\n\n\nn J :nop\n");
+    e.active_buffer_state_mut().buffer.content =
+        ropey::Rope::from_str("n K :join\n\n\nn J :nop\n").into();
     e.active_buffer_state_mut().dirty = true;
 
     let result = e.save();
@@ -125,7 +126,7 @@ fn save_keymaps_buffer_rebuilds_user_keymaps() {
     assert!(e.user_keymaps.is_empty());
 
     exec(&mut e, "Keymaps");
-    e.active_buffer_state_mut().buffer.content = ropey::Rope::from_str("n K :join\n");
+    e.active_buffer_state_mut().buffer.content = ropey::Rope::from_str("n K :join\n").into();
     e.active_buffer_state_mut().dirty = true;
     let _ = e.save();
 
@@ -144,7 +145,7 @@ fn save_empty_keymaps_buffer_clears_all() {
     e.rebuild_user_keymaps();
 
     exec(&mut e, "Keymaps");
-    e.active_buffer_state_mut().buffer.content = ropey::Rope::from_str("\n");
+    e.active_buffer_state_mut().buffer.content = ropey::Rope::from_str("\n").into();
     e.active_buffer_state_mut().dirty = true;
 
     let _ = e.save();
@@ -183,7 +184,7 @@ fn keymaps_w_command_saves_buffer() {
     let mut e = engine_with("hello\nworld\n");
     exec(&mut e, "Keymaps");
 
-    e.active_buffer_state_mut().buffer.content = ropey::Rope::from_str("n K :join\n");
+    e.active_buffer_state_mut().buffer.content = ropey::Rope::from_str("n K :join\n").into();
     e.active_buffer_state_mut().dirty = true;
 
     // Use :w command

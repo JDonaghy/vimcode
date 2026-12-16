@@ -2838,7 +2838,7 @@ impl Engine {
         }
         let buf_id = self.buffer_manager.create();
         if let Some(state) = self.buffer_manager.get_mut(buf_id) {
-            state.buffer.content = ropey::Rope::from_str(&content);
+            state.buffer.content = ropey::Rope::from_str(&content).into();
             state.is_keymaps_buf = true;
             state.dirty = false;
         }
@@ -2910,7 +2910,7 @@ impl Engine {
 
         let buf_id = self.buffer_manager.create();
         if let Some(state) = self.buffer_manager.get_mut(buf_id) {
-            state.buffer.content = ropey::Rope::from_str(&content);
+            state.buffer.content = ropey::Rope::from_str(&content).into();
             state.is_cmdline_buf = true;
             state.cmdline_is_search = is_search;
             state.dirty = false;
@@ -3034,7 +3034,7 @@ impl Engine {
 
         let buf_id = self.buffer_manager.create();
         if let Some(state) = self.buffer_manager.get_mut(buf_id) {
-            state.buffer.content = ropey::Rope::from_str(&content);
+            state.buffer.content = ropey::Rope::from_str(&content).into();
             state.scratch_name = Some(scratch_name.to_string());
             state.read_only = true;
             state.dirty = false;
@@ -3100,7 +3100,7 @@ impl Engine {
 
         let buf_id = self.buffer_manager.create();
         if let Some(state) = self.buffer_manager.get_mut(buf_id) {
-            state.buffer.content = ropey::Rope::from_str(&content);
+            state.buffer.content = ropey::Rope::from_str(&content).into();
             state.is_registries_buf = true;
             state.dirty = false;
         }

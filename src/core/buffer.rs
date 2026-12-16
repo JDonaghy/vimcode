@@ -18,18 +18,87 @@ impl fmt::Display for BufferId {
     }
 }
 
+/// A [`Rope`] that stamps itself with a process-unique, monotonically
+/// increasing revision every time it is created or handed out mutably.
+/// Comparing two revisions is O(1), so "did this text change?" never needs a
+/// full-text comparison. Reads go through `Deref` and leave the revision alone.
+#[derive(Debug)]
+pub struct TrackedRope {
+    rope: Rope,
+    revision: u64,
+}
+
+fn next_rope_revision() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+impl TrackedRope {
+    /// Revision of the current text; changes whenever the text may have changed.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// A plain, cheap (reference-counted) copy of the text.
+    pub fn to_rope(&self) -> Rope {
+        self.rope.clone()
+    }
+}
+
+impl From<Rope> for TrackedRope {
+    fn from(rope: Rope) -> Self {
+        Self {
+            rope,
+            revision: next_rope_revision(),
+        }
+    }
+}
+
+impl Clone for TrackedRope {
+    /// A clone is an independent text that may diverge, so it gets its own revision.
+    fn clone(&self) -> Self {
+        Self::from(self.rope.clone())
+    }
+}
+
+impl std::ops::Deref for TrackedRope {
+    type Target = Rope;
+    fn deref(&self) -> &Rope {
+        &self.rope
+    }
+}
+
+impl std::ops::DerefMut for TrackedRope {
+    fn deref_mut(&mut self) -> &mut Rope {
+        self.revision = next_rope_revision();
+        &mut self.rope
+    }
+}
+
+impl fmt::Display for TrackedRope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.rope, f)
+    }
+}
+
+impl PartialEq for TrackedRope {
+    fn eq(&self, other: &Self) -> bool {
+        self.rope == other.rope
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Buffer {
     #[allow(dead_code)]
     pub id: BufferId,
-    pub content: Rope,
+    pub content: TrackedRope,
 }
 
 impl Buffer {
     pub fn new(id: BufferId) -> Self {
         Self {
             id,
-            content: Rope::new(),
+            content: Rope::new().into(),
         }
     }
 
@@ -37,7 +106,7 @@ impl Buffer {
     pub fn from_text(id: BufferId, text: &str) -> Self {
         Self {
             id,
-            content: Rope::from_str(text),
+            content: Rope::from_str(text).into(),
         }
     }
 
@@ -57,7 +126,7 @@ impl Buffer {
         let text = read_file_to_string(path)?;
         Ok(Self {
             id,
-            content: Rope::from_str(&text),
+            content: Rope::from_str(&text).into(),
         })
     }
 

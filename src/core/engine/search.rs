@@ -1314,7 +1314,7 @@ impl Engine {
             if let Some(id) = buf_id {
                 if let Ok(content) = std::fs::read_to_string(modified_path) {
                     if let Some(state) = self.buffer_manager.get_mut(id) {
-                        state.buffer.content = ropey::Rope::from_str(&content);
+                        state.buffer.content = ropey::Rope::from_str(&content).into();
                         state.dirty = false;
                         state.reset_undo_history();
                     }

@@ -97,7 +97,7 @@ impl Engine {
         let findings_count = comments.len();
         let prefill = (self.review_findings_serializer)(&comments);
         if let Some(state) = self.buffer_manager.get_mut(buf_id) {
-            state.buffer.content = ropey::Rope::from_str(&prefill);
+            state.buffer.content = ropey::Rope::from_str(&prefill).into();
             state.syntax = crate::core::syntax::Syntax::new_from_path(Some("review.md"));
             state.review_verdict = Some(ReviewVerdictBinding {
                 card_id: card_id.clone(),
@@ -390,7 +390,7 @@ mod tests {
         engine.start_review_verdict(ReviewVerdict::RequestChanges);
 
         let body = "Looks mostly good.\n\n```rust\nfn f() {}\n```\n\nOne nit on line 12.\n";
-        engine.active_buffer_state_mut().buffer.content = ropey::Rope::from_str(body);
+        engine.active_buffer_state_mut().buffer.content = ropey::Rope::from_str(body).into();
 
         let recorder = RecordingToolClient::default();
         engine.set_board_client_for_test(recorder.clone());
@@ -435,7 +435,7 @@ mod tests {
         engine.start_review_verdict(ReviewVerdict::Approve);
 
         let body = "Detailed findings that took a while to write.\n";
-        engine.active_buffer_state_mut().buffer.content = ropey::Rope::from_str(body);
+        engine.active_buffer_state_mut().buffer.content = ropey::Rope::from_str(body).into();
         engine.active_buffer_state_mut().dirty = true;
 
         engine.set_board_client_for_test(MockToolClient(Err(ToolError::NonZeroExit {

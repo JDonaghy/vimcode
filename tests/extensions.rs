@@ -2927,7 +2927,7 @@ fn scratch_buffer_engine_creates_buffer() {
     // in the test engine. Instead test via direct engine manipulation.
     let buf_id = e.buffer_manager.create();
     if let Some(state) = e.buffer_manager.get_mut(buf_id) {
-        state.buffer.content = ropey::Rope::from_str("scratch content\n");
+        state.buffer.content = ropey::Rope::from_str("scratch content\n").into();
         state.scratch_name = Some("TestScratch".to_string());
         state.read_only = true;
     }
