@@ -3108,3 +3108,139 @@ steps:
     id: 'toast-a-dismiss-output-2193'
     key: enter
 
+
+  # ─────────────────────────────────────────────────────────────────────
+  # vimcode#2267 -- diff panes scroll in painted rows. A real pty drives
+  # `<C-d>` through real terminal byte sequences (the path a synthetic
+  # `TuiDriver` key bypasses). Fixture: a 30-line file (`ln00`..`ln29`), and
+  # a second file that inserts 40 lines (`ins00`..`ins39`) after `ln01`, so
+  # the pane showing the 30-line file paints 40 filler rows there once
+  # unchanged sections are shown. `:diffsplit` focuses the new (screen-left)
+  # pane, so `<C-w>l` moves to the 30-line file's pane before scrolling.
+  # One `<C-d>` from its top scrolls both panes by half a page of painted
+  # rows, which brings `ins30` into view in the other pane; counting source
+  # lines instead jumps past the whole filler block to `ln13`. `ins30` is
+  # off screen before the scroll, so a stale frame cannot satisfy the check.
+  # The fixtures are written from the integrated terminal (same technique as
+  # the 2193 section above).
+  # ─────────────────────────────────────────────────────────────────────
+  - type: key
+    id: 'diff-rows-settle-esc-2267'
+    key: 'esc'
+  - type: wait_idle
+    id: 'diff-rows-settle-2267'
+    ms: 300
+    timeout_ms: 4000
+  - type: key
+    id: 'diff-rows-open-terminal-2267-colon'
+    key: ':'
+  - type: type_text
+    id: 'diff-rows-open-terminal-2267'
+    text: "term"
+  - type: key
+    id: 'diff-rows-open-terminal-2267-enter'
+    key: 'enter'
+  - type: expect_within
+    id: 'diff-rows-terminal-ready-2267'
+    text: '[1]'
+    ms: 20000
+  - type: wait_idle
+    id: 'diff-rows-terminal-settle-2267'
+    ms: 500
+    timeout_ms: 5000
+  - type: type_text
+    id: 'diff-rows-write-fixtures-2267'
+    text: "seq -f 'ln%02g' 0 29 > /tmp/vc2267_left.txt && (seq -f 'ln%02g' 0 1; seq -f 'ins%02g' 0 39; seq -f 'ln%02g' 2 29) > /tmp/vc2267_right.txt && echo VC2267_FIXTURES_READY\r"
+  - type: expect_within
+    id: 'diff-rows-fixtures-ready-2267'
+    text: 'VC2267_FIXTURES_READY'
+    ms: 5000
+  - type: wait_idle
+    id: 'diff-rows-fixtures-settle-2267'
+    ms: 300
+    timeout_ms: 4000
+  - type: key
+    id: 'diff-rows-close-terminal-2267'
+    key: 'ctrl+t'
+  - type: expect_within
+    id: 'diff-rows-editor-back-2267'
+    text: 'alpha'
+    ms: 5000
+  - type: wait_idle
+    id: 'diff-rows-close-terminal-settle-2267'
+    ms: 300
+    timeout_ms: 4000
+  - type: key
+    id: 'diff-rows-open-left-2267-colon'
+    key: ':'
+  - type: type_text
+    id: 'diff-rows-open-left-2267'
+    text: "e /tmp/vc2267_left.txt"
+  - type: key
+    id: 'diff-rows-open-left-2267-enter'
+    key: 'enter'
+  - type: expect_within
+    id: 'diff-rows-left-open-2267'
+    text: 'ln15'
+    ms: 3000
+  - type: key
+    id: 'diff-rows-diffsplit-2267-colon'
+    key: ':'
+  - type: type_text
+    id: 'diff-rows-diffsplit-2267'
+    text: "diffsplit /tmp/vc2267_right.txt"
+  - type: key
+    id: 'diff-rows-diffsplit-2267-enter'
+    key: 'enter'
+  - type: expect_within
+    id: 'diff-rows-diff-open-2267'
+    text: 'ins11'
+    ms: 3000
+  - type: key
+    id: 'diff-rows-expand-2267-colon'
+    key: ':'
+  - type: type_text
+    id: 'diff-rows-expand-2267'
+    text: "DiffToggleContext"
+  - type: key
+    id: 'diff-rows-expand-2267-enter'
+    key: 'enter'
+  - type: wait_idle
+    id: 'diff-rows-expand-settle-2267'
+    ms: 300
+    timeout_ms: 4000
+  - type: key
+    id: 'diff-rows-focus-filler-pane-1-2267'
+    key: 'ctrl+w'
+  - type: key
+    id: 'diff-rows-focus-filler-pane-2-2267'
+    key: 'l'
+  - type: wait_idle
+    id: 'diff-rows-focus-settle-2267'
+    ms: 300
+    timeout_ms: 4000
+  - type: key
+    id: 'diff-rows-top-1-2267'
+    key: 'g'
+  - type: key
+    id: 'diff-rows-top-2-2267'
+    key: 'g'
+  - type: wait_idle
+    id: 'diff-rows-top-settle-2267'
+    ms: 300
+    timeout_ms: 4000
+  - type: expect_within
+    id: 'diff-rows-before-scroll-2267'
+    text: 'ln01'
+    ms: 3000
+  - type: key
+    id: 'diff-rows-ctrl-d-2267'
+    key: 'ctrl+d'
+  - type: wait_idle
+    id: 'diff-rows-ctrl-d-settle-2267'
+    ms: 300
+    timeout_ms: 4000
+  - type: expect_within
+    id: 'diff-rows-after-ctrl-d-shows-ins30-2267'
+    text: 'ins30'
+    ms: 3000

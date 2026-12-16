@@ -1422,6 +1422,196 @@ mod tests {
         );
     }
 
+    /// Diff pair whose right file inserts `block` lines after `ln001` and
+    /// rewrites every tenth line from `ln030` on. `hidden` keeps the default diff view (unchanged
+    /// sections folded, filler not painted); otherwise unchanged sections are
+    /// expanded so filler rows paint. Returns the harness and the (left,
+    /// right) window ids, with the left pane focused.
+    fn filler_harness(
+        name: &str,
+        block: usize,
+        hidden: bool,
+    ) -> (
+        Harness<impl AppLogic>,
+        crate::core::WindowId,
+        crate::core::WindowId,
+    ) {
+        let dir = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("left.txt");
+        let f2 = dir.join("right.txt");
+        let line = |i: usize| format!("ln{i:03}\n");
+        let left: String = (0..120).map(line).collect();
+        let ins: String = (0..block).map(|i| format!("ins{i:03}\n")).collect();
+        let right: String = (0..120)
+            .map(|i| match i {
+                2 => format!("{ins}{}", line(i)),
+                i if i >= 30 && i % 10 == 0 => format!("chg{i:03}\n"),
+                _ => line(i),
+            })
+            .collect();
+        std::fs::write(&f1, &left).unwrap();
+        std::fs::write(&f2, &right).unwrap();
+        let mut engine = Engine::new();
+        engine
+            .open_file_with_mode(&f1, crate::core::engine::OpenMode::Permanent)
+            .unwrap();
+        engine.execute_command(&format!("diffsplit {}", f2.display()));
+        if !hidden {
+            engine.diff_toggle_hide_unchanged();
+        }
+        assert_eq!(engine.diff_unchanged_hidden, hidden);
+        let (a, b) = engine.diff_window_pair.unwrap();
+        engine.active_tab_mut().active_window = a;
+        let mut h = harness(engine, 1400, 900);
+        // The idle tick copies each pane's painted row capacity into the
+        // engine, as the running app does before the first key.
+        h.driver.tick();
+        h.driver.render();
+        (h, a, b)
+    }
+
+    /// Painted row text of the pane, `None` for a blank (filler) row.
+    fn painted_row_tokens(
+        h: &Harness<impl AppLogic>,
+        window: crate::core::WindowId,
+    ) -> Vec<Option<String>> {
+        painted_rows(h, window)
+            .into_iter()
+            .map(|t| if t.is_empty() { None } else { Some(t) })
+            .collect()
+    }
+
+    /// `after` is `before` scrolled down by exactly `by` rows.
+    fn assert_rows_shifted(
+        before: &[Option<String>],
+        after: &[Option<String>],
+        by: usize,
+        ctx: &str,
+    ) {
+        let n = before.len().min(after.len()).saturating_sub(by);
+        assert!(n > 3, "{ctx}: too few painted rows to compare");
+        assert_eq!(
+            &after[..n],
+            &before[by..by + n],
+            "{ctx}: rows must shift by exactly {by}\nbefore: {before:?}\nafter: {after:?}"
+        );
+    }
+
+    fn assert_cursor_line_painted(
+        h: &Harness<impl AppLogic>,
+        window: crate::core::WindowId,
+        ctx: &str,
+    ) {
+        let text = {
+            let e = h.engine.borrow();
+            let w = &e.windows[&window];
+            let bs = e.buffer_manager.get(w.buffer_id).unwrap();
+            bs.buffer
+                .content
+                .line(w.view.cursor.line)
+                .to_string()
+                .trim()
+                .to_string()
+        };
+        let rows = painted_rows(h, window);
+        assert!(
+            rows.iter().any(|r| *r == text),
+            "{ctx}: cursor line {text} is not painted in the pane: {rows:?}"
+        );
+    }
+
+    /// A wheel notch scrolls both panes by exactly three painted rows through
+    /// a filler block taller than the viewport, so a view of nothing but
+    /// filler is reached, with shared lines always on one row.
+    #[test]
+    fn wheel_steps_painted_rows_through_diff_filler_via_gtk_driver() {
+        let (mut h, a, b) = filler_harness("vimcode_gtk_diff_wheel_rows", 100, false);
+        let mut before = (painted_row_tokens(&h, a), painted_row_tokens(&h, b));
+        let mut saw_filler_only_view = false;
+        for notch in 0..20 {
+            wheel_down_over(&mut h, a);
+            let after = (painted_row_tokens(&h, a), painted_row_tokens(&h, b));
+            assert_rows_shifted(&before.0, &after.0, 3, &format!("left notch {notch}"));
+            assert_rows_shifted(&before.1, &after.1, 3, &format!("right notch {notch}"));
+            for (l, r) in after.0.iter().zip(&after.1) {
+                if let (Some(l), Some(r)) = (l, r) {
+                    assert!(
+                        l == r || l.starts_with("ln") && r.starts_with("chg"),
+                        "notch {notch}: panes disagree on a row: {l} / {r}"
+                    );
+                }
+            }
+            saw_filler_only_view |= after.0.iter().all(Option::is_none);
+            before = after;
+        }
+        assert!(
+            saw_filler_only_view,
+            "the left pane never showed a view of only filler rows"
+        );
+    }
+
+    /// In the default (folded) diff view a wheel notch moves the pane by three
+    /// painted rows too.
+    #[test]
+    fn wheel_steps_painted_rows_in_the_folded_diff_view_via_gtk_driver() {
+        let (mut h, a, _b) = filler_harness("vimcode_gtk_diff_wheel_folded_rows", 25, true);
+        let mut before = painted_row_tokens(&h, a);
+        for notch in 0..6 {
+            wheel_down_over(&mut h, a);
+            let after = painted_row_tokens(&h, a);
+            assert_rows_shifted(&before, &after, 3, &format!("notch {notch}"));
+            before = after;
+        }
+    }
+
+    /// `j` and `k` across the filler block keep the cursor's line painted in
+    /// its pane, in both diff views and from either pane.
+    #[test]
+    fn j_across_diff_filler_keeps_cursor_line_painted_via_gtk_driver() {
+        for hidden in [false, true] {
+            for side in 0..2 {
+                let (mut h, a, b) = filler_harness("vimcode_gtk_diff_j_filler", 100, hidden);
+                let win = if side == 0 { a } else { b };
+                h.engine.borrow_mut().active_tab_mut().active_window = win;
+                h.driver.render();
+                h.driver.tick();
+                for key in ['j', 'k'] {
+                    for step in 0..110 {
+                        h.driver.type_char(key);
+                        assert_cursor_line_painted(
+                            &h,
+                            win,
+                            &format!("hidden={hidden} side={side} {key} step {step}"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// `<C-d>` / `<C-u>` from the filler side move the painted rows by half a
+    /// page and keep the cursor line painted.
+    #[test]
+    fn half_page_scroll_from_filler_side_moves_painted_rows_via_gtk_driver() {
+        for hidden in [false, true] {
+            let (mut h, a, _b) = filler_harness("vimcode_gtk_diff_ctrl_d", 3, hidden);
+            let half = h.engine.borrow().effective_scroll();
+            let start = painted_row_tokens(&h, a);
+            h.driver.ctrl_char('d');
+            let down = painted_row_tokens(&h, a);
+            assert_rows_shifted(&start, &down, half, &format!("hidden={hidden} <C-d>"));
+            assert_cursor_line_painted(&h, a, &format!("hidden={hidden} after <C-d>"));
+            h.driver.ctrl_char('u');
+            assert_eq!(
+                painted_row_tokens(&h, a),
+                start,
+                "hidden={hidden}: <C-u> must undo <C-d>"
+            );
+            assert_cursor_line_painted(&h, a, &format!("hidden={hidden} after <C-u>"));
+        }
+    }
+
     /// Scrolling the wheel **down** must move the viewport **down**.
     ///
     /// Drives the *real* GDK translator (`gdk_scroll_to_uievent`, re-exported
