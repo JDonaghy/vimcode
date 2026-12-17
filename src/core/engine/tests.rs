@@ -15531,6 +15531,65 @@ fn test_close_on_a_third_window_leaves_the_diff_pair_intact() {
     let _ = engine.buffer();
 }
 
+/// `:bdelete`/`:bwipeout` unlike `:close`/`:only`/`:q` never removes a
+/// window — the window stays, its buffer just gets swapped to another
+/// loaded buffer — so it must clear diff state the same way those do, via
+/// the same `diff_window_pair`/`diff_results`/`scroll_bind_pairs`/fold
+/// checks `assert_diff_state_cleared_and_one_pane_left` runs, minus the
+/// "exactly one window left" part (`:bdelete` never closes a window).
+fn assert_diff_state_cleared_after_buffer_delete(engine: &Engine) {
+    assert!(engine.diff_window_pair.is_none());
+    assert!(engine.diff_results.is_empty());
+    assert!(engine.diff_aligned.is_empty());
+    assert!(engine.scroll_bind_pairs.is_empty());
+    assert!(engine
+        .windows
+        .values()
+        .all(|w| w.view.aligned_top.is_none()));
+    assert!(engine.windows.values().all(|w| w.view.folds.is_empty()));
+}
+
+fn buffer_number(engine: &Engine, buf: BufferId) -> usize {
+    engine
+        .buffer_manager
+        .list()
+        .iter()
+        .position(|&id| id == buf)
+        .map(|i| i + 1)
+        .expect("buffer must be listed")
+}
+
+#[test]
+fn test_bdelete_on_a_diff_pane_clears_diff_state() {
+    let mut engine = engine_with_lone_diff_pair("vimcode_diff_bdelete");
+    let (a_win, _) = engine.diff_window_pair.unwrap();
+    let a_buf = engine.windows[&a_win].buffer_id;
+    engine.execute_command(&format!("bdelete {}", buffer_number(&engine, a_buf)));
+    assert_diff_state_cleared_after_buffer_delete(&engine);
+    // The window itself must survive, now showing some other loaded buffer.
+    assert!(engine.windows.contains_key(&a_win));
+}
+
+#[test]
+fn test_bwipeout_on_a_diff_pane_clears_diff_state() {
+    let mut engine = engine_with_lone_diff_pair("vimcode_diff_bwipeout");
+    let (_, b_win) = engine.diff_window_pair.unwrap();
+    let b_buf = engine.windows[&b_win].buffer_id;
+    engine.execute_command(&format!("bwipeout {}", buffer_number(&engine, b_buf)));
+    assert_diff_state_cleared_after_buffer_delete(&engine);
+    assert!(engine.windows.contains_key(&b_win));
+}
+
+#[test]
+fn test_bdelete_on_a_folded_diff_pane_opens_the_survivors_folds() {
+    let mut engine = engine_with_folded_diff_pair("vimcode_diff_bdelete_folds");
+    let (a_win, _) = engine.diff_window_pair.unwrap();
+    let a_buf = engine.windows[&a_win].buffer_id;
+    engine.execute_command(&format!("bdelete {}", buffer_number(&engine, a_buf)));
+    assert_diff_state_cleared_after_buffer_delete(&engine);
+    assert_survivor_shows_every_line(&engine);
+}
+
 #[test]
 fn test_diff_idle_ticks_do_not_scan_the_buffers() {
     let big = |changed: &str| {
