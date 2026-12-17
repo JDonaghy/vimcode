@@ -4,6 +4,83 @@ use super::*;
 /// `Engine::snapshot_marks_as_offsets` / `restore_marks_from_offsets`.
 type MarkOffsets = Vec<(char, usize)>;
 
+/// Consecutive `Same` lines a windowed re-diff (`Engine::diff_splice_window`)
+/// requires on each side of an edit before trusting that boundary: deep
+/// enough that `merge_short_same_runs`'s threshold (1) and quadraui's own
+/// 3-line hunk context can never reach past it.
+const DIFF_INCREMENTAL_CONTEXT: usize = 16;
+
+/// Lines searched outward for such a run before giving up on the windowed
+/// path and falling back to a full recompute — bounds the search itself to
+/// a constant independent of file size.
+const DIFF_INCREMENTAL_MAX_RADIUS: usize = 4096;
+
+/// Nearest line at or before `at` that starts a run of at least
+/// [`DIFF_INCREMENTAL_CONTEXT`] consecutive `Same` lines, searching no
+/// further than [`DIFF_INCREMENTAL_MAX_RADIUS`] lines back.
+fn diff_anchor_before(da: &[DiffLine], at: usize) -> Option<usize> {
+    if da.is_empty() {
+        return None;
+    }
+    let at = at.min(da.len() - 1);
+    let floor = at.saturating_sub(DIFF_INCREMENTAL_MAX_RADIUS);
+    let mut run = 0usize;
+    let mut line = at;
+    loop {
+        if da[line] == DiffLine::Same {
+            run += 1;
+            if run >= DIFF_INCREMENTAL_CONTEXT {
+                return Some(line);
+            }
+        } else {
+            run = 0;
+        }
+        if line == floor {
+            return None;
+        }
+        line -= 1;
+    }
+}
+
+/// Mirror of [`diff_anchor_before`], searching forward from `at`.
+fn diff_anchor_after(da: &[DiffLine], at: usize) -> Option<usize> {
+    if da.is_empty() {
+        return None;
+    }
+    let at = at.min(da.len() - 1);
+    let ceil = (at + DIFF_INCREMENTAL_MAX_RADIUS).min(da.len() - 1);
+    let mut run = 0usize;
+    let mut line = at;
+    loop {
+        if da[line] == DiffLine::Same {
+            run += 1;
+            if run >= DIFF_INCREMENTAL_CONTEXT {
+                return Some(line);
+            }
+        } else {
+            run = 0;
+        }
+        if line == ceil {
+            return None;
+        }
+        line += 1;
+    }
+}
+
+/// `source_line -> aligned row` index for `aligned` (`usize::MAX` where a
+/// line has no row), kept in sync with it by `Engine::diff_line_to_row`.
+fn diff_build_line_to_row(aligned: &[AlignedDiffEntry], len_lines: usize) -> Vec<usize> {
+    let mut rows = vec![usize::MAX; len_lines];
+    for (row, entry) in aligned.iter().enumerate() {
+        if let Some(line) = entry.source_line {
+            if line < rows.len() {
+                rows[line] = row;
+            }
+        }
+    }
+    rows
+}
+
 impl Engine {
     // =======================================================================
     // Buffer operations
@@ -2804,6 +2881,12 @@ impl Engine {
         merge_short_same_runs(&mut da, DiffLine::Removed);
         merge_short_same_runs(&mut db, DiffLine::Added);
 
+        self.diff_lines_recomputed
+            .set(self.diff_lines_recomputed.get() + a_lines.len() + b_lines.len());
+        self.diff_line_to_row
+            .insert(a_win, diff_build_line_to_row(&aligned_a, a_lines.len()));
+        self.diff_line_to_row
+            .insert(b_win, diff_build_line_to_row(&aligned_b, b_lines.len()));
         self.diff_aligned.insert(a_win, aligned_a);
         self.diff_aligned.insert(b_win, aligned_b);
         self.diff_aligned_rev += 1;
@@ -2842,9 +2925,11 @@ impl Engine {
 
     /// Recomputes the diff when the text of either diff pane changed since
     /// the last `compute_diff`. Costs O(1) when nothing changed, so it is
-    /// safe to call after every key, command and idle tick. Folds hiding
-    /// unchanged sections are rebuilt only when their layout changed, and
-    /// never close over a pane's cursor line.
+    /// safe to call after every key, command and idle tick. When exactly one
+    /// pane changed by a single line-count-stable edit, only a window around
+    /// it is re-diffed (`try_diff_incremental`); otherwise this falls back
+    /// to a full recompute. Folds hiding unchanged sections are rebuilt only
+    /// when their layout changed, and never close over a pane's cursor line.
     pub(crate) fn refresh_diff_if_pair_changed(&mut self) {
         let Some((a_win, b_win)) = self.diff_window_pair else {
             return;
@@ -2855,13 +2940,255 @@ impl Engine {
         let Some(signature) = self.diff_pane_signature(a_win, b_win) else {
             return;
         };
-        if self.diff_pane_snapshot == Some(signature) {
+        let Some(old_signature) = self.diff_pane_snapshot else {
+            return;
+        };
+        if old_signature == signature {
             return;
         }
-        self.compute_diff_inner(false);
+        if !self.try_diff_incremental(a_win, b_win, old_signature, signature) {
+            self.compute_diff_inner(false);
+        }
         if self.diff_unchanged_hidden {
             self.diff_refold_keeping_cursor_visible();
         }
+    }
+
+    /// Attempts the windowed recompute `refresh_diff_if_pair_changed`
+    /// documents: true when it succeeded and the caller need not fall back
+    /// to a full `compute_diff_inner`.
+    fn try_diff_incremental(
+        &mut self,
+        a_win: WindowId,
+        b_win: WindowId,
+        old: DiffPaneSignature,
+        new: DiffPaneSignature,
+    ) -> bool {
+        let (edited_win, edited_is_a) = match (old.0 != new.0, old.1 != new.1) {
+            (true, false) => (a_win, true),
+            (false, true) => (b_win, false),
+            // Both sides changed in the same tick, or neither did (the
+            // caller already checked the signature differs) — no single
+            // buffer's dirty range covers what moved.
+            _ => return false,
+        };
+        let Some(edited_bid) = self.windows.get(&edited_win).map(|w| w.buffer_id) else {
+            return false;
+        };
+        let Some(dirty) = self
+            .buffer_manager
+            .get_mut(edited_bid)
+            .map(|bs| bs.buffer.take_dirty())
+        else {
+            return false;
+        };
+        let Dirty::Lines(DirtyLines {
+            start,
+            end,
+            line_count_changed: false,
+        }) = dirty
+        else {
+            return false;
+        };
+        self.diff_splice_window(a_win, b_win, edited_is_a, start, end)
+    }
+
+    /// Re-diffs a window of `edited_win` around `[start, end]` against the
+    /// corresponding window of `other_win` (whose text is unchanged since
+    /// the last compute) and splices the result over the stale span,
+    /// leaving everything outside the window untouched.
+    ///
+    /// The window's boundary lines are each the deep end of a run of
+    /// [`DIFF_INCREMENTAL_CONTEXT`] consecutive `Same` lines in the *old*
+    /// per-line result (`diff_anchor_before`/`diff_anchor_after`) — lines
+    /// whose text is unchanged on both sides, by construction, since only
+    /// `[start, end]` changed. A run that deep inside two otherwise-matching
+    /// windows cannot be read any other way by a longest-common-subsequence
+    /// diff, so the re-diffed window reproduces the exact same boundary
+    /// classification the full diff would have, *and* this is still
+    /// verified afterwards (`boundary_ok` below) rather than assumed: if the
+    /// edit's effect reached past the anchors anyway (an adversarial or
+    /// unexpectedly repetitive file), this returns `false` and the caller
+    /// falls back to a correct, full recompute instead of trusting a bad
+    /// splice.
+    fn diff_splice_window(
+        &mut self,
+        a_win: WindowId,
+        b_win: WindowId,
+        edited_is_a: bool,
+        start: usize,
+        end: usize,
+    ) -> bool {
+        let (edited_win, other_win) = if edited_is_a {
+            (a_win, b_win)
+        } else {
+            (b_win, a_win)
+        };
+        let Some(edited_bid) = self.windows.get(&edited_win).map(|w| w.buffer_id) else {
+            return false;
+        };
+        let Some(other_bid) = self.windows.get(&other_win).map(|w| w.buffer_id) else {
+            return false;
+        };
+        let Some(edited_len) = self
+            .buffer_manager
+            .get(edited_bid)
+            .map(|bs| bs.buffer.len_lines())
+        else {
+            return false;
+        };
+        if end >= edited_len {
+            return false;
+        }
+        let Some(da) = self.diff_results.get(&edited_win) else {
+            return false;
+        };
+        if da.len() != edited_len {
+            return false;
+        }
+        let (Some(lo), Some(hi)) = (diff_anchor_before(da, start), diff_anchor_after(da, end))
+        else {
+            return false;
+        };
+        let Some(line_to_row) = self.diff_line_to_row.get(&edited_win) else {
+            return false;
+        };
+        if hi >= line_to_row.len() {
+            return false;
+        }
+        let (r_lo, r_hi) = (line_to_row[lo], line_to_row[hi]);
+        if r_lo == usize::MAX || r_hi == usize::MAX || r_lo > r_hi {
+            return false;
+        }
+        let Some(aligned_other) = self.diff_aligned.get(&other_win) else {
+            return false;
+        };
+        if r_hi >= aligned_other.len() {
+            return false;
+        }
+        let (Some(y_lo), Some(y_hi)) = (
+            aligned_other[r_lo].source_line,
+            aligned_other[r_hi].source_line,
+        ) else {
+            return false;
+        };
+        if y_lo > y_hi {
+            return false;
+        }
+        let Some(edited_text) = self.diff_window_text(edited_bid, lo, hi) else {
+            return false;
+        };
+        let Some(other_text) = self.diff_window_text(other_bid, y_lo, y_hi) else {
+            return false;
+        };
+
+        self.diff_lines_recomputed
+            .set(self.diff_lines_recomputed.get() + (hi - lo + 1) + (y_hi - y_lo + 1));
+        let hunks = quadraui::compute_hunks(&edited_text, &other_text);
+        let (mut sub_edited, mut sub_other, aligned_sub_edited, aligned_sub_other) =
+            diff_state_from_hunks(&hunks, hi - lo + 1, y_hi - y_lo + 1);
+        let (fill_edited, fill_other) = if edited_is_a {
+            (DiffLine::Removed, DiffLine::Added)
+        } else {
+            (DiffLine::Added, DiffLine::Removed)
+        };
+        merge_short_same_runs(&mut sub_edited, fill_edited);
+        merge_short_same_runs(&mut sub_other, fill_other);
+
+        let boundary_ok = aligned_sub_edited.len() == r_hi - r_lo + 1
+            && sub_edited.first() == Some(&DiffLine::Same)
+            && sub_edited.last() == Some(&DiffLine::Same)
+            && sub_other.first() == Some(&DiffLine::Same)
+            && sub_other.last() == Some(&DiffLine::Same)
+            && aligned_sub_edited.first().and_then(|e| e.source_line) == Some(0)
+            && aligned_sub_other.first().and_then(|e| e.source_line) == Some(0);
+        if !boundary_ok {
+            return false;
+        }
+
+        // Same length as the span they replace, so nothing outside
+        // [lo, hi] / [y_lo, y_hi] / [r_lo, r_hi] ever moves.
+        if let Some(full) = self.diff_results.get_mut(&edited_win) {
+            full[lo..=hi].copy_from_slice(&sub_edited);
+        }
+        if let Some(full) = self.diff_results.get_mut(&other_win) {
+            full[y_lo..=y_hi].copy_from_slice(&sub_other);
+        }
+        if let Some(full) = self.diff_aligned.get_mut(&edited_win) {
+            for (k, e) in aligned_sub_edited.iter().enumerate() {
+                full[r_lo + k] = AlignedDiffEntry {
+                    source_line: e.source_line.map(|l| l + lo),
+                };
+            }
+        }
+        if let Some(full) = self.diff_aligned.get_mut(&other_win) {
+            for (k, e) in aligned_sub_other.iter().enumerate() {
+                full[r_lo + k] = AlignedDiffEntry {
+                    source_line: e.source_line.map(|l| l + y_lo),
+                };
+            }
+        }
+        Self::diff_patch_line_to_row(
+            self.diff_line_to_row.get_mut(&edited_win),
+            lo,
+            hi,
+            r_lo,
+            &aligned_sub_edited,
+        );
+        Self::diff_patch_line_to_row(
+            self.diff_line_to_row.get_mut(&other_win),
+            y_lo,
+            y_hi,
+            r_lo,
+            &aligned_sub_other,
+        );
+
+        self.diff_aligned_rev += 1;
+        self.diff_pane_snapshot = self.diff_pane_signature(a_win, b_win);
+        true
+    }
+
+    /// Rewrites `rows[window_start..=window_end]` from `aligned`'s local
+    /// `source_line`s (offset by `row_base`), clearing a line the new
+    /// window has no row for.
+    fn diff_patch_line_to_row(
+        rows: Option<&mut Vec<usize>>,
+        window_start: usize,
+        window_end: usize,
+        row_base: usize,
+        aligned: &[AlignedDiffEntry],
+    ) {
+        let Some(rows) = rows else { return };
+        for line in window_start..=window_end {
+            if line < rows.len() {
+                rows[line] = usize::MAX;
+            }
+        }
+        for (k, e) in aligned.iter().enumerate() {
+            if let Some(local) = e.source_line {
+                let line = window_start + local;
+                if line < rows.len() {
+                    rows[line] = row_base + k;
+                }
+            }
+        }
+    }
+
+    /// Text of lines `[lo, hi]` (inclusive) of buffer `bid`, in the same
+    /// newline-joined form `compute_diff_inner` builds for the whole file —
+    /// see its doc comment for why exactly one trailing `\n` is stripped.
+    /// Seeks directly by char index (`O(log n)`), so this costs the window's
+    /// own size, not its position in the file.
+    fn diff_window_text(&self, bid: BufferId, lo: usize, hi: usize) -> Option<String> {
+        let bs = self.buffer_manager.get(bid)?;
+        if hi >= bs.buffer.len_lines() {
+            return None;
+        }
+        let content = &bs.buffer.content;
+        let start_char = content.line_to_char(lo);
+        let end_char = content.line_to_char(hi + 1);
+        let text = content.slice(start_char..end_char).to_string();
+        Some(text.strip_suffix('\n').map(str::to_string).unwrap_or(text))
     }
 
     /// Jump both diff windows to the first changed line, or reset to top if

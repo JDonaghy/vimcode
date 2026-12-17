@@ -87,11 +87,37 @@ impl PartialEq for TrackedRope {
     }
 }
 
+/// Line range (inclusive, current buffer-line numbering) a single
+/// `Buffer::insert`/`delete_range` call touched, and whether it changed the
+/// buffer's line count. Produced by [`Buffer::take_dirty`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirtyLines {
+    pub start: usize,
+    pub end: usize,
+    pub line_count_changed: bool,
+}
+
+/// What changed in a buffer since the last [`Buffer::take_dirty`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Dirty {
+    /// No edit (via `insert`/`delete_range`) since the last `take_dirty`.
+    #[default]
+    Clean,
+    /// Exactly one edit, touching this line range.
+    Lines(DirtyLines),
+    /// More than one edit landed since the last `take_dirty`, so no single
+    /// line range describes what changed. A caller that wants to work
+    /// incrementally must treat this the same as "don't know" and fall back
+    /// to a full recompute.
+    Unknown,
+}
+
 #[derive(Debug, Clone)]
 pub struct Buffer {
     #[allow(dead_code)]
     pub id: BufferId,
     pub content: TrackedRope,
+    dirty: Dirty,
 }
 
 impl Buffer {
@@ -99,6 +125,7 @@ impl Buffer {
         Self {
             id,
             content: Rope::new().into(),
+            dirty: Dirty::Clean,
         }
     }
 
@@ -107,6 +134,7 @@ impl Buffer {
         Self {
             id,
             content: Rope::from_str(text).into(),
+            dirty: Dirty::Clean,
         }
     }
 
@@ -127,6 +155,7 @@ impl Buffer {
         Ok(Self {
             id,
             content: Rope::from_str(&text).into(),
+            dirty: Dirty::Clean,
         })
     }
 
@@ -137,14 +166,47 @@ impl Buffer {
 
     pub fn insert(&mut self, char_idx: usize, text: &str) {
         if char_idx <= self.content.len_chars() {
+            let old_lines = self.content.len_lines();
+            let start_line = self.content.char_to_line(char_idx);
             self.content.insert(char_idx, text);
+            let new_lines = self.content.len_lines();
+            let inserted_chars = text.chars().count();
+            let end_line = self
+                .content
+                .char_to_line((char_idx + inserted_chars).min(self.content.len_chars()));
+            self.mark_dirty(start_line, end_line.max(start_line), new_lines != old_lines);
         }
     }
 
     pub fn delete_range(&mut self, start_idx: usize, end_idx: usize) {
         if start_idx < end_idx && end_idx <= self.content.len_chars() {
+            let old_lines = self.content.len_lines();
+            let start_line = self.content.char_to_line(start_idx);
             self.content.remove(start_idx..end_idx);
+            let new_lines = self.content.len_lines();
+            self.mark_dirty(start_line, start_line, new_lines != old_lines);
         }
+    }
+
+    /// Records that `insert`/`delete_range` touched `[start, end]`
+    /// (inclusive, current line numbering). A second edit before the dirty
+    /// range is consumed collapses it to [`Dirty::Unknown`] rather than
+    /// trying to merge two ranges.
+    fn mark_dirty(&mut self, start: usize, end: usize, line_count_changed: bool) {
+        self.dirty = match self.dirty {
+            Dirty::Clean => Dirty::Lines(DirtyLines {
+                start,
+                end,
+                line_count_changed,
+            }),
+            Dirty::Lines(_) | Dirty::Unknown => Dirty::Unknown,
+        };
+    }
+
+    /// Consumes and returns what changed since the last call, resetting back
+    /// to [`Dirty::Clean`].
+    pub fn take_dirty(&mut self) -> Dirty {
+        std::mem::take(&mut self.dirty)
     }
 
     #[allow(dead_code)]
