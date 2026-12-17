@@ -3584,7 +3584,11 @@ impl Engine {
 
         // New tree format takes priority if present.
         if let Some(ref tree_layout) = ws_session.group_layout {
-            self.restore_session_from_tree(tree_layout, &ws_session.active_file);
+            self.restore_session_from_tree(
+                tree_layout,
+                &ws_session.active_file,
+                ws_session.active_group,
+            );
             self.explorer_reveal_active_file();
             return;
         }
@@ -3727,17 +3731,22 @@ impl Engine {
     }
 
     /// Restore session from the recursive tree format.
-    // TODO(#2286): focus the saved `active_group` by index instead of by
-    // searching every group for a tab matching `active_file`.
+    ///
+    /// `active_group` is the saved index (in leaf order) of the group that
+    /// was focused when the session was written.
     pub(crate) fn restore_session_from_tree(
         &mut self,
         tree_layout: &SessionGroupLayout,
         active_file: &Option<PathBuf>,
+        active_group: usize,
     ) {
         let initial_id = self.active_buffer_id();
         let initial_group = self.active_group;
 
         // Reconstruct the full group layout tree, creating groups/windows/buffers.
+        // Each leaf's own saved `active_tab` is applied here, so every
+        // group — not just the focused one — restores on the tab that was
+        // active in it, not tab 0.
         let new_layout = self.restore_session_group_layout(tree_layout);
 
         // Remove the initial scratch group and its buffer.
@@ -3747,28 +3756,35 @@ impl Engine {
         // Install the new layout.
         self.group_layout = new_layout;
         let ids = self.group_layout.group_ids();
-        self.active_group = ids.first().copied().unwrap_or(GroupId(0));
+        // Focus the group that was saved as active, by its leaf-order
+        // index -- not by which group happens to list `active_file` first.
+        // A file open in two groups must not always hand focus to whichever
+        // one comes first in the tree.
+        self.active_group = ids
+            .get(active_group)
+            .copied()
+            .unwrap_or_else(|| ids.first().copied().unwrap_or(GroupId(0)));
 
-        // Focus the group+tab containing the previously-active file.
+        // Session files written before each leaf tracked its own
+        // `active_tab` default every group's active tab to its first tab.
+        // Use the previously-active file to correct the *focused* group's
+        // active tab in that case; it's a no-op for a session that already
+        // has an accurate per-leaf `active_tab`, since that tab is exactly
+        // the one holding `active_file`.
         if let Some(ref ap) = active_file {
             if let Ok(canonical_ap) = ap.canonicalize() {
-                'outer: for &gid in &ids {
-                    if let Some(group) = self.editor_groups.get(&gid) {
-                        for (ti, tab) in group.tabs.iter().enumerate() {
-                            let matches = self
-                                .windows
-                                .get(&tab.active_window)
-                                .and_then(|w| self.buffer_manager.get(w.buffer_id))
-                                .and_then(|s| s.file_path.as_ref())
-                                .and_then(|p| p.canonicalize().ok())
-                                .is_some_and(|p| p == canonical_ap);
-                            if matches {
-                                self.active_group = gid;
-                                if let Some(g) = self.editor_groups.get_mut(&gid) {
-                                    g.active_tab = ti;
-                                }
-                                break 'outer;
-                            }
+                if let Some(group) = self.editor_groups.get(&self.active_group) {
+                    let tab_idx = group.tabs.iter().position(|tab| {
+                        self.windows
+                            .get(&tab.active_window)
+                            .and_then(|w| self.buffer_manager.get(w.buffer_id))
+                            .and_then(|s| s.file_path.as_ref())
+                            .and_then(|p| p.canonicalize().ok())
+                            .is_some_and(|p| p == canonical_ap)
+                    });
+                    if let Some(idx) = tab_idx {
+                        if let Some(group) = self.editor_groups.get_mut(&self.active_group) {
+                            group.active_tab = idx;
                         }
                     }
                 }
