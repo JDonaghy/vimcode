@@ -15445,6 +15445,74 @@ fn test_only_on_a_diff_pane_clears_diff_state() {
     assert_diff_state_cleared_and_one_pane_left(&mut engine);
 }
 
+/// Two 60-line files differing at lines 5 and 50, so the hide-unchanged view
+/// folds the stretches between and after the hunks.
+fn engine_with_folded_diff_pair(tag: &str) -> Engine {
+    let dir = test_temp_path(tag);
+    std::fs::create_dir_all(&dir).unwrap();
+    let f1 = dir.join("left.txt");
+    let f2 = dir.join("right.txt");
+    let text = |side: &str| -> String {
+        (1..=60)
+            .map(|i| match i {
+                5 | 50 => format!("{side} changed {i}\n"),
+                _ => format!("line {i}\n"),
+            })
+            .collect()
+    };
+    std::fs::write(&f1, text("left")).unwrap();
+    std::fs::write(&f2, text("right")).unwrap();
+    let mut engine = Engine::new();
+    engine
+        .open_file_with_mode(&f1, OpenMode::Permanent)
+        .unwrap();
+    engine.execute_command(&format!("diffsplit {}", f2.display()));
+    assert!(engine.diff_unchanged_hidden);
+    let (a, b) = engine.diff_window_pair.unwrap();
+    for id in [a, b] {
+        assert!(
+            !engine.windows[&id].view.folds.is_empty(),
+            "precondition: the diff folds unchanged lines"
+        );
+        assert!(engine.windows[&id].view.is_line_hidden(20));
+    }
+    engine
+}
+
+fn assert_survivor_shows_every_line(engine: &Engine) {
+    assert!(!engine.diff_unchanged_hidden);
+    let w = &engine.windows[&engine.active_window_id()];
+    assert!(w.view.folds.is_empty(), "the survivor keeps no folds");
+    assert!((0..60).all(|l| !w.view.is_line_hidden(l)));
+}
+
+#[test]
+fn test_only_on_a_folded_diff_pane_opens_the_survivors_folds() {
+    let mut engine = engine_with_folded_diff_pair("vimcode_diff_only_folds");
+    engine.execute_command("only");
+    assert_diff_state_cleared_and_one_pane_left(&mut engine);
+    assert_survivor_shows_every_line(&engine);
+}
+
+#[test]
+fn test_only_on_a_third_window_drops_both_folded_diff_panes() {
+    let mut engine = engine_with_folded_diff_pair("vimcode_diff_only_folds_third");
+    engine.execute_command("split");
+    engine.execute_command("only");
+    assert_diff_state_cleared_and_one_pane_left(&mut engine);
+    assert_survivor_shows_every_line(&engine);
+}
+
+#[test]
+fn test_close_and_q_on_a_folded_diff_pane_open_the_survivors_folds() {
+    for cmd in ["close", "q"] {
+        let mut engine = engine_with_folded_diff_pair("vimcode_diff_close_folds");
+        engine.execute_command(cmd);
+        assert_diff_state_cleared_and_one_pane_left(&mut engine);
+        assert_survivor_shows_every_line(&engine);
+    }
+}
+
 #[test]
 fn test_diffoff_after_closing_a_diff_pane_does_not_panic() {
     let mut engine = engine_with_lone_diff_pair("vimcode_diff_off_after_close");
