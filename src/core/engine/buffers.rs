@@ -4176,12 +4176,18 @@ impl Engine {
         session_layout: &SessionGroupLayout,
     ) -> GroupLayout {
         match session_layout {
-            // TODO(#2286): apply the leaf's own saved `active_tab` here
-            // instead of always restoring on tab 0.
-            SessionGroupLayout::Leaf { files, .. } => {
+            SessionGroupLayout::Leaf { files, active_tab } => {
                 let gid = self.new_group_id();
                 // Create the group with the first file (or a scratch tab if no files).
-                let valid: Vec<&PathBuf> = files.iter().filter(|p| p.exists()).collect();
+                // Keep each surviving file's original index so a saved
+                // `active_tab` (an index into the unfiltered `files` list)
+                // still lands on the right tab when an earlier file no
+                // longer exists.
+                let valid: Vec<(usize, &PathBuf)> = files
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| p.exists())
+                    .collect();
                 if valid.is_empty() {
                     // Empty group: create a fresh scratch buffer (don't rely on active_group chain).
                     let wid = self.new_window_id();
@@ -4194,7 +4200,8 @@ impl Engine {
                 } else {
                     // Open files in this group's tabs.
                     let mut first = true;
-                    for path in &valid {
+                    let mut restored_active_tab = 0usize;
+                    for (new_idx, (orig_idx, path)) in valid.iter().enumerate() {
                         let wid = self.new_window_id();
                         let buf_id = self
                             .buffer_manager
@@ -4212,6 +4219,12 @@ impl Engine {
                         } else if let Some(group) = self.editor_groups.get_mut(&gid) {
                             group.tabs.push(tab);
                         }
+                        if *orig_idx == *active_tab {
+                            restored_active_tab = new_idx;
+                        }
+                    }
+                    if let Some(group) = self.editor_groups.get_mut(&gid) {
+                        group.active_tab = restored_active_tab.min(group.tabs.len() - 1);
                     }
                 }
                 GroupLayout::Leaf(gid)
