@@ -1400,6 +1400,61 @@ mod tests {
             );
         }
 
+        /// `:bdelete` on one pane of a lone diff pair — unlike `:close`, it
+        /// never removes the window, it swaps that window's buffer to the
+        /// other loaded one — must clear diff state the same way `:close`
+        /// does, so no diff highlight survives in either pane.
+        #[test]
+        fn bdelete_on_a_diff_pane_leaves_no_diff_highlight_via_shell_app() {
+            let dir = std::env::temp_dir()
+                .join(format!("vimcode_tui_diff_bdelete_{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let f1 = dir.join("left.txt");
+            let f2 = dir.join("right.txt");
+            std::fs::write(&f1, "one\ntwo\nLEFTMARK\nfour\n").unwrap();
+            std::fs::write(&f2, "one\ntwo\nRIGHTMARK\nfour\n").unwrap();
+            let mut engine = plain_engine();
+            engine
+                .open_file_with_mode(&f1, crate::core::engine::OpenMode::Permanent)
+                .unwrap();
+            engine.execute_command(&format!("diffsplit {}", f2.display()));
+            let theme = crate::render::Theme::from_name(&engine.settings.colorscheme);
+            let diff_bgs = [
+                quadraui::tui::ratatui_color(theme.diff_added_bg),
+                quadraui::tui::ratatui_color(theme.diff_removed_bg),
+            ];
+            let mut h = harness_no_sidebar(engine);
+            let driver = &mut h.driver;
+            assert!(
+                driver.screen_contains("LEFTMARK") && driver.screen_contains("RIGHTMARK"),
+                "precondition: both panes paint; screen:\n{}",
+                driver.screen()
+            );
+            // `:diffsplit` leaves the right (new) pane active; `:bdelete`
+            // with no argument targets it.
+            for c in ":bdelete".chars() {
+                driver.type_char(c);
+            }
+            driver.press_named(quadraui::NamedKey::Enter);
+            let screen = driver.screen();
+            assert!(
+                !screen.contains("RIGHTMARK"),
+                "the deleted buffer's text must not survive; screen:\n{screen}"
+            );
+            assert!(
+                screen.contains("LEFTMARK"),
+                "the window must now show the other loaded buffer; screen:\n{screen}"
+            );
+            let highlighted = (0..24u16)
+                .flat_map(|y| driver.styled_row(y))
+                .filter(|(_, st)| diff_bgs.contains(&st.bg))
+                .count();
+            assert_eq!(
+                highlighted, 0,
+                "no diff highlight may remain; screen:\n{screen}"
+            );
+        }
+
         /// `:only` on a fold-bearing diff pane leaves the survivor painting the
         /// lines the diff had folded away.
         #[test]
