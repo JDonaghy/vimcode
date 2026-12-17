@@ -6771,6 +6771,18 @@ impl Engine {
         }
     }
 
+    /// Record the settings file's current mtime as already seen, without
+    /// loading it, so later `check_settings_reload` polls only reload on a
+    /// real change. Tests built on `new_for_test` call this to keep the
+    /// host's own `settings.json` from replacing their fixture settings on
+    /// the first tick.
+    #[cfg(test)]
+    pub(crate) fn ignore_current_settings_file(&mut self) {
+        self.settings_mtime = std::fs::metadata(Settings::settings_file_path())
+            .ok()
+            .and_then(|m| m.modified().ok());
+    }
+
     /// Register the built-in accelerators that ship with vimcode. Called
     /// once from `Engine::new()`. New accelerators added in B.4+ go here.
     /// Public so integration tests can re-run after resetting settings.
