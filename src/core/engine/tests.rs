@@ -37590,8 +37590,8 @@ fn test_diff_wheel_keeps_cursor_row_in_viewport_across_wrapped_lines() {
 }
 
 /// Scroll and jump commands on wrapped diff lines leave the cursor's own
-/// screen row inside the viewport, with every scrolloff, in both views and
-/// from either pane.
+/// screen row inside the viewport, with every scrolloff and in both views.
+/// Either pane is active in turn; only the active pane's cursor is checked.
 #[test]
 fn test_diff_scroll_commands_keep_cursor_row_in_viewport_across_wrapped_lines() {
     enum K {
@@ -37697,6 +37697,63 @@ fn diff_folded_engine(tag: &str, hidden: bool, viewport: usize) -> (Engine, Wind
     (engine, a, b)
 }
 
+/// `<C-d>`/`<C-u>` landing on a wrapped line taller than a short diff viewport
+/// leave the cursor on a painted row, whichever column it carries in.
+#[test]
+fn test_diff_half_page_scroll_onto_a_tall_wrapped_line_keeps_cursor_painted() {
+    for hidden in [false, true] {
+        for startofline in [false, true] {
+            for vp in 2usize..=7 {
+                for tall in [70usize, 130] {
+                    for keys in ["$", "25l"] {
+                        let x = |n: usize| "x".repeat(n);
+                        let body = |side: &str| -> String {
+                            (0..40)
+                                .map(|i| match i {
+                                    3 | 4 | 5 | 9 | 14 | 20 | 21 => format!("{side}{}\n", x(tall)),
+                                    _ => format!("s{i}\n"),
+                                })
+                                .collect()
+                        };
+                        let mut engine =
+                            diff_pair_engine("vimcode_diff_halfpage_tall", &body("L"), &body("R"));
+                        engine.settings.wrap = true;
+                        engine.settings.startofline = startofline;
+                        if !hidden {
+                            engine.diff_toggle_hide_unchanged();
+                        }
+                        let (a, b) = engine.diff_window_pair.unwrap();
+                        for id in [a, b] {
+                            let w = engine.windows.get_mut(&id).unwrap();
+                            w.view.viewport_lines = vp;
+                            w.view.viewport_cols = 20;
+                            w.view.scroll_top = 0;
+                            w.view.cursor.line = 0;
+                            engine.paint_viewport_cols.borrow_mut().insert(id, 20);
+                        }
+                        engine.sync_scroll_binds();
+                        engine.active_tab_mut().active_window = a;
+                        for c in keys.chars() {
+                            press_char(&mut engine, c);
+                        }
+                        for (n, ctrl) in ['d', 'd', 'd', 'u', 'd', 'u', 'u', 'd', 'd', 'u']
+                            .into_iter()
+                            .enumerate()
+                        {
+                            press_ctrl(&mut engine, ctrl);
+                            if let Some(why) = diff_cursor_row_violation(&engine, a) {
+                                panic!(
+                                    "hidden={hidden} sol={startofline} vp={vp} tall={tall} keys={keys} press #{n} <C-{ctrl}>: {why}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// `G`, `<C-u>`, `<C-u>`, `<C-b>` in a 4-row folded diff viewport with
 /// `scrolloff=5` leaves the cursor on a painted row.
 #[test]
@@ -37751,8 +37808,9 @@ fn diff_filler_tail_engine(
 
 /// Scroll and jump keys in random order leave the cursor on a painted row
 /// for each scrolloff and viewport height of 1 to 10 rows, in the folded and
-/// expanded views and from either pane, for plain, wrapped and filler-tailed
-/// diffs.
+/// expanded views, for plain, wrapped and filler-tailed diffs. Either pane is
+/// active in turn; only the active pane's cursor is checked, not the
+/// partner's.
 #[test]
 fn test_diff_cursor_stays_painted_over_random_scroll_key_sequences() {
     #[derive(Clone, Copy)]

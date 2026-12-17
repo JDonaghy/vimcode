@@ -13952,7 +13952,7 @@ mod tests {
         /// Diff pair of 60 lines with changed, deleted and inserted lines at
         /// several places, folded to the hunks when `hidden`, on a terminal
         /// `height` rows tall (a short one gives a short pane). With `wrap`,
-        /// lines 12 and 40 are long enough to wrap into several rows on one
+        /// lines 12 and 41 are long enough to wrap into several rows on one
         /// side. Left pane focused.
         fn folded_scroll_fixture(
             name: &str,
@@ -14020,8 +14020,9 @@ mod tests {
         /// After each scroll or jump key, in the order `G`, `<C-u>`, `<C-u>`,
         /// `<C-b>` and then in seeded random orders, the cursor's line is
         /// painted in the pane (its text is among the pane's rows) at every
-        /// scrolloff, in both views, with and without wrapping, from either
-        /// pane, on short terminals.
+        /// scrolloff, in both views, with and without wrapping, on short
+        /// terminals. Either pane is focused in turn; only the focused
+        /// pane's cursor is checked, not the partner's.
         #[test]
         fn scroll_keys_keep_the_cursor_line_painted_in_a_short_folded_diff_pane() {
             enum K {
@@ -14109,8 +14110,22 @@ mod tests {
                                             .trim_end()
                                             .to_string()
                                     };
+                                    // A blank cursor line is indistinguishable from a
+                                    // filler row; `assert_cursor_row_painted` covers it.
+                                    if text.is_empty() {
+                                        continue;
+                                    }
+                                    let ends_row_text = |r: &String| {
+                                        r.trim_end().strip_suffix(text.as_str()).is_some_and(
+                                            |head| {
+                                                head.chars()
+                                                    .next_back()
+                                                    .is_none_or(char::is_whitespace)
+                                            },
+                                        )
+                                    };
                                     assert!(
-                                        pane_rows(&h, win).iter().any(|r| r.contains(&text)),
+                                        pane_rows(&h, win).iter().any(ends_row_text),
                                         "{ctx}: the cursor line {text:?} is not painted in the pane"
                                     );
                                 }

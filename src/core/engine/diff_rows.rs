@@ -163,9 +163,9 @@ impl Engine {
     fn diff_top_limit(&self, window_id: WindowId, rows: &[usize]) -> usize {
         let max_top = self.diff_max_top_position(window_id, rows);
         match self.diff_cursor_focus(window_id, rows) {
-            Some((first, last)) => {
+            Some((_, last)) => {
                 let reach = (last + 1).saturating_sub(self.diff_viewport_rows(window_id));
-                max_top.max(reach.min(first))
+                max_top.max(reach)
             }
             None => max_top,
         }
@@ -753,8 +753,6 @@ impl Engine {
         };
         self.diff_set_top_position(wid, &rows, new_top);
         self.land_vertical_scroll_cursor(line);
-        let vp = self.diff_viewport_rows(wid);
-        self.diff_clamp_cursor_to_rows(wid, &rows, new_top, new_top + vp - 1);
         true
     }
 
