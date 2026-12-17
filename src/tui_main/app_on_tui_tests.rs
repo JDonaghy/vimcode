@@ -9531,6 +9531,42 @@ mod tests {
     mod terminal {
         use super::*;
 
+        /// Open a terminal pane backed by `cat` — a command that blocks
+        /// reading its stdin and writes nothing unless real PTY input is
+        /// sent to it, which no caller of this helper does — instead of
+        /// [`crate::core::Engine::terminal_new_tab`]'s real login shell.
+        ///
+        /// A real shell's own startup output (banner, prompt, any
+        /// `shell-init` warning) lands on the session's PTY-reader thread
+        /// asynchronously and is drained on the next `poll_terminal`/tick,
+        /// racing whatever a test feeds synthetically via
+        /// `TerminalSession::feed_for_bench` — on a 10-row view, a noisy
+        /// shell can push the test's own fixture lines off screen before an
+        /// assertion runs. `cat` has no startup output at all, so a test
+        /// built on this helper's scrollback comes only from what it feeds.
+        fn open_quiet_terminal_tab(engine: &mut crate::core::Engine, cols: u16, rows: u16) {
+            let session = quadraui::terminal_engine::TerminalSession::spawn(
+                cols,
+                rows,
+                "cat",
+                &engine.cwd.clone(),
+                engine.settings.terminal_scrollback_lines,
+            )
+            .expect("spawning `cat` as a quiet terminal stand-in must succeed");
+            engine
+                .terminal_panes
+                .push(crate::core::engine::TerminalSlot {
+                    session,
+                    install_ctx: None,
+                    acp_auth_pending: false,
+                    install_finalized: false,
+                    ext_terminal: None,
+                });
+            engine.terminal_active = engine.terminal_panes.len() - 1;
+            engine.terminal_open = true;
+            engine.terminal_has_focus = true;
+        }
+
         /// Pins down **which literal strings the `:term` ex-command
         /// actually paints into the terminal panel's chrome**, so a
         /// real-ConPTY test on a Windows host can wait on a needle that is
@@ -9801,7 +9837,16 @@ mod tests {
             // can produce it, and numbered so "newest" is unambiguous.
             let newest = "ZQXWSCROLL59";
             let mut engine = plain_engine();
-            engine.terminal_new_tab(80, 10);
+            // A quiet stand-in, not `engine.terminal_new_tab` (which spawns
+            // the user's real login shell): the shell's own startup output
+            // (banner, prompt, any `shell-init` warning) arrives
+            // asynchronously on the session's PTY-reader thread and is
+            // drained by the next `poll_terminal`, racing the synthetic
+            // `feed_for_bench` scrollback below and able to push it off the
+            // 10-row view before the assertion runs — reproduced on CI's
+            // macOS runner, where the shell prints a `getcwd` warning plus
+            // its zsh/bash banner before this test's own feed is visible.
+            open_quiet_terminal_tab(&mut engine, 80, 10);
             let mut h = harness_no_sidebar(engine);
 
             // Synthetic scrollback, fed straight into the pane's parser so
