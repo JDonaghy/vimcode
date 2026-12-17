@@ -4127,26 +4127,30 @@ impl Engine {
     pub(crate) fn build_session_group_layout(&self, layout: &GroupLayout) -> SessionGroupLayout {
         match layout {
             GroupLayout::Leaf(gid) => {
-                let files = self
+                let (files, active_tab) = self
                     .editor_groups
                     .get(gid)
                     .map(|group| {
                         let mut files: Vec<PathBuf> = Vec::new();
-                        for tab in &group.tabs {
+                        let mut active_tab = 0usize;
+                        for (ti, tab) in group.tabs.iter().enumerate() {
                             if let Some(window) = self.windows.get(&tab.active_window) {
                                 if let Some(bs) = self.buffer_manager.get(window.buffer_id) {
                                     if let Some(ref fp) = bs.file_path {
                                         if !files.contains(fp) {
                                             files.push(fp.clone());
                                         }
+                                        if ti == group.active_tab {
+                                            active_tab = files.len().saturating_sub(1);
+                                        }
                                     }
                                 }
                             }
                         }
-                        files
+                        (files, active_tab)
                     })
                     .unwrap_or_default();
-                SessionGroupLayout::Leaf { files }
+                SessionGroupLayout::Leaf { files, active_tab }
             }
             GroupLayout::Split {
                 direction,
@@ -4172,7 +4176,9 @@ impl Engine {
         session_layout: &SessionGroupLayout,
     ) -> GroupLayout {
         match session_layout {
-            SessionGroupLayout::Leaf { files } => {
+            // TODO(#2286): apply the leaf's own saved `active_tab` here
+            // instead of always restoring on tab 0.
+            SessionGroupLayout::Leaf { files, .. } => {
                 let gid = self.new_group_id();
                 // Create the group with the first file (or a scratch tab if no files).
                 let valid: Vec<&PathBuf> = files.iter().filter(|p| p.exists()).collect();

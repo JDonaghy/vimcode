@@ -3112,6 +3112,132 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Restoring a two-group session where each group's own saved active
+    /// tab is not that group's first tab must repaint both groups on
+    /// their own saved tab, and must give keyboard focus to the saved
+    /// `active_group` -- not to whichever group happens to list the saved
+    /// `active_file` first.
+    #[test]
+    fn restoring_a_two_group_session_shows_each_groups_own_active_tab_via_gtk_driver() {
+        use crate::core::session::{SessionGroupLayout, SessionState};
+
+        let dir = std::env::temp_dir().join(format!(
+            "vimcode_test_2286_gtk_group_active_tab_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("zqxwA2286.txt");
+        let b = dir.join("zqxwB2286.txt");
+        let c = dir.join("zqxwC2286.txt");
+        let d = dir.join("zqxwD2286.txt");
+        let e = dir.join("zqxwE2286.txt");
+        for (p, body) in [
+            (&a, "AAAATEXT"),
+            (&b, "BBBBTEXT"),
+            (&c, "CCCCTEXT"),
+            (&d, "DDDDTEXT"),
+            (&e, "EEEETEXT"),
+        ] {
+            std::fs::write(p, body).unwrap();
+        }
+
+        let workspace_dir = dir.join("ws");
+        std::fs::create_dir_all(&workspace_dir).unwrap();
+        let mut ws_session = SessionState::default();
+        // Group 0 (not focused): a, b, c -- its own saved active tab is c.
+        // Group 1 (focused): d, e -- its own saved active tab is e.
+        ws_session.group_layout = Some(SessionGroupLayout::Split {
+            direction: 0,
+            ratio: 0.5,
+            first: Box::new(SessionGroupLayout::Leaf {
+                files: vec![a.clone(), b.clone(), c.clone()],
+                active_tab: 2,
+            }),
+            second: Box::new(SessionGroupLayout::Leaf {
+                files: vec![d.clone(), e.clone()],
+                active_tab: 1,
+            }),
+        });
+        ws_session.active_file = Some(e.clone());
+        ws_session.active_group = 1;
+        let session_path = SessionState::session_path_for_workspace(&workspace_dir);
+        if let Some(parent) = session_path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(
+            &session_path,
+            serde_json::to_string_pretty(&ws_session).unwrap(),
+        )
+        .unwrap();
+
+        let mut engine = Engine::new();
+        engine.settings.use_nerd_fonts = Some(false);
+        engine.cwd = workspace_dir.clone();
+        engine.restore_session_files();
+        let theme = crate::render::Theme::from_name(&engine.settings.colorscheme);
+        let cursor_rgb = (theme.cursor.r, theme.cursor.g, theme.cursor.b);
+
+        let mut h = harness(engine, 1400, 900);
+        h.driver.render();
+
+        // Group 0's editor body must show `c` (its own saved active tab),
+        // not `a` (tab 0) -- proves `restore_session_group_layout`
+        // applied the leaf's own `active_tab` rather than defaulting
+        // every group to its first tab.
+        h.driver
+            .find_bounds("CCCCTEXT")
+            .expect("group 0 must restore on its own saved active tab (c), not tab 0 (a)");
+        assert!(
+            h.driver.find_bounds("AAAATEXT").is_none(),
+            "group 0's first tab (a) must not be the one painted once its \
+             saved active tab is c"
+        );
+
+        // Group 1's editor body must show `e` (its own saved active tab),
+        // not `d` (tab 0).
+        let e_bounds = h
+            .driver
+            .find_bounds("EEEETEXT")
+            .expect("group 1 must restore on its own saved active tab (e), not tab 0 (d)");
+        assert!(
+            h.driver.find_bounds("DDDDTEXT").is_none(),
+            "group 1's first tab (d) must not be the one painted once its \
+             saved active tab is e"
+        );
+
+        // Keyboard focus (the block cursor, painted only in the window
+        // belonging to the overall active group) must land in group 1's
+        // active buffer (`e`) -- the saved `active_group` -- not in
+        // group 0's, even though a plain file-path search for
+        // `active_file` (`e`) must not be allowed to decide focus by
+        // which group lists it first in tree order.
+        //
+        // Scanning column 0's whole cell (rather than one fixed point)
+        // avoids assuming exactly where within the cell the driver's
+        // glyph-free fill shows through the block cursor's own glyph
+        // ink -- same approach `col_strip` elsewhere in this module uses.
+        use quadraui::Backend as _;
+        let char_w = h.driver.backend().char_width();
+        let near = |(r, g, b): (u8, u8, u8)| {
+            let close = |a: u8, b: u8| (a as i32 - b as i32).abs() <= 10;
+            close(r, cursor_rgb.0) && close(g, cursor_rgb.1) && close(b, cursor_rgb.2)
+        };
+        let cursor_found = (e_bounds.x as i32..(e_bounds.x + char_w) as i32).any(|x| {
+            (e_bounds.y as i32..(e_bounds.y + e_bounds.height) as i32)
+                .any(|y| near(h.driver.pixel(x, y)))
+        });
+        assert!(
+            cursor_found,
+            "the saved active_group (1) must hold keyboard focus, so its \
+             own active tab's buffer (e) must show the block cursor at \
+             column 0"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The quadraui#594 driver helpers resolve against vimcode's editor
     /// tab bar — verify that [`crate::render::EDITOR_TAB_BAR_WIDGET_ID`] is
     /// really the id the `TabBar` widget recorded its painted layout under, and

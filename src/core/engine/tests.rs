@@ -1552,6 +1552,198 @@ fn test_restore_session_does_not_bleed_across_workspaces() {
     let _ = std::fs::remove_dir(&fresh_dir);
 }
 
+/// Regression test: a saved session where each editor group has its own
+/// non-first active tab must restore BOTH groups on their own saved tab
+/// (not tab 0), and must focus the group recorded as `active_group` -- not
+/// whichever group happens to list `active_file` first.
+#[test]
+fn test_restore_session_from_tree_restores_each_groups_own_active_tab() {
+    use crate::core::session::{SessionGroupLayout, SessionState};
+    let dir = test_temp_path("vimcode_group_active_tab_ws_root");
+    std::fs::create_dir_all(&dir).unwrap();
+    let a = dir.join("vimcode_gat_a.txt");
+    let b = dir.join("vimcode_gat_b.txt");
+    let c = dir.join("vimcode_gat_c.txt");
+    let d = dir.join("vimcode_gat_d.txt");
+    let e = dir.join("vimcode_gat_e.txt");
+    std::fs::write(&a, "aaa").unwrap();
+    std::fs::write(&b, "bbb").unwrap();
+    std::fs::write(&c, "ccc").unwrap();
+    std::fs::write(&d, "ddd").unwrap();
+    std::fs::write(&e, "eee").unwrap();
+
+    let workspace_dir = dir.join("vimcode_gat_ws");
+    std::fs::create_dir_all(&workspace_dir).unwrap();
+
+    let mut ws_session = SessionState::default();
+    // Group 0 (not focused): a, b, c -- active tab is c (index 2).
+    let group0 = SessionGroupLayout::Leaf {
+        files: vec![a.clone(), b.clone(), c.clone()],
+        active_tab: 2,
+    };
+    // Group 1 (focused): d, e -- active tab is e (index 1).
+    let group1 = SessionGroupLayout::Leaf {
+        files: vec![d.clone(), e.clone()],
+        active_tab: 1,
+    };
+    ws_session.group_layout = Some(SessionGroupLayout::Split {
+        direction: 0,
+        ratio: 0.5,
+        first: Box::new(group0),
+        second: Box::new(group1),
+    });
+    ws_session.active_file = Some(e.clone());
+    ws_session.active_group = 1;
+
+    let session_path = SessionState::session_path_for_workspace(&workspace_dir);
+    if let Some(parent) = session_path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(
+        &session_path,
+        serde_json::to_string_pretty(&ws_session).unwrap(),
+    )
+    .unwrap();
+
+    let mut engine = Engine::new();
+    engine.cwd = workspace_dir.clone();
+    engine.settings.swap_file = false;
+    engine.restore_session_files();
+
+    let ids = engine.group_layout.group_ids();
+    assert_eq!(ids.len(), 2, "two editor groups should be restored");
+
+    // Group 0 must show its own saved active tab (c), not tab 0 (a).
+    let group0_active = engine
+        .editor_groups
+        .get(&ids[0])
+        .map(|g| g.active_tab)
+        .unwrap();
+    assert_eq!(
+        engine.tab_file_path(ids[0], group0_active).as_deref(),
+        Some(c.as_path()),
+        "group 0 should restore on its own saved active tab (c), not tab 0"
+    );
+
+    // Group 1 must show its own saved active tab (e), not tab 0 (d).
+    let group1_active = engine
+        .editor_groups
+        .get(&ids[1])
+        .map(|g| g.active_tab)
+        .unwrap();
+    assert_eq!(
+        engine.tab_file_path(ids[1], group1_active).as_deref(),
+        Some(e.as_path()),
+        "group 1 should restore on its own saved active tab (e), not tab 0"
+    );
+
+    // Focus must land on group 1 (the saved `active_group`), not group 0
+    // just because file matching would have found a match there first.
+    assert_eq!(
+        engine.active_group, ids[1],
+        "focus should follow the saved active_group index"
+    );
+
+    let _ = std::fs::remove_file(&a);
+    let _ = std::fs::remove_file(&b);
+    let _ = std::fs::remove_file(&c);
+    let _ = std::fs::remove_file(&d);
+    let _ = std::fs::remove_file(&e);
+    let _ = std::fs::remove_dir(&workspace_dir);
+    let _ = std::fs::remove_file(session_path);
+}
+
+/// `build_session_group_layout` (the save-side half) must record each
+/// group's own real `active_tab` -- not just which files are open.
+#[test]
+fn test_build_session_group_layout_records_each_groups_own_active_tab() {
+    use crate::core::session::SessionGroupLayout;
+    let dir = test_temp_path("vimcode_build_group_active_tab_ws_root");
+    std::fs::create_dir_all(&dir).unwrap();
+    let a = dir.join("vimcode_bgat_a.txt");
+    let b = dir.join("vimcode_bgat_b.txt");
+    std::fs::write(&a, "aaa").unwrap();
+    std::fs::write(&b, "bbb").unwrap();
+
+    let mut engine = Engine::new();
+    engine.open_file_with_mode(&a, OpenMode::Permanent).unwrap();
+    // `new_tab` activates the tab it creates (b, index 1) -- left as-is
+    // deliberately, so this test fails if the save path defaults to 0
+    // (which would also happen to be right for a 0-active fixture).
+    engine.new_tab(Some(&b));
+
+    let layout = engine.group_layout.clone();
+    let session_layout = engine.build_session_group_layout(&layout);
+    match session_layout {
+        SessionGroupLayout::Leaf { files, active_tab } => {
+            assert_eq!(files, vec![a.clone(), b.clone()]);
+            assert_eq!(
+                active_tab, 1,
+                "the saved active_tab must be the index of the group's \
+                 own active tab (b, index 1), not default to the first tab"
+            );
+        }
+        _ => panic!("expected a single Leaf"),
+    }
+
+    let _ = std::fs::remove_file(&a);
+    let _ = std::fs::remove_file(&b);
+}
+
+/// Backward-compat: a session file written before `SessionGroupLayout::Leaf`
+/// tracked `active_tab` (plain JSON with only `files`) must still load and
+/// fall back to matching `active_file` to pick the focused group's tab.
+#[test]
+fn test_restore_session_from_tree_old_format_without_active_tab_field() {
+    use crate::core::session::SessionState;
+    let dir = test_temp_path("vimcode_group_old_format_ws_root");
+    std::fs::create_dir_all(&dir).unwrap();
+    let a = dir.join("vimcode_old_a.txt");
+    let b = dir.join("vimcode_old_b.txt");
+    std::fs::write(&a, "aaa").unwrap();
+    std::fs::write(&b, "bbb").unwrap();
+
+    let workspace_dir = dir.join("vimcode_old_ws");
+    std::fs::create_dir_all(&workspace_dir).unwrap();
+
+    // Hand-write old-format JSON: group_layout.Leaf only has `files`, no
+    // `active_tab` key at all.
+    let json = format!(
+        r#"{{"window":{{"width":800,"height":600,"maximized":false}},
+             "open_files":["{a}"],
+             "active_file":"{b}",
+             "active_group":0,
+             "group_layout":{{"type":"Leaf","files":["{a}","{b}"]}}
+           }}"#,
+        a = a.to_string_lossy().replace('\\', "\\\\"),
+        b = b.to_string_lossy().replace('\\', "\\\\"),
+    );
+    let session_path = SessionState::session_path_for_workspace(&workspace_dir);
+    if let Some(parent) = session_path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(&session_path, json).unwrap();
+
+    let mut engine = Engine::new();
+    engine.cwd = workspace_dir.clone();
+    engine.settings.swap_file = false;
+    engine.restore_session_files();
+
+    // The single group should still restore on `b` (the saved active_file),
+    // even though the Leaf's `active_tab` field defaulted to 0.
+    let active_buf = engine.active_buffer_id();
+    let active_path = engine
+        .buffer_manager
+        .get(active_buf)
+        .and_then(|s| s.file_path.clone());
+    assert_eq!(active_path.as_deref(), Some(b.as_path()));
+
+    let _ = std::fs::remove_file(&a);
+    let _ = std::fs::remove_file(&b);
+    let _ = std::fs::remove_dir(&workspace_dir);
+    let _ = std::fs::remove_file(session_path);
+}
+
 #[test]
 fn test_ctrl_s_saves_in_normal_mode() {
     // Per-process scratch dir — see `test_temp_path`.
