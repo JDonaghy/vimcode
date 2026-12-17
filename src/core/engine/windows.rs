@@ -3833,6 +3833,14 @@ impl Engine {
                 .find(|&bid| bid != id);
 
             if let Some(alt_id) = alt {
+                // Swapping the buffer out from under either pane of a diff
+                // pair ends the diff, exactly as closing that pane does.
+                if let Some((a, b)) = self.diff_window_pair {
+                    if in_use.iter().any(|&wid| wid == a || wid == b) {
+                        self.cmd_diffoff();
+                        self.message.clear();
+                    }
+                }
                 for wid in in_use {
                     if let Some(window) = self.windows.get_mut(&wid) {
                         window.buffer_id = alt_id;
