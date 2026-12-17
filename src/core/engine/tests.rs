@@ -38059,3 +38059,46 @@ fn test_diff_typing_recomputes_the_diff_once_per_key() {
         .iter()
         .any(|l| l.raw_text.starts_with("xxxxxxxxxxline ")));
 }
+
+/// Typing deep inside a 100k-line diff re-diffs only a window around the
+/// edit, not the whole file: `diff_lines_recomputed` — the total number of
+/// lines handed to `quadraui::compute_hunks` across every recompute so far
+/// (a window's own size on an incremental recompute, the whole file on a
+/// full one) — grows by a small, file-size-independent amount per edit.
+#[test]
+fn test_diff_typing_recomputes_only_the_changed_region() {
+    let lines = 100_000;
+    let (mut engine, a, _b) = diff_large_engine("vimcode_diff_incremental_window", lines, false);
+    // Park the cursor deep inside a long run of unchanged lines, far from
+    // the hunk boundaries the fixture sprinkles every ~250 lines and from
+    // either end of the file.
+    let target = lines / 2 - (lines / 2) % 500 + 175;
+    {
+        let w = engine.windows.get_mut(&a).unwrap();
+        w.view.cursor.line = target;
+        w.view.cursor.col = 0;
+    }
+    press_char(&mut engine, 'i');
+    let before_rev = engine.diff_aligned_rev;
+    let before_recomputed = engine.diff_lines_recomputed.get();
+    for _ in 0..5 {
+        press_char(&mut engine, 'x');
+    }
+    assert_eq!(
+        engine.diff_aligned_rev - before_rev,
+        5,
+        "each keystroke recomputes the diff exactly once"
+    );
+    let recomputed = engine.diff_lines_recomputed.get() - before_recomputed;
+    assert!(
+        recomputed < 2_000,
+        "5 edits deep inside a {lines}-line diff re-diffed {recomputed} lines total \
+         — expected a small, file-size-independent window, not O(file)"
+    );
+    let frame = paint_diff_window(&engine, a);
+    assert!(frame
+        .lines
+        .iter()
+        .any(|l| l.raw_text.starts_with("xxxxxline ")));
+    assert_diff_state_is_fresh(&mut engine, "after incremental edits deep in the file");
+}
