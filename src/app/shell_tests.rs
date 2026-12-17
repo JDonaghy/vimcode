@@ -704,4 +704,143 @@ mod portable_entry_point_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// A pane shrinking — a real window resize, or a diff pane opened into
+    /// a window shorter than it was laid out for — must re-run cursor
+    /// visibility off the geometry change alone. Nothing else does: the
+    /// keystroke that would normally call `ensure_cursor_visible` hasn't
+    /// happened, only the idle tick that measures the new viewport.
+    ///
+    /// Drives the real tick path (`App::handle_poll_tick`, shared by both
+    /// backends through `render::run_shared_tick_chores`) against a diff
+    /// window whose cursor sits deep in the inserted block: a tall first
+    /// tick leaves it comfortably on screen, then a second tick delivers a
+    /// 3-row pane and the cursor's painted row must still land inside it.
+    ///
+    /// Backend-neutral (`TuiBackend`) — the wiring under test lives in
+    /// shared `render` code, not in any backend.
+    ///
+    /// RED-verified: reverting `Engine::set_viewport_for_window`'s changed-bool
+    /// return and the `ensure_cursor_visible` call this backs in
+    /// `run_shared_tick_chores` leaves `scroll_top` at `0` and the cursor's
+    /// painted row past the shrunk viewport. Confirmed by hand before
+    /// committing.
+    #[test]
+    fn handle_poll_tick_keeps_the_diff_cursor_in_view_after_a_pane_shrinks() {
+        let dir = crate::harness::scratch_dir("vimcode_diff_resize_cursor_vis_2276");
+        std::fs::create_dir_all(&dir).expect("test must be able to create its own scratch dir");
+        let f1 = dir.join("left.txt");
+        let f2 = dir.join("right.txt");
+        let tail: String = (0..40).map(|i| format!("tail {i}\n")).collect();
+        let new_block: String = (0..25).map(|i| format!("new {i}\n")).collect();
+        std::fs::write(&f1, format!("s0\ns1\n{tail}")).expect("write left fixture");
+        std::fs::write(&f2, format!("s0\ns1\n{new_block}{tail}")).expect("write right fixture");
+
+        let mut engine = Engine::new_for_test();
+        engine.settings.swap_file = false;
+        // Keep the host's real settings.json out of this fixture's
+        // minimap/wrap settings — see `ignore_current_settings_file`'s doc.
+        engine.ignore_current_settings_file();
+        engine
+            .open_file_with_mode(&f1, crate::core::engine::OpenMode::Permanent)
+            .expect("open left fixture");
+        engine.execute_command(&format!("diffsplit {}", f2.display()));
+        let (a, b) = engine
+            .diff_window_pair
+            .expect("diffsplit must pair the two diff windows");
+        // Expanded view (nothing folded away) so a painted row and an
+        // aligned-sequence index coincide for the window under test —
+        // keeps the assertion below simple.
+        engine.diff_toggle_hide_unchanged();
+        assert!(!engine.diff_unchanged_hidden);
+        engine.active_tab_mut().active_window = b;
+        // Deep in the inserted block — row 14 of the aligned sequence,
+        // well past a 3-row viewport.
+        engine.windows.get_mut(&b).unwrap().view.cursor.line = 14;
+        let _ = a; // left window only needed for the window_rects below.
+
+        let engine = Rc::new(RefCell::new(engine));
+        let mut app = App::new_headless_with_backend(
+            Rc::clone(&engine),
+            Rc::new(RefCell::new(
+                Box::new(quadraui::tui::TuiBackend::new()) as Box<dyn quadraui::Backend>
+            )),
+            render::UnitProfile::cell(),
+        );
+        let mut backend: Box<dyn quadraui::Backend> = Box::new(quadraui::tui::TuiBackend::new());
+        let theme = render::Theme::from_name(&engine.borrow().settings.colorscheme);
+
+        // First tick: a 20-row pane comfortably fits the cursor — the
+        // "already visible" baseline the shrink below changes.
+        let tall_rects = vec![
+            (a, WindowRect::new(0.0, 0.0, 40.0, 20.0)),
+            (b, WindowRect::new(40.0, 0.0, 40.0, 20.0)),
+        ];
+        let tall_screen = render::build_screen_layout(
+            &engine.borrow(),
+            &theme,
+            &tall_rects,
+            1.0,
+            1.0,
+            false,
+            0.0,
+            render::TUI_MINIMAP_SIZING,
+        );
+        *app.cached_screen_layout.borrow_mut() = Some(tall_screen);
+        app.handle_poll_tick(&mut *backend);
+        assert_eq!(
+            engine.borrow().windows[&b].view.scroll_top,
+            0,
+            "test setup: the cursor must already be comfortably inside the tall pane"
+        );
+
+        // Second tick: the pane shrinks to 3 rows — e.g. the window got
+        // shorter, or this diff pane was laid out for 20 rows but opened
+        // into one only 3 tall. Nothing else re-clamps `scroll_top` off a
+        // pure geometry change.
+        let short_rects = vec![
+            (a, WindowRect::new(0.0, 0.0, 40.0, 3.0)),
+            (b, WindowRect::new(40.0, 0.0, 40.0, 3.0)),
+        ];
+        let short_screen = render::build_screen_layout(
+            &engine.borrow(),
+            &theme,
+            &short_rects,
+            1.0,
+            1.0,
+            false,
+            0.0,
+            render::TUI_MINIMAP_SIZING,
+        );
+        *app.cached_screen_layout.borrow_mut() = Some(short_screen);
+        app.handle_poll_tick(&mut *backend);
+
+        let e = engine.borrow();
+        let rows = e
+            .diff_painted_rows(b)
+            .expect("window b still has aligned diff data");
+        let top = e
+            .diff_top_position(b, &rows)
+            .expect("top position resolves");
+        let aligned = &e.diff_aligned[&b];
+        let cursor_line = e.windows[&b].view.cursor.line;
+        let cursor_row = aligned
+            .iter()
+            .position(|entry| entry.source_line == Some(cursor_line))
+            .expect("cursor line is present in the aligned sequence");
+        let cursor_painted = rows
+            .iter()
+            .position(|&r| r == cursor_row)
+            .expect("cursor row is painted");
+        let vp = e.effective_viewport_lines();
+        assert!(
+            cursor_painted >= top && cursor_painted < top + vp,
+            "cursor's painted row {cursor_painted} is outside the shrunk \
+             viewport [{top}, {}) after the pane-resize tick",
+            top + vp
+        );
+        drop(e);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
