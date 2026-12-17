@@ -604,6 +604,21 @@ impl Engine {
         // Reset layout to single window
         tab.layout = WindowLayout::leaf(active_window_id);
 
+        // Removing either pane of a diff pair ends the diff, opening the
+        // survivor's folds. A survivor outside the pair may be a split of a
+        // diff pane that copied its unchanged-line folds, so it opens too.
+        if let Some((a, b)) = self.diff_window_pair {
+            if windows_to_close.contains(&a) || windows_to_close.contains(&b) {
+                let hidden = self.diff_unchanged_hidden;
+                self.cmd_diffoff();
+                if hidden {
+                    if let Some(w) = self.windows.get_mut(&active_window_id) {
+                        w.view.open_all_folds();
+                    }
+                }
+            }
+        }
+
         // Remove closed windows and any scroll-bind pairs referencing them.
         self.prune_jump_list_windows(&windows_to_close);
         for id in windows_to_close {
@@ -611,14 +626,6 @@ impl Engine {
             self.forget_closed_panel_window(id);
             self.location_lists.remove(&id);
             self.scroll_bind_pairs.retain(|&(a, b)| a != id && b != id);
-            if let Some((a, b)) = self.diff_window_pair {
-                if a == id || b == id {
-                    self.clear_diff_labels(a, b);
-                    self.diff_window_pair = None;
-                    self.diff_results.clear();
-                    self.clear_all_diff_alignment();
-                }
-            }
         }
 
         self.message = String::new();
