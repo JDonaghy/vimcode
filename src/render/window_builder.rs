@@ -306,6 +306,103 @@ fn slice_spans_for_segment(
     result
 }
 
+/// `byte_to_char_idx` companion to `quadraui::text_util::char_to_byte_idx`:
+/// the char index of UTF-8 byte offset `byte_idx` in `text`, clamped to the
+/// total char count past the end. Mirrors quadraui's span painter so the
+/// per-char resolution below agrees with what actually gets painted.
+fn byte_to_char_idx(text: &str, byte_idx: usize) -> usize {
+    text[..quadraui::text_util::snap_to_char_boundary(text, byte_idx)]
+        .chars()
+        .count()
+}
+
+/// Per-character `(fg, bold, italic, bg)` that `spans` resolves to, replaying
+/// them in order exactly like quadraui's span painter (last span covering a
+/// character wins on every field) — used so the intra-line diff background
+/// below can tell which characters already have a more specific `bg` (a
+/// search match, say) that it must not overwrite.
+fn resolve_span_styles(text: &str, spans: &[StyledSpan], theme: &Theme) -> Vec<Style> {
+    let char_count = text.chars().count();
+    let mut resolved = vec![
+        Style {
+            fg: theme.foreground,
+            bg: None,
+            bold: false,
+            italic: false,
+            font_scale: 1.0,
+        };
+        char_count
+    ];
+    for span in spans {
+        let start = byte_to_char_idx(text, span.start_byte);
+        let end = byte_to_char_idx(text, span.end_byte).min(char_count);
+        for slot in resolved.iter_mut().take(end).skip(start) {
+            *slot = span.style;
+        }
+    }
+    resolved
+}
+
+/// Build the extra spans that paint `bg` over `char_range`, skipping any
+/// character whose `resolved` style already carries a `bg` (set by an
+/// earlier, more specific span — a search match or a decor highlight) and
+/// otherwise keeping that character's existing `fg`/`bold`/`italic` so
+/// syntax colouring survives underneath the stronger diff shade. Adjacent
+/// characters that end up with the identical resulting style are merged
+/// into one span rather than emitted one byte-range per character.
+fn intra_line_bg_spans(
+    text: &str,
+    resolved: &[Style],
+    char_range: std::ops::Range<usize>,
+    bg: Color,
+) -> Vec<StyledSpan> {
+    let mut out = Vec::new();
+    let mut run: Option<(usize, Style)> = None;
+    let flush = |run: &mut Option<(usize, Style)>, end_char: usize, out: &mut Vec<StyledSpan>| {
+        if let Some((start_char, style)) = run.take() {
+            if end_char > start_char {
+                out.push(StyledSpan {
+                    start_byte: quadraui::text_util::char_to_byte_idx(text, start_char),
+                    end_byte: quadraui::text_util::char_to_byte_idx(text, end_char),
+                    style,
+                });
+            }
+        }
+    };
+    for i in char_range.clone() {
+        let Some(existing) = resolved.get(i) else {
+            break;
+        };
+        if existing.bg.is_some() {
+            flush(&mut run, i, &mut out);
+            continue;
+        }
+        let style = Style {
+            fg: existing.fg,
+            bg: Some(bg),
+            bold: existing.bold,
+            italic: existing.italic,
+            font_scale: existing.font_scale,
+        };
+        match run {
+            Some((_, run_style))
+                if run_style.fg == style.fg
+                    && run_style.bold == style.bold
+                    && run_style.italic == style.italic =>
+            {
+                // Same resolved style as the run so far — extend it in place.
+            }
+            Some(_) => {
+                flush(&mut run, i, &mut out);
+                run = Some((i, style));
+            }
+            None => run = Some((i, style)),
+        }
+    }
+    flush(&mut run, char_range.end, &mut out);
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_rendered_window(
     engine: &Engine,
@@ -1100,14 +1197,23 @@ pub(crate) fn build_rendered_window(
             .and_then(|v| v.get(line_idx))
             .copied();
 
-        // Intra-line diff: mark the exact characters that differ
-        // from this line's counterpart as extra spans layered on top of
+        // Intra-line diff: mark the exact characters that differ from this
+        // line's counterpart with a stronger background, layered on top of
         // the whole-line diff background set above. Byte offsets are
         // measured against `line_str_pre_decor` (what
         // `window_intra_line_diff_ranges` itself diffs against) — skipped
         // when a decor mark already spliced `line_str`/`spans` for this
-        // line, since those offsets would then disagree with the text
-        // the ranges were computed from.
+        // line, since those offsets would then disagree with the text the
+        // ranges were computed from.
+        //
+        // The new spans only ever touch `bg`, and only on characters whose
+        // *existing* spans (syntax highlighting, search matches, ...) left
+        // `bg` unset — quadraui's span painter resolves overlapping spans by
+        // letting the last one win outright on every field, so a span that
+        // set `fg`/`bold`/`italic` too would blow away a hlsearch match or
+        // syntax colour on the very word that changed. `resolve_span_styles`
+        // replays `spans` the same way the painter does to find out what
+        // each character already carries.
         if line_decor.is_empty() {
             let text_bg = match diff_status {
                 Some(DiffLine::Added) => Some(theme.diff_added_text_bg),
@@ -1115,25 +1221,16 @@ pub(crate) fn build_rendered_window(
                 _ => None,
             };
             if let Some(bg) = text_bg {
-                for char_range in engine.window_intra_line_diff_ranges(window_id, line_idx) {
-                    let start_byte = quadraui::text_util::char_to_byte_idx(
-                        &line_str_pre_decor,
-                        char_range.start,
-                    );
-                    let end_byte =
-                        quadraui::text_util::char_to_byte_idx(&line_str_pre_decor, char_range.end);
-                    if end_byte > start_byte {
-                        spans.push(StyledSpan {
-                            start_byte,
-                            end_byte,
-                            style: Style {
-                                fg: theme.foreground,
-                                bg: Some(bg),
-                                bold: false,
-                                italic: false,
-                                font_scale: 1.0,
-                            },
-                        });
+                let ranges = engine.window_intra_line_diff_ranges(window_id, line_idx);
+                if !ranges.is_empty() {
+                    let resolved = resolve_span_styles(&line_str_pre_decor, &spans, theme);
+                    for char_range in ranges {
+                        spans.extend(intra_line_bg_spans(
+                            &line_str_pre_decor,
+                            &resolved,
+                            char_range,
+                            bg,
+                        ));
                     }
                 }
             }
