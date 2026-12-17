@@ -1281,6 +1281,77 @@ mod tests {
             );
         }
 
+        /// A `/` search match inside the intra-line diff's changed word must
+        /// still paint `search_match_bg`/`search_current_match_bg`: the
+        /// stronger `diff_*_text_bg` shade only fills in the background on
+        /// characters nothing more specific already coloured, it never
+        /// overwrites a hlsearch span that painted first.
+        #[test]
+        fn intra_line_diff_does_not_hide_a_search_match_on_the_changed_word_via_shell_app() {
+            let dir = std::env::temp_dir().join(format!(
+                "vimcode_tui_diff_intraline_search_{}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let f1 = dir.join("left.txt");
+            let f2 = dir.join("right.txt");
+            std::fs::write(&f1, "alpha\nthe quick brown fox\ngamma\n").unwrap();
+            std::fs::write(&f2, "alpha\nthe QUICK brown fox\ngamma\n").unwrap();
+            let mut engine = plain_engine();
+            engine.settings.ignorecase = true;
+            engine
+                .open_file_with_mode(&f1, crate::core::engine::OpenMode::Permanent)
+                .unwrap();
+            engine.execute_command(&format!("diffsplit {}", f2.display()));
+            // Case-insensitive `/quick` matches both "quick" (left pane) and
+            // "QUICK" (right pane) — exactly the two changed words the
+            // intra-line highlight also marks.
+            engine.submit_search("quick", 1);
+            // Park the cursor away from the match: the active window's
+            // cursor cell paints its own reverse-video overlay regardless of
+            // span background, which would otherwise mask the very cell
+            // this test wants to check. `search_index` (which match counts
+            // as "current") is independent of cursor position, so moving it
+            // doesn't change which shade either match should carry.
+            engine.handle_key("g", Some('g'), false);
+            engine.handle_key("g", Some('g'), false);
+            let theme = crate::render::Theme::from_name(&engine.settings.colorscheme);
+            let search_bgs = [
+                quadraui::tui::ratatui_color(theme.search_match_bg),
+                quadraui::tui::ratatui_color(theme.search_current_match_bg),
+            ];
+            let mut h = harness_no_sidebar(engine);
+            let driver = &mut h.driver;
+
+            assert!(
+                driver.screen_contains("quick") && driver.screen_contains("QUICK"),
+                "precondition: both sides of the changed word paint; screen:\n{}",
+                driver.screen()
+            );
+
+            for needle in ["quick", "QUICK"] {
+                let bounds = driver.find_bounds(needle).unwrap_or_else(|| {
+                    panic!(
+                        "{needle} must paint somewhere; screen:\n{}",
+                        driver.screen()
+                    )
+                });
+                let y = bounds.y as u16;
+                for x in (bounds.x as u16)..(bounds.x as u16 + bounds.width as u16) {
+                    let style = driver
+                        .style_at(x, y)
+                        .unwrap_or_else(|| panic!("cell ({x},{y}) of {needle} must paint a style"));
+                    assert!(
+                        search_bgs.contains(&style.bg),
+                        "{needle}'s cell ({x},{y}) must keep its search-match \
+                         background under the intra-line diff shade, got {:?}; screen:\n{}",
+                        style.bg,
+                        driver.screen()
+                    );
+                }
+            }
+        }
+
         /// `:close` on one pane of a lone diff pair leaves the other pane
         /// painting its buffer with no diff highlight.
         #[test]
