@@ -2016,8 +2016,9 @@ mod tests {
     /// After each scroll or jump key, in the order `G`, `<C-u>`, `<C-u>`,
     /// `<C-b>` and then in seeded random orders, the cursor's line is painted
     /// in the pane (its text is among the pane's rows) at every scrolloff, in
-    /// both views, with and without wrapping, from either pane, in short
-    /// windows.
+    /// both views, with and without wrapping, in short windows. Either pane
+    /// is focused in turn; only the focused pane's cursor is checked, not the
+    /// partner's.
     #[test]
     fn scroll_keys_keep_the_cursor_line_painted_in_a_short_folded_diff_pane_via_gtk_driver() {
         enum K {
@@ -2110,8 +2111,13 @@ mod tests {
                                         .trim_end()
                                         .to_string()
                                 };
+                                // A blank cursor line is indistinguishable from a
+                                // filler row; `assert_cursor_row_painted` covers it.
+                                if text.is_empty() {
+                                    continue;
+                                }
                                 assert!(
-                                    painted_rows(&h, win).iter().any(|r| r.contains(&text)),
+                                    painted_rows(&h, win).iter().any(|r| *r == text),
                                     "{ctx}: the cursor line {text:?} is not painted in the pane"
                                 );
                             }
