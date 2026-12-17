@@ -4717,8 +4717,7 @@ fn test_visual_line_multiple_lines() {
     assert_eq!(engine.view().cursor.line, 1);
 }
 
-// ============================================================}
-
+// ===================================================================
 // Count infrastructure tests (Step 1)
 // ===================================================================
 
@@ -38421,7 +38420,8 @@ fn test_diff_ignores_a_pre_diff_dirty_range_after_a_bypassed_replacement() {
         &mut engine,
         "after a pre-diff dirty range and a later bypassed replacement elsewhere",
     );
-=======
+}
+
 /// Push the workspace-session autosave timer past its debounce interval so
 /// the next `poll_idle` performs the check.
 fn age_session_autosave_timer(engine: &mut Engine) {
