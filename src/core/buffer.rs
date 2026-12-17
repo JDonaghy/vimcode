@@ -90,11 +90,23 @@ impl PartialEq for TrackedRope {
 /// Line range (inclusive, current buffer-line numbering) a single
 /// `Buffer::insert`/`delete_range` call touched, and whether it changed the
 /// buffer's line count. Produced by [`Buffer::take_dirty`].
+///
+/// `pre_revision`/`post_revision` are [`TrackedRope::revision`] immediately
+/// before and after the edit that produced this record. A caller trusting
+/// this range to describe the *only* change between two content revisions
+/// must check both against the revisions it actually observed: anything
+/// that changes a buffer's text without going through `insert`/
+/// `delete_range` (a whole-content swap, a direct `Rope` splice reached
+/// through `TrackedRope`'s `DerefMut`) still bumps the revision but leaves
+/// this record untouched, so a stale `start`/`end` would otherwise look
+/// just as trustworthy as a fresh one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DirtyLines {
     pub start: usize,
     pub end: usize,
     pub line_count_changed: bool,
+    pub pre_revision: u64,
+    pub post_revision: u64,
 }
 
 /// What changed in a buffer since the last [`Buffer::take_dirty`].
@@ -166,38 +178,64 @@ impl Buffer {
 
     pub fn insert(&mut self, char_idx: usize, text: &str) {
         if char_idx <= self.content.len_chars() {
+            let pre_revision = self.content.revision();
             let old_lines = self.content.len_lines();
             let start_line = self.content.char_to_line(char_idx);
             self.content.insert(char_idx, text);
+            let post_revision = self.content.revision();
             let new_lines = self.content.len_lines();
             let inserted_chars = text.chars().count();
             let end_line = self
                 .content
                 .char_to_line((char_idx + inserted_chars).min(self.content.len_chars()));
-            self.mark_dirty(start_line, end_line.max(start_line), new_lines != old_lines);
+            self.mark_dirty(
+                start_line,
+                end_line.max(start_line),
+                new_lines != old_lines,
+                pre_revision,
+                post_revision,
+            );
         }
     }
 
     pub fn delete_range(&mut self, start_idx: usize, end_idx: usize) {
         if start_idx < end_idx && end_idx <= self.content.len_chars() {
+            let pre_revision = self.content.revision();
             let old_lines = self.content.len_lines();
             let start_line = self.content.char_to_line(start_idx);
             self.content.remove(start_idx..end_idx);
+            let post_revision = self.content.revision();
             let new_lines = self.content.len_lines();
-            self.mark_dirty(start_line, start_line, new_lines != old_lines);
+            self.mark_dirty(
+                start_line,
+                start_line,
+                new_lines != old_lines,
+                pre_revision,
+                post_revision,
+            );
         }
     }
 
     /// Records that `insert`/`delete_range` touched `[start, end]`
-    /// (inclusive, current line numbering). A second edit before the dirty
-    /// range is consumed collapses it to [`Dirty::Unknown`] rather than
-    /// trying to merge two ranges.
-    fn mark_dirty(&mut self, start: usize, end: usize, line_count_changed: bool) {
+    /// (inclusive, current line numbering) while the content revision moved
+    /// from `pre_revision` to `post_revision`. A second edit before the
+    /// dirty range is consumed collapses it to [`Dirty::Unknown`] rather
+    /// than trying to merge two ranges.
+    fn mark_dirty(
+        &mut self,
+        start: usize,
+        end: usize,
+        line_count_changed: bool,
+        pre_revision: u64,
+        post_revision: u64,
+    ) {
         self.dirty = match self.dirty {
             Dirty::Clean => Dirty::Lines(DirtyLines {
                 start,
                 end,
                 line_count_changed,
+                pre_revision,
+                post_revision,
             }),
             Dirty::Lines(_) | Dirty::Unknown => Dirty::Unknown,
         };

@@ -2894,6 +2894,19 @@ impl Engine {
         self.diff_results.insert(a_win, da);
         self.diff_results.insert(b_win, db);
         self.diff_pane_snapshot = self.diff_pane_signature(a_win, b_win);
+        // This full recompute just incorporated every edit either buffer
+        // carried, so any dirty range still pending describes text this
+        // diff already reflects. Clear both: an unconsumed `Dirty::Lines`
+        // left behind would otherwise collapse to `Unknown` the moment the
+        // next edit lands (`Buffer::mark_dirty`), forcing an unnecessary
+        // full recompute instead of a windowed one for that next edit.
+        for win in [a_win, b_win] {
+            if let Some(bid) = self.windows.get(&win).map(|w| w.buffer_id) {
+                if let Some(bs) = self.buffer_manager.get_mut(bid) {
+                    bs.buffer.take_dirty();
+                }
+            }
+        }
         // Re-apply folds if unchanged sections are hidden.
         if apply_folds && self.diff_unchanged_hidden {
             self.diff_apply_folds();
@@ -2940,7 +2953,15 @@ impl Engine {
         let Some(signature) = self.diff_pane_signature(a_win, b_win) else {
             return;
         };
+        // No prior snapshot to compare against (the diff was just opened,
+        // or a window in the pair briefly had no buffer) — fall back to a
+        // full compute rather than silently doing nothing, which would
+        // leave the panes showing a stale or empty diff forever.
         let Some(old_signature) = self.diff_pane_snapshot else {
+            self.compute_diff_inner(false);
+            if self.diff_unchanged_hidden {
+                self.diff_refold_keeping_cursor_visible();
+            }
             return;
         };
         if old_signature == signature {
@@ -2964,14 +2985,15 @@ impl Engine {
         old: DiffPaneSignature,
         new: DiffPaneSignature,
     ) -> bool {
-        let (edited_win, edited_is_a) = match (old.0 != new.0, old.1 != new.1) {
-            (true, false) => (a_win, true),
-            (false, true) => (b_win, false),
-            // Both sides changed in the same tick, or neither did (the
-            // caller already checked the signature differs) — no single
-            // buffer's dirty range covers what moved.
-            _ => return false,
-        };
+        let (edited_win, edited_is_a, old_revision, new_revision) =
+            match (old.0 != new.0, old.1 != new.1) {
+                (true, false) => (a_win, true, old.0 .1, new.0 .1),
+                (false, true) => (b_win, false, old.1 .1, new.1 .1),
+                // Both sides changed in the same tick, or neither did (the
+                // caller already checked the signature differs) — no single
+                // buffer's dirty range covers what moved.
+                _ => return false,
+            };
         let Some(edited_bid) = self.windows.get(&edited_win).map(|w| w.buffer_id) else {
             return false;
         };
@@ -2986,10 +3008,23 @@ impl Engine {
             start,
             end,
             line_count_changed: false,
+            pre_revision,
+            post_revision,
         }) = dirty
         else {
             return false;
         };
+        // The dirty record must describe *exactly* the transition between
+        // the diff's last-known state and its current one: nothing else may
+        // have touched this buffer's text before or after this edit. A
+        // whole-content swap or a direct `Rope` edit through `TrackedRope`'s
+        // `DerefMut` bumps the revision without going through
+        // `mark_dirty`, so it would otherwise leave a stale `start`/`end`
+        // looking exactly as trustworthy as a fresh one — see
+        // `DirtyLines`'s doc comment.
+        if pre_revision != old_revision || post_revision != new_revision {
+            return false;
+        }
         self.diff_splice_window(a_win, b_win, edited_is_a, start, end)
     }
 
@@ -3046,8 +3081,15 @@ impl Engine {
         if da.len() != edited_len {
             return false;
         }
-        let (Some(lo), Some(hi)) = (diff_anchor_before(da, start), diff_anchor_after(da, end))
-        else {
+        // Search strictly outside `[start, end]`: a boundary line at `start`
+        // or `end` itself was part of the edit, so its *old* classification
+        // in `da` is not guaranteed to still hold for the new text even if
+        // it happens to read `Same` — only lines genuinely untouched by the
+        // edit may count toward the anchor run.
+        let (Some(lo), Some(hi)) = (
+            diff_anchor_before(da, start.saturating_sub(1)),
+            diff_anchor_after(da, end + 1),
+        ) else {
             return false;
         };
         let Some(line_to_row) = self.diff_line_to_row.get(&edited_win) else {
