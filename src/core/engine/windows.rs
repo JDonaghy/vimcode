@@ -3727,6 +3727,8 @@ impl Engine {
     }
 
     /// Restore session from the recursive tree format.
+    // TODO(#2286): focus the saved `active_group` by index instead of by
+    // searching every group for a tab matching `active_file`.
     pub(crate) fn restore_session_from_tree(
         &mut self,
         tree_layout: &SessionGroupLayout,

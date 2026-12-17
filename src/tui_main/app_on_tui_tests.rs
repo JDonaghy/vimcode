@@ -7967,6 +7967,123 @@ mod tests {
             );
         }
 
+        /// Restoring a two-group session where each group's own saved
+        /// active tab is not that group's first tab must repaint both
+        /// groups on their own saved tab's content, and must give keyboard
+        /// focus to the saved `active_group` -- not to whichever group
+        /// happens to list the saved `active_file` first.
+        #[test]
+        fn restoring_a_two_group_session_shows_each_groups_own_active_tab() {
+            use crate::core::session::{SessionGroupLayout, SessionState};
+            let dir = std::env::temp_dir().join(format!(
+                "vimcode_test_2286_tui_group_active_tab_{}_{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let a = dir.join("zqxwA2286.txt");
+            let b = dir.join("zqxwB2286.txt");
+            let c = dir.join("zqxwC2286.txt");
+            let d = dir.join("zqxwD2286.txt");
+            let e = dir.join("zqxwE2286.txt");
+            for (p, body) in [
+                (&a, "AAAATEXT"),
+                (&b, "BBBBTEXT"),
+                (&c, "CCCCTEXT"),
+                (&d, "DDDDTEXT"),
+                (&e, "EEEETEXT"),
+            ] {
+                std::fs::write(p, body).unwrap();
+            }
+
+            let workspace_dir = dir.join("ws");
+            std::fs::create_dir_all(&workspace_dir).unwrap();
+            let mut ws_session = SessionState::default();
+            // Group 0 (not focused): a, b, c -- its own saved active tab is c.
+            // Group 1 (focused): d, e -- its own saved active tab is e.
+            ws_session.group_layout = Some(SessionGroupLayout::Split {
+                direction: 0,
+                ratio: 0.5,
+                first: Box::new(SessionGroupLayout::Leaf {
+                    files: vec![a.clone(), b.clone(), c.clone()],
+                    active_tab: 2,
+                }),
+                second: Box::new(SessionGroupLayout::Leaf {
+                    files: vec![d.clone(), e.clone()],
+                    active_tab: 1,
+                }),
+            });
+            ws_session.active_file = Some(e.clone());
+            ws_session.active_group = 1;
+            let session_path = SessionState::session_path_for_workspace(&workspace_dir);
+            if let Some(parent) = session_path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(
+                &session_path,
+                serde_json::to_string_pretty(&ws_session).unwrap(),
+            )
+            .unwrap();
+
+            let mut engine = plain_engine();
+            engine.settings.breadcrumbs = false;
+            engine.settings.swap_file = false;
+            engine.cwd = workspace_dir.clone();
+            engine.restore_session_files();
+            let cursor_bg = quadraui::tui::ratatui_color(
+                crate::render::Theme::from_name(&engine.settings.colorscheme).cursor,
+            );
+
+            let h = harness_no_sidebar(engine);
+            let driver = &h.driver;
+
+            // Group 0's editor body must show `c` (its own saved active
+            // tab), not `a` (tab 0) -- proves `restore_session_group_
+            // layout` applied the leaf's own `active_tab` rather than
+            // defaulting every group to its first tab.
+            driver
+                .find_bounds("CCCCTEXT")
+                .expect("group 0 must restore on its own saved active tab (c), not tab 0 (a)");
+            assert!(
+                driver.find_bounds("AAAATEXT").is_none(),
+                "group 0's first tab (a) must not be the one painted once \
+                 its saved active tab is c; screen:\n{}",
+                driver.screen()
+            );
+
+            // Group 1's editor body must show `e` (its own saved active
+            // tab), not `d` (tab 0).
+            let e_bounds = driver
+                .find_bounds("EEEETEXT")
+                .expect("group 1 must restore on its own saved active tab (e), not tab 0 (d)");
+            assert!(
+                driver.find_bounds("DDDDTEXT").is_none(),
+                "group 1's first tab (d) must not be the one painted once \
+                 its saved active tab is e; screen:\n{}",
+                driver.screen()
+            );
+
+            // Keyboard focus (the block cursor) must land in group 1's
+            // active buffer (`e`) -- the saved `active_group` -- not in
+            // group 0's, even though `active_file` (`e`) would also have
+            // matched group 0 under a plain file-path search if group 0
+            // happened to list it (it can't here, but the fix must not
+            // depend on being first in tree order either).
+            assert_eq!(
+                driver
+                    .style_at(e_bounds.x as u16, e_bounds.y as u16)
+                    .map(|s| s.bg),
+                Some(cursor_bg),
+                "the saved active_group (1) must hold keyboard focus, so \
+                 its own active tab's buffer (e) must show the cursor; \
+                 screen:\n{}",
+                driver.screen()
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
         /// Double-clicking a *second* file in the Explorer sidebar,
         /// while a first file is already open in a real (non-preview) tab,
         /// must open it in a **second** tab — not swap the first tab's
