@@ -3606,6 +3606,18 @@ impl Engine {
             .and_then(|(_, json)| serde_json::from_str(json).ok())
     }
 
+    /// Test seam: force the next [`Engine::tick_session_autosave`] call
+    /// (including the one inside [`Engine::poll_idle`]) to treat the
+    /// debounce interval as already elapsed, regardless of wall-clock time,
+    /// so a driver test can advance past it deterministically without a
+    /// real sleep.
+    #[cfg(test)]
+    pub(crate) fn force_session_autosave_due(&mut self) {
+        self.session_autosave_last_check = std::time::Instant::now()
+            .checked_sub(Self::SESSION_AUTOSAVE_INTERVAL * 2)
+            .unwrap_or_else(std::time::Instant::now);
+    }
+
     /// Restore open files from session state (called at startup when no CLI file is given).
     /// Each file gets its own tab; the previously-active file's tab is focused.
     /// Skips files that no longer exist. Removes the initial empty scratch buffer.
