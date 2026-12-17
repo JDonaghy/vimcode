@@ -719,12 +719,6 @@ mod portable_entry_point_tests {
     ///
     /// Backend-neutral (`TuiBackend`) — the wiring under test lives in
     /// shared `render` code, not in any backend.
-    ///
-    /// RED-verified: reverting `Engine::set_viewport_for_window`'s changed-bool
-    /// return and the `ensure_cursor_visible` call this backs in
-    /// `run_shared_tick_chores` leaves `scroll_top` at `0` and the cursor's
-    /// painted row past the shrunk viewport. Confirmed by hand before
-    /// committing.
     #[test]
     fn handle_poll_tick_keeps_the_diff_cursor_in_view_after_a_pane_shrinks() {
         let dir = crate::harness::scratch_dir("vimcode_diff_resize_cursor_vis_2276");
