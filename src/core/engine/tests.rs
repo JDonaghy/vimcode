@@ -38425,9 +38425,7 @@ fn test_diff_ignores_a_pre_diff_dirty_range_after_a_bypassed_replacement() {
 /// Push the workspace-session autosave timer past its debounce interval so
 /// the next `poll_idle` performs the check.
 fn age_session_autosave_timer(engine: &mut Engine) {
-    engine.session_autosave_last_check = std::time::Instant::now()
-        .checked_sub(Engine::SESSION_AUTOSAVE_INTERVAL * 2)
-        .unwrap_or_else(std::time::Instant::now);
+    engine.force_session_autosave_due();
 }
 
 /// The workspace session is flushed from the idle tick while running --

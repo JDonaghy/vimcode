@@ -8307,6 +8307,149 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
         }
 
+        /// A crash (no quit, no explicit save) leaves the workspace session
+        /// at whatever `Engine::tick_session_autosave` last flushed from the
+        /// idle tick -- not at the last clean exit. Drives that idle-tick
+        /// flush end to end: open files across two groups, switch each
+        /// group to a non-first tab, advance the autosave debounce and run
+        /// `poll_idle` *without quitting*, persist exactly what got
+        /// flushed, then restore a fresh engine from it through the normal
+        /// `restore_session_files` entry point and assert the rendered tab
+        /// bars/editor text show the pre-crash layout, not an empty or
+        /// stale one.
+        #[test]
+        fn idle_autosave_without_quit_restores_through_a_crash_via_shell_app() {
+            use crate::core::session::SessionState;
+            let dir = std::env::temp_dir().join(format!(
+                "vimcode_test_2287_idle_autosave_crash_{}_{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let a = dir.join("zqxwA2287.txt");
+            let b = dir.join("zqxwB2287.txt");
+            let c = dir.join("zqxwC2287.txt");
+            let d = dir.join("zqxwD2287.txt");
+            let e = dir.join("zqxwE2287.txt");
+            let f = dir.join("zqxwF2287.txt");
+            for (p, body) in [
+                (&a, "AAAATEXT"),
+                (&b, "BBBBTEXT"),
+                (&c, "CCCCTEXT"),
+                (&d, "DDDDTEXT"),
+                (&e, "EEEETEXT"),
+                (&f, "FFFFTEXT"),
+            ] {
+                std::fs::write(p, body).unwrap();
+            }
+
+            let workspace_dir = dir.join("ws");
+            std::fs::create_dir_all(&workspace_dir).unwrap();
+
+            let mut engine = plain_engine();
+            engine.settings.breadcrumbs = false;
+            engine.settings.swap_file = false;
+            engine.cwd = workspace_dir.clone();
+            engine.workspace_root = Some(workspace_dir.clone());
+
+            // Group 0: a, b, c -- switched (via the real `goto_tab` command,
+            // not a raw field write) to its own non-first tab, b.
+            engine
+                .open_file_with_mode(&a, crate::core::engine::OpenMode::Permanent)
+                .unwrap();
+            engine.new_tab(Some(&b));
+            engine.new_tab(Some(&c));
+            engine.goto_tab(1);
+
+            // Group 1 (left focused): d, e, f -- switched to its own
+            // non-first tab, e.
+            engine.open_editor_group(SplitDirection::Vertical);
+            engine
+                .open_file_with_mode(&d, crate::core::engine::OpenMode::Permanent)
+                .unwrap();
+            engine.new_tab(Some(&e));
+            engine.new_tab(Some(&f));
+            engine.goto_tab(1);
+
+            // Advance the idle tick past the autosave debounce *without
+            // quitting* -- a crash never reaches `save_session_and_exit`.
+            engine.force_session_autosave_due();
+            engine.poll_idle();
+            let flushed = engine
+                .last_flushed_workspace_session()
+                .expect("the idle tick must flush a workspace session without a quit");
+
+            // Persist exactly what the idle tick flushed: `save_for_
+            // workspace` is a no-op under `cfg(test)` (the reason
+            // `last_flushed_workspace_session` exists), so write the
+            // flushed snapshot to the real per-workspace session path
+            // directly, the same way a restart after a crash would find it
+            // on disk.
+            let session_path = SessionState::session_path_for_workspace(&workspace_dir);
+            if let Some(parent) = session_path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(
+                &session_path,
+                serde_json::to_string_pretty(&flushed).unwrap(),
+            )
+            .unwrap();
+
+            // A fresh engine, standing in for the process restarted after
+            // the crash, restores through the normal startup path.
+            let mut engine2 = plain_engine();
+            engine2.settings.breadcrumbs = false;
+            engine2.settings.swap_file = false;
+            engine2.cwd = workspace_dir.clone();
+            engine2.restore_session_files();
+            let cursor_bg = quadraui::tui::ratatui_color(
+                crate::render::Theme::from_name(&engine2.settings.colorscheme).cursor,
+            );
+
+            let h = harness_no_sidebar(engine2);
+            let driver = &h.driver;
+
+            // Group 0 must restore on the tab that was active seconds
+            // before the crash (b), not its first tab (a).
+            driver
+                .find_bounds("BBBBTEXT")
+                .expect("group 0 must restore on the tab active seconds before the crash (b)");
+            assert!(
+                driver.find_bounds("AAAATEXT").is_none(),
+                "group 0's first tab (a) must not be the one painted once \
+                 its pre-crash active tab was b; screen:\n{}",
+                driver.screen()
+            );
+
+            // Group 1 must restore on the tab that was active seconds
+            // before the crash (e), not its first tab (d).
+            let e_bounds = driver
+                .find_bounds("EEEETEXT")
+                .expect("group 1 must restore on the tab active seconds before the crash (e)");
+            assert!(
+                driver.find_bounds("DDDDTEXT").is_none(),
+                "group 1's first tab (d) must not be the one painted once \
+                 its pre-crash active tab was e; screen:\n{}",
+                driver.screen()
+            );
+
+            // Keyboard focus must land in group 1 -- the group left
+            // focused seconds before the crash -- on its own pre-crash
+            // active tab (e).
+            assert_eq!(
+                driver
+                    .style_at(e_bounds.x as u16, e_bounds.y as u16)
+                    .map(|s| s.bg),
+                Some(cursor_bg),
+                "the pre-crash focused group (1) must hold keyboard focus \
+                 on its own pre-crash active tab (e); screen:\n{}",
+                driver.screen()
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
         /// Double-clicking a *second* file in the Explorer sidebar,
         /// while a first file is already open in a real (non-preview) tab,
         /// must open it in a **second** tab — not swap the first tab's
