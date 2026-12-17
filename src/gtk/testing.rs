@@ -5283,6 +5283,61 @@ mod tests {
         );
     }
 
+    /// A changed line in a diff pane paints the exact word that differs
+    /// in the stronger `diff_*_text_bg` shade, as a strict, non-empty
+    /// subset of the line's plain whole-line `diff_*_bg` shade.
+    #[test]
+    fn intra_line_diff_highlights_only_the_changed_word_via_gtk_driver() {
+        let dir =
+            std::env::temp_dir().join(format!("vimcode_gtk_diff_intraline_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("left.txt");
+        let f2 = dir.join("right.txt");
+        std::fs::write(&f1, "alpha\nthe quick brown fox\ngamma\n").unwrap();
+        std::fs::write(&f2, "alpha\nthe QUICK brown fox\ngamma\n").unwrap();
+        let mut engine = Engine::new_for_test();
+        engine
+            .open_file_with_mode(&f1, crate::core::engine::OpenMode::Permanent)
+            .unwrap();
+        engine.execute_command(&format!("diffsplit {}", f2.display()));
+        let theme = crate::render::Theme::from_name(&engine.settings.colorscheme);
+        let plain_targets = [theme.diff_added_bg, theme.diff_removed_bg].map(|c| (c.r, c.g, c.b));
+        let text_targets =
+            [theme.diff_added_text_bg, theme.diff_removed_text_bg].map(|c| (c.r, c.g, c.b));
+        let near = |(r, g, b): (u8, u8, u8), t: (u8, u8, u8)| {
+            let close = |a: u8, b: u8| (a as i32 - b as i32).abs() <= 4;
+            close(r, t.0) && close(g, t.1) && close(b, t.2)
+        };
+        let mut h = harness(engine, 1400, 900);
+        h.driver.render();
+
+        let count_pixels = |h: &mut Harness<_>, targets: &[(u8, u8, u8)]| {
+            let stride = h.driver.stride() as usize;
+            let buf = h.driver.screen();
+            buf.chunks_exact(4)
+                .enumerate()
+                .filter(|(i, _)| i % (stride / 4) < 1400)
+                .filter(|(_, px)| targets.iter().any(|&t| near((px[2], px[1], px[0]), t)))
+                .count()
+        };
+
+        let text_pixels = count_pixels(&mut h, &text_targets);
+        let plain_pixels = count_pixels(&mut h, &plain_targets);
+        assert!(
+            text_pixels > 0,
+            "the changed word must paint the stronger intra-line diff shade"
+        );
+        assert!(
+            plain_pixels > 0,
+            "the rest of the changed line must keep the plain whole-line diff shade"
+        );
+        assert!(
+            text_pixels < plain_pixels,
+            "the changed word's highlight ({text_pixels} px) must be a strict subset \
+             of the line's whole-line background ({plain_pixels} px)"
+        );
+    }
+
     /// `:close` on one pane of a lone diff pair leaves the other pane
     /// painting its buffer with no diff highlight.
     #[test]

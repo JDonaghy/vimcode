@@ -3753,6 +3753,10 @@ pub struct Engine {
     /// Painted-row lists per window, each tagged with the inputs it was built
     /// from.
     diff_painted_rows_cache: std::cell::RefCell<HashMap<WindowId, diff_rows::PaintedRows>>,
+    /// Per-window cache of [`Engine::window_intra_line_diff_ranges`]
+    /// results, tagged with `diff_aligned_rev`.
+    intra_line_diff_cache:
+        std::cell::RefCell<HashMap<WindowId, intra_line_diff::IntraLineDiffCache>>,
 
     /// Receiver for background `git show HEAD:file` results used by
     /// the Source Control panel's click-to-diff flow.  The thread sends
@@ -5489,6 +5493,7 @@ impl Engine {
             diff_line_rows_cache: std::cell::RefCell::new(HashMap::new()),
             diff_aligned_rev: 0,
             diff_painted_rows_cache: std::cell::RefCell::new(HashMap::new()),
+            intra_line_diff_cache: std::cell::RefCell::new(HashMap::new()),
             sc_diff_rx: None,
             sc_diff_pending_win: None,
             sc_refresh_rx: None,
@@ -7181,6 +7186,7 @@ pub use dap_ops::DEBUG_BUTTON_IDS;
 mod diff_rows;
 mod digraph_ops;
 mod document_ops;
+mod intra_line_diff;
 // `pub(crate)` (not the plain `mod` every sibling here uses):
 // `project_search::walk_project_streaming` — a sibling of `engine`, not a
 // descendant — needs `walk_entry_is_excluded` directly to give

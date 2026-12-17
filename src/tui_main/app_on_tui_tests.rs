@@ -1215,6 +1215,72 @@ mod tests {
             );
         }
 
+        /// A changed line in a diff pane paints the exact word that differs
+        /// in the stronger `diff_*_text_bg` shade, while the rest of that
+        /// same line keeps the plain whole-line `diff_*_bg` shade.
+        #[test]
+        fn intra_line_diff_highlights_only_the_changed_word_via_shell_app() {
+            let dir = std::env::temp_dir()
+                .join(format!("vimcode_tui_diff_intraline_{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let f1 = dir.join("left.txt");
+            let f2 = dir.join("right.txt");
+            std::fs::write(&f1, "alpha\nthe quick brown fox\ngamma\n").unwrap();
+            std::fs::write(&f2, "alpha\nthe QUICK brown fox\ngamma\n").unwrap();
+            let mut engine = plain_engine();
+            engine
+                .open_file_with_mode(&f1, crate::core::engine::OpenMode::Permanent)
+                .unwrap();
+            engine.execute_command(&format!("diffsplit {}", f2.display()));
+            let theme = crate::render::Theme::from_name(&engine.settings.colorscheme);
+            let removed_bg = quadraui::tui::ratatui_color(theme.diff_removed_bg);
+            let added_bg = quadraui::tui::ratatui_color(theme.diff_added_bg);
+            let removed_text_bg = quadraui::tui::ratatui_color(theme.diff_removed_text_bg);
+            let added_text_bg = quadraui::tui::ratatui_color(theme.diff_added_text_bg);
+            let mut h = harness_no_sidebar(engine);
+            let driver = &mut h.driver;
+
+            let count_bg = |driver: &mut quadraui::tui::testing::TuiDriver<_>,
+                            bg: ratatui::style::Color| {
+                (0..24u16)
+                    .flat_map(|y| driver.styled_row(y))
+                    .filter(|(_, st)| st.bg == bg)
+                    .count()
+            };
+
+            assert!(
+                driver.screen_contains("quick") && driver.screen_contains("QUICK"),
+                "precondition: both sides of the changed word paint; screen:\n{}",
+                driver.screen()
+            );
+            // "quick" / "QUICK" are both 5 characters — the intra-line
+            // highlight must cover exactly that word, no more and no less.
+            assert_eq!(
+                count_bg(driver, removed_text_bg),
+                5,
+                "left pane's changed word must carry the stronger removed shade; screen:\n{}",
+                driver.screen()
+            );
+            assert_eq!(
+                count_bg(driver, added_text_bg),
+                5,
+                "right pane's changed word must carry the stronger added shade; screen:\n{}",
+                driver.screen()
+            );
+            // "the ", " brown fox" on each side of "quick"/"QUICK" still
+            // paint the plain whole-line diff background.
+            assert!(
+                count_bg(driver, removed_bg) > 0,
+                "the rest of the left pane's changed line keeps the plain removed shade; screen:\n{}",
+                driver.screen()
+            );
+            assert!(
+                count_bg(driver, added_bg) > 0,
+                "the rest of the right pane's changed line keeps the plain added shade; screen:\n{}",
+                driver.screen()
+            );
+        }
+
         /// `:close` on one pane of a lone diff pair leaves the other pane
         /// painting its buffer with no diff highlight.
         #[test]
