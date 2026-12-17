@@ -13685,7 +13685,13 @@ mod tests {
             let cols = probe.engine.borrow().paint_viewport_cols.borrow()[&a];
             assert!(cols > 20, "fixture sanity: pane wrap width {cols}");
             drop(probe);
-            open(cols)
+            let fixture = open(cols);
+            // Once the guard drops, the settings path is the host's real
+            // `settings.json`; mark it seen so the tests' own ticks keep the
+            // fixture settings instead of reloading it.
+            drop(_settings_guard);
+            fixture.0.engine.borrow_mut().ignore_current_settings_file();
+            fixture
         }
 
         /// Text of each row of the pane's text area (gutter included, the
@@ -13788,7 +13794,13 @@ mod tests {
             let cols = probe.engine.borrow().paint_viewport_cols.borrow()[&a];
             assert!(cols > 20, "fixture sanity: pane wrap width {cols}");
             drop(probe);
-            open(cols)
+            let fixture = open(cols);
+            // Once the guard drops, the settings path is the host's real
+            // `settings.json`; mark it seen so the tests' own ticks keep the
+            // fixture settings instead of reloading it.
+            drop(_settings_guard);
+            fixture.0.engine.borrow_mut().ignore_current_settings_file();
+            fixture
         }
 
         /// Scrolled to the end, a diff whose shared last line wraps keeps that
@@ -14043,6 +14055,7 @@ mod tests {
             std::fs::write(&f1, left).unwrap();
             std::fs::write(&f2, right).unwrap();
             let mut engine = plain_engine();
+            engine.ignore_current_settings_file();
             engine.settings.wrap = wrap;
             engine
                 .open_file_with_mode(&f1, OpenMode::Permanent)
