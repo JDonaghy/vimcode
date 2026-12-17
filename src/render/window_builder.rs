@@ -1100,6 +1100,45 @@ pub(crate) fn build_rendered_window(
             .and_then(|v| v.get(line_idx))
             .copied();
 
+        // Intra-line diff: mark the exact characters that differ
+        // from this line's counterpart as extra spans layered on top of
+        // the whole-line diff background set above. Byte offsets are
+        // measured against `line_str_pre_decor` (what
+        // `window_intra_line_diff_ranges` itself diffs against) — skipped
+        // when a decor mark already spliced `line_str`/`spans` for this
+        // line, since those offsets would then disagree with the text
+        // the ranges were computed from.
+        if line_decor.is_empty() {
+            let text_bg = match diff_status {
+                Some(DiffLine::Added) => Some(theme.diff_added_text_bg),
+                Some(DiffLine::Removed) => Some(theme.diff_removed_text_bg),
+                _ => None,
+            };
+            if let Some(bg) = text_bg {
+                for char_range in engine.window_intra_line_diff_ranges(window_id, line_idx) {
+                    let start_byte = quadraui::text_util::char_to_byte_idx(
+                        &line_str_pre_decor,
+                        char_range.start,
+                    );
+                    let end_byte =
+                        quadraui::text_util::char_to_byte_idx(&line_str_pre_decor, char_range.end);
+                    if end_byte > start_byte {
+                        spans.push(StyledSpan {
+                            start_byte,
+                            end_byte,
+                            style: Style {
+                                fg: theme.foreground,
+                                bg: Some(bg),
+                                bold: false,
+                                italic: false,
+                                font_scale: 1.0,
+                            },
+                        });
+                    }
+                }
+            }
+        }
+
         let is_md_preview = engine.md_preview_links.contains_key(&window.buffer_id);
         let wrap_on =
             (engine.settings.wrap || is_md_preview) && render_viewport_cols > 0 && !is_fold_header;
