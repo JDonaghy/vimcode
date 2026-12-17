@@ -852,12 +852,27 @@ pub(crate) fn run_shared_tick_chores(
     // line 0 out of view to keep the cursor's new line "on screen" —
     // reproduced both over a real pty (tests/pty_open_line_below_paints_all_lines.rs) and in-process (src/tui_main/app_on_tui_tests.rs's opening_a_line_below_the_last_line_paints_every_line_in_order_1779, via TuiDriver::tick()) between the idle tick that caches this value and the keystroke that acts on it.
     if let Some(layout) = app.cached_screen_layout.borrow().as_ref() {
+        let active_window_id = engine.active_window_id();
+        let mut active_window_resized = false;
         for rw in &layout.windows {
-            engine.set_viewport_for_window(
+            let changed = engine.set_viewport_for_window(
                 rw.window_id,
                 rw.visible_line_capacity.max(1),
                 rw.text_viewport_cols.max(1),
             );
+            if changed && rw.window_id == active_window_id {
+                active_window_resized = true;
+            }
+        }
+        // A pane that just got shorter (or taller) can leave the cursor
+        // row outside the newly-measured viewport — e.g. a diff pane
+        // opened into a window shorter than it was laid out for. Nothing
+        // else re-runs cursor visibility off a pure geometry change, so
+        // do it here, once, only when the active window's own viewport
+        // actually moved.
+        if active_window_resized {
+            engine.ensure_cursor_visible();
+            needs_redraw = true;
         }
     }
 
