@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use super::ai::AiMessage;
-use super::buffer::{Buffer, BufferId};
+use super::buffer::{Buffer, BufferId, Dirty, DirtyLines};
 use super::buffer_manager::{BufferManager, BufferState};
 use super::comment;
 use super::completion::CompletionCandidate;
@@ -3732,6 +3732,14 @@ pub struct Engine {
     /// row to a real buffer line or a padding filler so that matching content
     /// appears at the same row on both sides of a diff split.
     pub diff_aligned: HashMap<WindowId, Vec<AlignedDiffEntry>>,
+    /// Aligned row of each source line of `diff_aligned`, kept in sync with
+    /// it on every full recompute *and* every windowed one (`diff_line_rows_cache`'s
+    /// `LineRows`, in `diff_rows.rs`, is a lazily-rebuilt render-time cache
+    /// that this is not: this index is always current, so
+    /// `refresh_diff_if_pair_changed`'s windowed path can look up a line's
+    /// row in O(1) without an O(file) rebuild). `usize::MAX` marks a line the
+    /// aligned sequence does not hold.
+    diff_line_to_row: HashMap<WindowId, Vec<usize>>,
     /// Buffer ids and text revisions of the two diff panes as of the last
     /// `compute_diff`, used to detect edits to a diffed buffer.
     diff_pane_snapshot: Option<DiffPaneSignature>,
@@ -3757,6 +3765,12 @@ pub struct Engine {
     /// results, tagged with `diff_aligned_rev`.
     intra_line_diff_cache:
         std::cell::RefCell<HashMap<WindowId, intra_line_diff::IntraLineDiffCache>>,
+    /// Lines actually handed to `quadraui::compute_hunks` across every
+    /// `refresh_diff_if_pair_changed` call so far (both sides' window sizes
+    /// added together). A windowed recompute adds its (small) window size; a
+    /// full recompute adds the whole file. Exposed so tests can assert an
+    /// edit's cost tracks the changed region, not the file.
+    pub(crate) diff_lines_recomputed: std::cell::Cell<usize>,
 
     /// Receiver for background `git show HEAD:file` results used by
     /// the Source Control panel's click-to-diff flow.  The thread sends
@@ -5485,6 +5499,7 @@ impl Engine {
             diff_window_pair: None,
             diff_results: HashMap::new(),
             diff_aligned: HashMap::new(),
+            diff_line_to_row: HashMap::new(),
             diff_pane_snapshot: None,
             diff_fold_applied: HashMap::new(),
             diff_unchanged_hidden: false,
@@ -5494,6 +5509,7 @@ impl Engine {
             diff_aligned_rev: 0,
             diff_painted_rows_cache: std::cell::RefCell::new(HashMap::new()),
             intra_line_diff_cache: std::cell::RefCell::new(HashMap::new()),
+            diff_lines_recomputed: std::cell::Cell::new(0),
             sc_diff_rx: None,
             sc_diff_pending_win: None,
             sc_refresh_rx: None,
@@ -7056,6 +7072,7 @@ impl Engine {
     /// aligned-row index after the user exits diff mode.
     pub(crate) fn clear_all_diff_alignment(&mut self) {
         self.diff_aligned.clear();
+        self.diff_line_to_row.clear();
         self.diff_aligned_rev += 1;
         self.diff_pane_snapshot = None;
         self.diff_fold_applied.clear();
