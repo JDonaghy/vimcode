@@ -4427,6 +4427,15 @@ impl Engine {
 
     /// Save per-workspace session state (open files, cursor positions).
     pub fn save_session_for_workspace(&self, root: &Path) {
+        self.workspace_session_snapshot()
+            .save_for_workspace(root)
+            .ok();
+    }
+
+    /// Build the per-workspace session (open files per group, group layout,
+    /// active file and group, cursor positions, sidebar width) exactly as
+    /// [`Engine::save_session_for_workspace`] persists it.
+    pub(crate) fn workspace_session_snapshot(&self) -> SessionState {
         let mut ws_session = SessionState::default();
 
         // Collect open file paths per group (by iterating each group's tabs).
@@ -4488,7 +4497,7 @@ impl Engine {
         // resized before this runs must still save its real per-backend
         // default, not that placeholder.
         ws_session.sidebar_width_lh = Some(self.app_shell.sidebar_width());
-        ws_session.save_for_workspace(root).ok();
+        ws_session
     }
 
     /// Recursively convert the engine's GroupLayout tree into a SessionGroupLayout

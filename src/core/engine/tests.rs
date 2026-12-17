@@ -4717,7 +4717,8 @@ fn test_visual_line_multiple_lines() {
     assert_eq!(engine.view().cursor.line, 1);
 }
 
-// ===================================================================
+// ============================================================}
+
 // Count infrastructure tests (Step 1)
 // ===================================================================
 
@@ -38420,4 +38421,109 @@ fn test_diff_ignores_a_pre_diff_dirty_range_after_a_bypassed_replacement() {
         &mut engine,
         "after a pre-diff dirty range and a later bypassed replacement elsewhere",
     );
+=======
+/// Push the workspace-session autosave timer past its debounce interval so
+/// the next `poll_idle` performs the check.
+fn age_session_autosave_timer(engine: &mut Engine) {
+    engine.session_autosave_last_check = std::time::Instant::now()
+        .checked_sub(Engine::SESSION_AUTOSAVE_INTERVAL * 2)
+        .unwrap_or_else(std::time::Instant::now);
+}
+
+/// The workspace session is flushed from the idle tick while running --
+/// without a quit -- so a crash restores the layout from seconds ago.
+#[test]
+fn test_poll_idle_flushes_workspace_session_without_quit() {
+    use crate::core::session::SessionGroupLayout;
+    let dir = test_temp_path("vimcode_session_autosave_ws_root");
+    std::fs::create_dir_all(&dir).unwrap();
+    let a = dir.join("vimcode_sa_a.txt");
+    let b = dir.join("vimcode_sa_b.txt");
+    let c = dir.join("vimcode_sa_c.txt");
+    std::fs::write(&a, "aaa").unwrap();
+    std::fs::write(&b, "bbb").unwrap();
+    std::fs::write(&c, "ccc").unwrap();
+
+    let mut engine = Engine::new();
+    engine.settings.swap_file = false;
+    engine.workspace_root = Some(dir.clone());
+    engine.open_file_with_mode(&a, OpenMode::Permanent).unwrap();
+    engine.new_tab(Some(&b));
+
+    // Within the debounce interval nothing is flushed yet.
+    engine.session_autosave_last_check = std::time::Instant::now();
+    engine.poll_idle();
+    assert!(
+        engine.last_flushed_workspace_session().is_none(),
+        "the autosave must be debounced, not run on every idle tick"
+    );
+
+    age_session_autosave_timer(&mut engine);
+    engine.poll_idle();
+    let snap = engine
+        .last_flushed_workspace_session()
+        .expect("idle tick past the debounce should flush the workspace session");
+    match snap.group_layout {
+        Some(SessionGroupLayout::Leaf { files, active_tab }) => {
+            assert_eq!(files, vec![a.clone(), b.clone()]);
+            assert_eq!(active_tab, 1);
+        }
+        other => panic!("expected a single-group leaf layout, got {other:?}"),
+    }
+    assert_eq!(snap.active_file.as_deref(), Some(b.as_path()));
+
+    // Split into a second group, open c there, and switch group 0 back to
+    // its first tab -- all without quitting.
+    engine.open_editor_group(SplitDirection::Vertical);
+    engine.new_tab(Some(&c));
+    let ids = engine.group_layout.group_ids();
+    assert_eq!(ids.len(), 2);
+    engine.editor_groups.get_mut(&ids[0]).unwrap().active_tab = 0;
+
+    age_session_autosave_timer(&mut engine);
+    engine.poll_idle();
+    let snap = engine.last_flushed_workspace_session().unwrap();
+    match snap.group_layout {
+        Some(SessionGroupLayout::Split { first, second, .. }) => {
+            match *first {
+                SessionGroupLayout::Leaf { files, active_tab } => {
+                    assert_eq!(files, vec![a.clone(), b.clone()]);
+                    assert_eq!(active_tab, 0, "group 0's tab switch must be flushed");
+                }
+                other => panic!("expected leaf, got {other:?}"),
+            }
+            match *second {
+                SessionGroupLayout::Leaf { files, .. } => {
+                    assert!(
+                        files.contains(&c),
+                        "file opened in the new group must be flushed: {files:?}"
+                    );
+                }
+                other => panic!("expected leaf, got {other:?}"),
+            }
+        }
+        other => panic!("expected a two-group split layout, got {other:?}"),
+    }
+    assert_eq!(snap.active_group, 1);
+    assert_eq!(snap.active_file.as_deref(), Some(c.as_path()));
+
+    // With no layout change since the last flush, the next check is clean
+    // and does not rewrite the session.
+    age_session_autosave_timer(&mut engine);
+    assert!(!engine.tick_session_autosave());
+
+    let _ = std::fs::remove_file(&a);
+    let _ = std::fs::remove_file(&b);
+    let _ = std::fs::remove_file(&c);
+    let _ = std::fs::remove_dir(&dir);
+}
+
+/// No workspace open means no session to keep current.
+#[test]
+fn test_session_autosave_noop_without_workspace() {
+    let mut engine = Engine::new();
+    engine.workspace_root = None;
+    age_session_autosave_timer(&mut engine);
+    assert!(!engine.tick_session_autosave());
+    assert!(engine.last_flushed_workspace_session().is_none());
 }
