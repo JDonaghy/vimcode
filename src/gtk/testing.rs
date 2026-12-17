@@ -1463,6 +1463,15 @@ mod tests {
         assert_eq!(engine.diff_unchanged_hidden, hidden);
         let (a, b) = engine.diff_window_pair.unwrap();
         engine.active_tab_mut().active_window = a;
+        // `diffsplit` parks the cursor on the first difference, which this
+        // harness's `block`-row insertion puts well past the window's
+        // viewport — pin it back to line 0 (on screen either way) so the
+        // scroll-mechanics assertions below start from the deterministic,
+        // unscrolled baseline they were written against, rather than
+        // wherever cursor-visibility lands it on the first tick.
+        for id in [a, b] {
+            engine.windows.get_mut(&id).unwrap().view.cursor.line = 0;
+        }
         let mut h = harness(engine, 1400, 900);
         // The idle tick copies each pane's painted row capacity into the
         // engine, as the running app does before the first key.

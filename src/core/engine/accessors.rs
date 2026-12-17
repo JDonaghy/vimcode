@@ -715,11 +715,23 @@ impl Engine {
         self.view_mut().viewport_cols = cols;
     }
 
-    /// Set viewport dimensions for a specific window (used by TUI for per-pane sizing).
-    pub fn set_viewport_for_window(&mut self, window_id: WindowId, lines: usize, cols: usize) {
+    /// Set viewport dimensions for a specific window (used by TUI for
+    /// per-pane sizing). Returns `true` when either dimension actually
+    /// changed, so callers can re-run cursor-visibility logic only on a
+    /// real resize rather than every idle tick.
+    pub fn set_viewport_for_window(
+        &mut self,
+        window_id: WindowId,
+        lines: usize,
+        cols: usize,
+    ) -> bool {
         if let Some(window) = self.windows.get_mut(&window_id) {
+            let changed = window.view.viewport_lines != lines || window.view.viewport_cols != cols;
             window.view.viewport_lines = lines;
             window.view.viewport_cols = cols;
+            changed
+        } else {
+            false
         }
     }
 
