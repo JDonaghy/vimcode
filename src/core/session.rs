@@ -332,7 +332,14 @@ impl ExtensionState {
 #[serde(tag = "type")]
 pub enum SessionGroupLayout {
     /// A single editor group with its open files.
-    Leaf { files: Vec<PathBuf> },
+    Leaf {
+        files: Vec<PathBuf>,
+        /// Index into `files` of the tab that was active in this group.
+        /// Absent in session files written before this field existed, in
+        /// which case it defaults to the first tab.
+        #[serde(default)]
+        active_tab: usize,
+    },
     /// A split containing two sub-layouts.
     Split {
         /// 0 = Vertical (side-by-side), 1 = Horizontal (stacked).
@@ -959,14 +966,19 @@ mod tests {
             ratio: 0.5,
             first: Box::new(SessionGroupLayout::Leaf {
                 files: vec![PathBuf::from("/tmp/a.rs")],
+                active_tab: 0,
             }),
             second: Box::new(SessionGroupLayout::Split {
                 direction: 1,
                 ratio: 0.6,
                 first: Box::new(SessionGroupLayout::Leaf {
                     files: vec![PathBuf::from("/tmp/b.rs"), PathBuf::from("/tmp/c.rs")],
+                    active_tab: 1,
                 }),
-                second: Box::new(SessionGroupLayout::Leaf { files: vec![] }),
+                second: Box::new(SessionGroupLayout::Leaf {
+                    files: vec![],
+                    active_tab: 0,
+                }),
             }),
         };
         let json = serde_json::to_string(&layout).unwrap();
@@ -980,6 +992,39 @@ mod tests {
             assert!((ratio - 0.5).abs() < f64::EPSILON);
         } else {
             panic!("expected Split");
+        }
+        if let SessionGroupLayout::Split { first, second, .. } = &restored {
+            if let SessionGroupLayout::Leaf { active_tab, .. } = first.as_ref() {
+                assert_eq!(*active_tab, 0);
+            } else {
+                panic!("expected Leaf");
+            }
+            if let SessionGroupLayout::Split { first, .. } = second.as_ref() {
+                if let SessionGroupLayout::Leaf { active_tab, .. } = first.as_ref() {
+                    assert_eq!(*active_tab, 1);
+                } else {
+                    panic!("expected Leaf");
+                }
+            } else {
+                panic!("expected Split");
+            }
+        }
+    }
+
+    #[test]
+    fn test_session_group_layout_leaf_active_tab_defaults_for_old_format() {
+        // Session files written before `active_tab` existed only had `files`.
+        let json = r#"{"type":"Leaf","files":["/tmp/a.rs","/tmp/b.rs"]}"#;
+        let restored: SessionGroupLayout = serde_json::from_str(json).unwrap();
+        match restored {
+            SessionGroupLayout::Leaf { files, active_tab } => {
+                assert_eq!(
+                    files,
+                    vec![PathBuf::from("/tmp/a.rs"), PathBuf::from("/tmp/b.rs")]
+                );
+                assert_eq!(active_tab, 0);
+            }
+            _ => panic!("expected Leaf"),
         }
     }
 
