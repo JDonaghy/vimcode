@@ -1549,6 +1549,174 @@ mod tests {
             assert_aligned(driver, "after the edit");
         }
 
+        /// Typing character by character on an unchanged line deep inside a
+        /// 20k-line diff repaints after every keystroke with the typed text
+        /// visible, the edited line highlighted on the same row as its
+        /// unedited partner, both panes row-aligned around the inserted lines,
+        /// and the per-keystroke re-diff confined to a window around the edit.
+        /// Backspacing the text away clears the highlight again.
+        #[test]
+        fn typing_in_a_large_diff_repaints_each_keystroke_aligned_and_highlighted_via_shell_app() {
+            let dir = std::env::temp_dir().join(format!(
+                "vimcode_tui_diff_large_typing_{}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let f1 = dir.join("left.txt");
+            let f2 = dir.join("right.txt");
+            const LINES: usize = 20_000;
+            let (mut left, mut right) = (String::new(), String::new());
+            for i in 0..LINES {
+                left.push_str(&format!("row{i:05}\n"));
+                right.push_str(&format!("row{i:05}\n"));
+                if i == 10_012 {
+                    right.push_str("inserted_a\ninserted_b\n");
+                }
+            }
+            std::fs::write(&f1, left).unwrap();
+            std::fs::write(&f2, right).unwrap();
+            let mut engine = plain_engine();
+            engine
+                .open_file_with_mode(&f1, crate::core::engine::OpenMode::Permanent)
+                .unwrap();
+            engine.execute_command(&format!("diffsplit {}", f2.display()));
+            engine.diff_toggle_hide_unchanged();
+            let theme = crate::render::Theme::from_name(&engine.settings.colorscheme);
+            let diff_bgs = [
+                quadraui::tui::ratatui_color(theme.diff_added_bg),
+                quadraui::tui::ratatui_color(theme.diff_removed_bg),
+            ];
+            let mut h = harness_no_sidebar(engine);
+
+            let screen_rows = |driver: &quadraui::tui::testing::TuiDriver<_>| -> Vec<String> {
+                driver.screen().lines().map(str::to_string).collect()
+            };
+            let highlighted_on_row = |driver: &quadraui::tui::testing::TuiDriver<_>, y: u16| {
+                driver
+                    .styled_row(y)
+                    .iter()
+                    .filter(|(_, st)| diff_bgs.contains(&st.bg))
+                    .count()
+            };
+            // Every painted `row1000N` line sits opposite the same line in the
+            // other pane, and each inserted line sits opposite filler.
+            let assert_aligned = |driver: &quadraui::tui::testing::TuiDriver<_>, ctx: &str| {
+                let screen = driver.screen().to_string();
+                let mut shared = 0;
+                for row in screen.lines() {
+                    if let Some(at) = row.find("row100") {
+                        let tail = &row[at + 3..];
+                        if let Some(second) = tail.find("row100") {
+                            assert_eq!(
+                                &row[at..at + 8],
+                                &tail[second..second + 8],
+                                "{ctx}: panes disagree on a row; screen:\n{screen}"
+                            );
+                            shared += 1;
+                        }
+                    }
+                    if row.contains("inserted_") {
+                        assert_eq!(
+                            row.matches("inserted_").count(),
+                            1,
+                            "{ctx}: an inserted line must have filler opposite; screen:\n{screen}"
+                        );
+                        assert!(
+                            !row.contains("row100"),
+                            "{ctx}: an inserted line must sit opposite filler; screen:\n{screen}"
+                        );
+                    }
+                }
+                assert!(shared > 2, "{ctx}: too few shared rows; screen:\n{screen}");
+                assert!(
+                    screen.contains("inserted_a"),
+                    "{ctx}: the inserted lines must stay painted; screen:\n{screen}"
+                );
+            };
+
+            // The idle tick hands the engine the painted pane geometry.
+            h.driver.tick();
+            h.driver.type_char(':');
+            for c in "10002".chars() {
+                h.driver.type_char(c);
+            }
+            h.driver.press_named(quadraui::NamedKey::Enter);
+            assert_aligned(&h.driver, "after the jump");
+            let edited_row = screen_rows(&h.driver)
+                .iter()
+                .position(|r| r.matches("row10001").count() == 2)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "precondition: line 10001 paints in both panes; screen:\n{}",
+                        h.driver.screen()
+                    )
+                }) as u16;
+            assert_eq!(
+                highlighted_on_row(&h.driver, edited_row),
+                0,
+                "precondition: the unedited line paints no diff highlight; screen:\n{}",
+                h.driver.screen()
+            );
+
+            h.driver.type_char('A');
+            let typed = "_typed";
+            for (n, c) in typed.chars().enumerate() {
+                let before = h.engine.borrow().diff_lines_recomputed.get();
+                h.driver.type_char(c);
+                let recomputed = h.engine.borrow().diff_lines_recomputed.get() - before;
+                let so_far = format!("row10001{}", &typed[..=n]);
+                let ctx = format!("after typing {so_far:?}");
+                assert!(
+                    recomputed < LINES / 10,
+                    "{ctx}: a keystroke re-diffed {recomputed} lines of a {LINES}-line diff"
+                );
+                let rows = screen_rows(&h.driver);
+                let y = rows
+                    .iter()
+                    .position(|r| r.contains(&so_far))
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{ctx}: the typed text must paint; screen:\n{}",
+                            rows.join("\n")
+                        )
+                    });
+                assert_eq!(
+                    rows[y].matches("row10001").count(),
+                    2,
+                    "{ctx}: the edited line must sit opposite its partner; screen:\n{}",
+                    rows.join("\n")
+                );
+                assert!(
+                    highlighted_on_row(&h.driver, y as u16) > 0,
+                    "{ctx}: the edited line must paint a diff highlight; screen:\n{}",
+                    rows.join("\n")
+                );
+                assert_aligned(&h.driver, &ctx);
+            }
+
+            for _ in typed.chars() {
+                h.driver.press_named(quadraui::NamedKey::Backspace);
+            }
+            h.driver.press_named(quadraui::NamedKey::Escape);
+            let rows = screen_rows(&h.driver);
+            assert!(
+                !h.driver.screen_contains("_typed") && !h.driver.screen_contains("row10001_"),
+                "the backspaced text must be gone; screen:\n{}",
+                rows.join("\n")
+            );
+            let y = rows
+                .iter()
+                .position(|r| r.matches("row10001").count() == 2)
+                .expect("line 10001 paints in both panes again") as u16;
+            assert_eq!(
+                highlighted_on_row(&h.driver, y),
+                0,
+                "a line restored to match its partner paints no diff highlight; screen:\n{}",
+                rows.join("\n")
+            );
+            assert_aligned(&h.driver, "after backspacing");
+        }
+
         /// With unchanged sections hidden, editing the changed line of a diff
         /// pane to equal the other side must leave the typed text on screen and
         /// no diff highlight behind.
