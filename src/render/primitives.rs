@@ -30,6 +30,10 @@ pub trait ColorExt: Sized {
     /// Derive a subtle colorcolumn background from this colour.
     /// Slightly less prominent than cursorline — a gentle column tint.
     fn colorcolumn_tint(self) -> Self;
+    /// Derive a stronger, more saturated-looking shade of a diff
+    /// added/removed background, for marking the exact characters that
+    /// changed within an otherwise-whole-line diff highlight.
+    fn diff_text_tint(self) -> Self;
     /// Normalise to `(f32, f32, f32, f32)` RGBA with full opacity.
     /// Used by Direct2D (`D2D1_COLOR_F`) and Core Graphics (`CGColor`).
     fn to_f32_rgba(self) -> (f32, f32, f32, f32);
@@ -57,6 +61,15 @@ impl ColorExt for Color {
             self.lighten(0.08)
         } else {
             self.darken(0.06)
+        }
+    }
+
+    fn diff_text_tint(self) -> Self {
+        let lum = 0.299 * self.r as f64 + 0.587 * self.g as f64 + 0.114 * self.b as f64;
+        if lum < 128.0 {
+            self.lighten(0.18)
+        } else {
+            self.darken(0.12)
         }
     }
 

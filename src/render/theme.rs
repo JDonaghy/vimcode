@@ -139,6 +139,14 @@ pub struct Theme {
     pub diff_added_bg: Color,
     pub diff_removed_bg: Color,
     pub diff_padding_bg: Color,
+    /// Stronger-shade background for the exact characters that differ
+    /// within a modified diff line (intra-line diff), layered over
+    /// `diff_added_bg` via a span that covers just those characters.
+    pub diff_added_text_bg: Color,
+    /// Stronger-shade background for the exact characters that differ
+    /// within a modified diff line (intra-line diff), layered over
+    /// `diff_removed_bg` via a span that covers just those characters.
+    pub diff_removed_text_bg: Color,
 
     // DAP stopped-line highlight
     pub dap_stopped_bg: Color,
@@ -341,6 +349,8 @@ impl Theme {
             // Two-way diff backgrounds — must be clearly green/red in terminals
             diff_added_bg: hex("#14541a"),
             diff_removed_bg: hex("#541a1a"),
+            diff_added_text_bg: hex("#14541a").diff_text_tint(),
+            diff_removed_text_bg: hex("#541a1a").diff_text_tint(),
             diff_padding_bg: hex("#2d2d2d"),
 
             // DAP stopped-line (dark amber)
@@ -503,6 +513,8 @@ impl Theme {
             // (bg #282828)
             diff_added_bg: hex("#1e5e24"),
             diff_removed_bg: hex("#5e2424"),
+            diff_added_text_bg: hex("#1e5e24").diff_text_tint(),
+            diff_removed_text_bg: hex("#5e2424").diff_text_tint(),
             diff_padding_bg: hex("#333333"),
 
             dap_stopped_bg: hex("#3a3000"),
@@ -654,6 +666,8 @@ impl Theme {
             // (bg #1a1b26)
             diff_added_bg: hex("#14541a"),
             diff_removed_bg: hex("#541a28"),
+            diff_added_text_bg: hex("#14541a").diff_text_tint(),
+            diff_removed_text_bg: hex("#541a28").diff_text_tint(),
             diff_padding_bg: hex("#252530"),
 
             dap_stopped_bg: hex("#2a2500"),
@@ -805,6 +819,8 @@ impl Theme {
             // (bg #002b36)
             diff_added_bg: hex("#005e30"),
             diff_removed_bg: hex("#5e1a28"),
+            diff_added_text_bg: hex("#005e30").diff_text_tint(),
+            diff_removed_text_bg: hex("#5e1a28").diff_text_tint(),
             diff_padding_bg: hex("#0a3545"),
 
             dap_stopped_bg: hex("#2b2000"),
@@ -956,6 +972,8 @@ impl Theme {
             // (bg #1e1e1e)
             diff_added_bg: hex("#14541a"),
             diff_removed_bg: hex("#541a1a"),
+            diff_added_text_bg: hex("#14541a").diff_text_tint(),
+            diff_removed_text_bg: hex("#541a1a").diff_text_tint(),
             diff_padding_bg: hex("#2d2d2d"),
 
             dap_stopped_bg: hex("#3a3000"),
@@ -1114,6 +1132,8 @@ impl Theme {
             // (bg #1f1f1f)
             diff_added_bg: hex("#14541a"),
             diff_removed_bg: hex("#541a1a"),
+            diff_added_text_bg: hex("#14541a").diff_text_tint(),
+            diff_removed_text_bg: hex("#541a1a").diff_text_tint(),
             diff_padding_bg: hex("#2d2d2d"),
 
             dap_stopped_bg: hex("#3a3000"),
@@ -1270,6 +1290,8 @@ impl Theme {
 
             diff_added_bg: hex("#dfffdf"),
             diff_removed_bg: hex("#ffdede"),
+            diff_added_text_bg: hex("#dfffdf").diff_text_tint(),
+            diff_removed_text_bg: hex("#ffdede").diff_text_tint(),
             diff_padding_bg: hex("#f0f0f0"),
 
             dap_stopped_bg: hex("#ffffcc"),
@@ -1623,6 +1645,12 @@ impl Theme {
                 theme.diff_removed_bg = c;
             }
         }
+        // Re-derive the intra-line shades from whatever
+        // `diff_added_bg`/`diff_removed_bg` ended up as above — otherwise
+        // an imported theme that overrides those two keeps the OneDark
+        // base's stale tint instead of one that matches its own colours.
+        theme.diff_added_text_bg = theme.diff_added_bg.diff_text_tint();
+        theme.diff_removed_text_bg = theme.diff_removed_bg.diff_text_tint();
 
         // ── Annotations / ghost text ─────────────────────────────────────
         if let Some(c) = color("editorGhostText.foreground") {
