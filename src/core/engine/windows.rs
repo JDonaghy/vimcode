@@ -3560,6 +3560,52 @@ impl Engine {
         let _ = self.session.save();
     }
 
+    /// Minimum interval between two workspace-session autosave checks.
+    pub(crate) const SESSION_AUTOSAVE_INTERVAL: std::time::Duration =
+        std::time::Duration::from_secs(3);
+
+    /// Keep the per-workspace session current while running, so a crash
+    /// restores the layout from seconds ago rather than from the last clean
+    /// exit. Called from [`Engine::poll_idle`].
+    ///
+    /// Debounced: at most once per [`Engine::SESSION_AUTOSAVE_INTERVAL`] the
+    /// workspace session snapshot is rebuilt and compared to the last one
+    /// flushed. Any tab open/close/switch, group focus/split/close or file
+    /// open changes the snapshot and so marks the session dirty; only then
+    /// is it written (via the same atomic write as
+    /// [`Engine::save_session_for_workspace`]). Returns `true` when a flush
+    /// happened. No-op in the no-workspace state.
+    pub(crate) fn tick_session_autosave(&mut self) -> bool {
+        if self.session_autosave_last_check.elapsed() < Self::SESSION_AUTOSAVE_INTERVAL {
+            return false;
+        }
+        self.session_autosave_last_check = std::time::Instant::now();
+        let Some(root) = self.workspace_root.clone() else {
+            return false;
+        };
+        let snapshot = self.workspace_session_snapshot();
+        let Ok(json) = serde_json::to_string(&snapshot) else {
+            return false;
+        };
+        if let Some((flushed_root, flushed_json)) = &self.session_last_flushed {
+            if *flushed_root == root && *flushed_json == json {
+                return false;
+            }
+        }
+        snapshot.save_for_workspace(&root).ok();
+        self.session_last_flushed = Some((root, json));
+        true
+    }
+
+    /// The workspace session as last written by
+    /// [`Engine::tick_session_autosave`], or `None` before the first flush.
+    #[cfg(test)]
+    pub(crate) fn last_flushed_workspace_session(&self) -> Option<SessionState> {
+        self.session_last_flushed
+            .as_ref()
+            .and_then(|(_, json)| serde_json::from_str(json).ok())
+    }
+
     /// Restore open files from session state (called at startup when no CLI file is given).
     /// Each file gets its own tab; the previously-active file's tab is focused.
     /// Skips files that no longer exist. Removes the initial empty scratch buffer.

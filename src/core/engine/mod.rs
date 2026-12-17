@@ -5155,6 +5155,17 @@ pub struct Engine {
     /// Rate-limiting timer for `check_file_changes` inside `poll_idle`.
     idle_last_file_check: std::time::Instant,
 
+    /// Rate-limiting timer for the workspace-session autosave inside
+    /// `poll_idle` (see [`Engine::tick_session_autosave`]).
+    session_autosave_last_check: std::time::Instant,
+
+    /// Serialised form of the last workspace session written by
+    /// [`Engine::tick_session_autosave`], paired with the workspace root it
+    /// was written for. The idle tick compares a fresh snapshot against it
+    /// to decide whether the layout (tabs, groups, focus, open files) is
+    /// dirty and needs flushing.
+    session_last_flushed: Option<(PathBuf, String)>,
+
     /// Busy-spinner animation frame, advanced by `poll_idle` once
     /// per tick while any `acp_sessions` entry is `ai_streaming` — the app-
     /// owned counter `quadraui::Spinner`'s own doc says a host must drive
@@ -5868,6 +5879,8 @@ impl Engine {
             file_watcher_pending: HashSet::new(),
             accelerators: Vec::new(),
             idle_last_file_check: std::time::Instant::now(),
+            session_autosave_last_check: std::time::Instant::now(),
+            session_last_flushed: None,
             ai_spinner_frame: 0,
         };
         // A freshly-built `ShellView` (above) defaults `sidebar_visible: true`,
@@ -6198,6 +6211,7 @@ impl Engine {
             redraw = true;
         }
         self.tick_notifications();
+        self.tick_session_autosave();
         if self.idle_last_file_check.elapsed() >= std::time::Duration::from_secs(2) {
             self.idle_last_file_check = std::time::Instant::now();
             redraw |= self.check_file_changes();
