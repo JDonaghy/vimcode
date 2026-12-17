@@ -5327,6 +5327,48 @@ mod tests {
         assert_eq!(highlighted, 0, "no diff highlight may remain");
     }
 
+    /// `:only` on a fold-bearing diff pane leaves the survivor painting the
+    /// lines the diff had folded away.
+    #[test]
+    fn only_on_a_folded_diff_pane_paints_the_formerly_folded_lines_via_gtk_driver() {
+        let dir =
+            std::env::temp_dir().join(format!("vimcode_gtk_diff_only_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("left.txt");
+        let f2 = dir.join("right.txt");
+        let text = |side: &str| -> String {
+            (1..=60)
+                .map(|i| match i {
+                    5 | 50 => format!("{side} changed {i}\n"),
+                    _ => format!("line {i}\n"),
+                })
+                .collect()
+        };
+        std::fs::write(&f1, text("left")).unwrap();
+        std::fs::write(&f2, text("right")).unwrap();
+        let mut engine = Engine::new_for_test();
+        engine
+            .open_file_with_mode(&f1, crate::core::engine::OpenMode::Permanent)
+            .unwrap();
+        engine.execute_command(&format!("diffsplit {}", f2.display()));
+        let mut h = harness(engine, 1400, 900);
+        h.driver.render();
+        let paints_line = |h: &Harness<_>, n: usize| {
+            let want = format!("line {n}");
+            h.driver.painted_texts().iter().any(|t| t.trim() == want)
+        };
+        assert!(!paints_line(&h, 20), "precondition: line 20 is folded away");
+        for c in ":only".chars() {
+            h.driver.type_char(c);
+        }
+        h.driver.press_named(quadraui::NamedKey::Enter);
+        h.driver.render();
+        assert!(
+            paints_line(&h, 20),
+            "the survivor paints the formerly folded lines"
+        );
+    }
+
     /// A natively-expressible dialog (no `DialogTable`, no text input — the
     /// "Unsaved Changes" confirm is exactly this shape) must be presented via
     /// a real `PlatformServices::show_message_dialog` call *exactly once* per

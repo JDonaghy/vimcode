@@ -1263,6 +1263,55 @@ mod tests {
             );
         }
 
+        /// `:only` on a fold-bearing diff pane leaves the survivor painting the
+        /// lines the diff had folded away.
+        #[test]
+        fn only_on_a_folded_diff_pane_paints_the_formerly_folded_lines_via_shell_app() {
+            let dir =
+                std::env::temp_dir().join(format!("vimcode_tui_diff_only_{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let f1 = dir.join("left.txt");
+            let f2 = dir.join("right.txt");
+            let text = |side: &str| -> String {
+                (1..=60)
+                    .map(|i| match i {
+                        5 | 50 => format!("{side} changed {i}\n"),
+                        _ => format!("line {i}\n"),
+                    })
+                    .collect()
+            };
+            std::fs::write(&f1, text("left")).unwrap();
+            std::fs::write(&f2, text("right")).unwrap();
+            let mut engine = plain_engine();
+            engine
+                .open_file_with_mode(&f1, crate::core::engine::OpenMode::Permanent)
+                .unwrap();
+            engine.execute_command(&format!("diffsplit {}", f2.display()));
+            let mut h = harness_no_sidebar(engine);
+            let driver = &mut h.driver;
+            let paints_line = |driver: &quadraui::tui::testing::TuiDriver<_>, n: usize| {
+                let n = n.to_string();
+                driver.screen().lines().any(|row| {
+                    let words: Vec<&str> = row.split_whitespace().collect();
+                    words.windows(2).any(|w| w[0] == "line" && w[1] == n)
+                })
+            };
+            assert!(
+                !paints_line(driver, 20),
+                "precondition: line 20 is folded away; screen:\n{}",
+                driver.screen()
+            );
+            for c in ":only".chars() {
+                driver.type_char(c);
+            }
+            driver.press_named(quadraui::NamedKey::Enter);
+            assert!(
+                paints_line(driver, 20),
+                "the survivor paints the formerly folded lines; screen:\n{}",
+                driver.screen()
+            );
+        }
+
         /// A 30k-line diff scrolled and edited deep inside the file still paints
         /// both panes on the same rows: shared lines side by side, the inserted
         /// lines opposite blank filler.
