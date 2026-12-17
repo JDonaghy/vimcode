@@ -14348,6 +14348,41 @@ mod tests {
                 }
             }
         }
+
+        /// A real terminal resize must re-run cursor visibility, not just the
+        /// very first pane-geometry measurement: with the cursor deep in the
+        /// tail of a diff, shrinking the terminal has to keep the cursor's
+        /// row painted in the pane, honouring `scrolloff` as far as the tiny
+        /// viewport allows.
+        #[test]
+        fn shrinking_the_terminal_keeps_the_diff_cursor_painted() {
+            let (mut h, _a, b) =
+                sized_tail_fixture("vimcode_tui_diff_resize_cursor_2276", 40, true, false);
+            // Make the tail's own window active and give it a fresh,
+            // comfortably-sized baseline — the fixture's own tick ran
+            // against whichever window `diffsplit` left active, and the
+            // resize-visibility pass only ever re-checks the active window.
+            h.engine.borrow_mut().active_tab_mut().active_window = b;
+            h.driver.render();
+            h.driver.tick();
+            h.driver.render();
+            assert_cursor_line_painted(
+                &h,
+                b,
+                "precondition: cursor must be visible before the terminal shrinks",
+            );
+
+            h.driver.resize(80, 5);
+            h.driver.render();
+            h.driver.tick();
+            h.driver.render();
+
+            assert_cursor_line_painted(
+                &h,
+                b,
+                "cursor's diff row must still be painted after the terminal shrinks to 5 rows",
+            );
+        }
     }
 
     // ─────────────────────────────────────────────────────────────────────────

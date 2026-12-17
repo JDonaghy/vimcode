@@ -869,7 +869,17 @@ pub(crate) fn run_shared_tick_chores(
         // opened into a window shorter than it was laid out for. Nothing
         // else re-runs cursor visibility off a pure geometry change, so
         // do it here, once, only when the active window's own viewport
-        // actually moved.
+        // actually moved — an inactive pane that shrinks keeps its own
+        // cursor outside its viewport until it gets focus; the diff
+        // partner of an active diff window stays in sync through the
+        // diff-row scroll instead. This also fires on the very first tick after a
+        // window opens (default/approximate viewport → the first real
+        // measurement) and on a backend reporting a transient tiny
+        // allocation before its real size settles (e.g. an early GTK
+        // size-allocate): either way the correction is self-healing, not
+        // a one-off corruption — a transient capacity only ever produces
+        // one extra `scroll_top` jump, and the next paint's real geometry
+        // runs this exact path again and reclamps against the real size.
         if active_window_resized {
             engine.ensure_cursor_visible();
             needs_redraw = true;

@@ -1643,6 +1643,59 @@ mod tests {
         }
     }
 
+    /// Diff pair whose right file has a 5-line tail after `shared` shared
+    /// lines, built at `height` pixels. The GTK twin of
+    /// `crate::tui_main::app_on_tui_tests::tests::diff_row_scroll::
+    /// sized_tail_fixture`: cursor and scroll stay exactly where
+    /// `diffsplit` parks them — deep in the tail, with a `scroll_top` sized
+    /// for a comfortable viewport — rather than being reset to line 0, so a
+    /// caller can open the diff straight into a window shorter than that.
+    fn short_tail_harness(
+        name: &str,
+        shared: usize,
+        height: i32,
+    ) -> (
+        Harness<impl AppLogic>,
+        crate::core::WindowId,
+        crate::core::WindowId,
+    ) {
+        let dir = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("left.txt");
+        let f2 = dir.join("right.txt");
+        let shared_lines: String = (0..shared).map(|i| format!("ln{i:03}\n")).collect();
+        let tail: String = (0..5).map(|i| format!("ins{i:03}\n")).collect();
+        std::fs::write(&f1, &shared_lines).unwrap();
+        std::fs::write(&f2, format!("{shared_lines}{tail}")).unwrap();
+        let mut engine = Engine::new();
+        engine
+            .open_file_with_mode(&f1, crate::core::engine::OpenMode::Permanent)
+            .unwrap();
+        engine.execute_command(&format!("diffsplit {}", f2.display()));
+        let (a, b) = engine.diff_window_pair.unwrap();
+        engine.active_tab_mut().active_window = b;
+        let mut h = harness(engine, 1400, height);
+        h.driver.tick();
+        h.driver.render();
+        (h, a, b)
+    }
+
+    /// A diff pane opened into a window shorter than it was laid out for
+    /// must still paint the cursor's row: `diffsplit` parks the cursor deep
+    /// in the tail with a `scroll_top` sized for a comfortable viewport,
+    /// and nothing but the resize-visibility pass measures the real, tiny
+    /// window and re-clamps it.
+    #[test]
+    fn opening_a_diff_into_a_short_window_keeps_the_cursor_painted_via_gtk_driver() {
+        let (h, _a, b) = short_tail_harness("vimcode_gtk_diff_short_window", 40, 200);
+        assert_cursor_line_painted(
+            &h,
+            b,
+            "cursor's diff row must be painted in a window opened shorter \
+             than it was laid out for",
+        );
+    }
+
     /// A 30k-line diff scrolled and edited deep inside the file still paints
     /// both panes on the same rows: shared lines on one row each, the inserted
     /// lines opposite blank filler.
