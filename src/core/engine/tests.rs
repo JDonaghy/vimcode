@@ -38294,3 +38294,71 @@ fn test_diff_typing_recomputes_only_the_changed_region() {
         .any(|l| l.raw_text.starts_with("xxxxxline ")));
     assert_diff_state_is_fresh(&mut engine, "after incremental edits deep in the file");
 }
+
+/// A single edit lands on a buffer — recorded as `Dirty::Lines` — before any
+/// diff pair exists. `:diffsplit`'s first full compute must consume that
+/// pending range rather than leave it sitting around; otherwise a later edit
+/// to the same buffer that bypasses `insert`/`delete_range` entirely (a
+/// whole-content replacement, the way source-control "discard", a
+/// search-and-replace-all and plugin/LSP edits all do) could have that
+/// stale, unrelated range mistaken for a description of what it actually
+/// changed, and the real change would never make it into `diff_results`.
+#[test]
+fn test_diff_ignores_a_pre_diff_dirty_range_after_a_bypassed_replacement() {
+    let lines = 2_000;
+    let text = |n: usize| -> String { (0..n).map(|i| format!("line {i}\n")).collect() };
+    let dir = test_temp_path("vimcode_diff_stale_predirty_dirty");
+    std::fs::create_dir_all(&dir).unwrap();
+    let f1 = dir.join("left.txt");
+    let f2 = dir.join("right.txt");
+    std::fs::write(&f1, text(lines)).unwrap();
+    std::fs::write(&f2, text(lines)).unwrap();
+    let mut engine = Engine::new();
+    engine
+        .open_file_with_mode(&f1, OpenMode::Permanent)
+        .unwrap();
+
+    // One edit, with far more than `DIFF_INCREMENTAL_CONTEXT` unchanged
+    // lines on each side of it — deep enough that a windowed re-diff could
+    // trust it — lands and is recorded as `Dirty::Lines` before any diff
+    // pair exists.
+    {
+        let w = engine.windows.get_mut(&engine.active_window_id()).unwrap();
+        w.view.cursor.line = 50;
+        w.view.cursor.col = 0;
+    }
+    press_char(&mut engine, 'i');
+    type_in_insert_mode(&mut engine, "x");
+
+    // Entering diff mode runs a full compute, which must consume that
+    // pending dirty range rather than leave it to be (mis)trusted later.
+    engine.execute_command(&format!("diffsplit {}", f2.display()));
+    assert_diff_state_is_fresh(&mut engine, "just after :diffsplit");
+
+    // A later change to the same buffer that bypasses `insert`/
+    // `delete_range` — a whole-content replacement far from line 50, keeping
+    // the line count the same.
+    let (a_win, _b_win) = engine.diff_window_pair.unwrap();
+    let a_bid = engine.windows.get(&a_win).unwrap().buffer_id;
+    let replaced: String = (0..lines)
+        .map(|i| {
+            if i == 50 {
+                "xline 50\n".to_string()
+            } else if i == 1_000 {
+                "CHANGED\n".to_string()
+            } else {
+                format!("line {i}\n")
+            }
+        })
+        .collect();
+    engine.buffer_manager.get_mut(a_bid).unwrap().buffer.content =
+        ropey::Rope::from_str(&replaced).into();
+
+    // The idle tick is where a real backend picks up edits that bypassed
+    // the key/command path.
+    engine.poll_idle();
+    assert_diff_state_is_fresh(
+        &mut engine,
+        "after a pre-diff dirty range and a later bypassed replacement elsewhere",
+    );
+}
