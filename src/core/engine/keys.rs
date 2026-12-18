@@ -1060,6 +1060,15 @@ impl Engine {
     /// Advance macro playback by processing the next keystroke in the queue.
     /// Returns true if there are more keys to process.
     pub fn advance_macro_playback(&mut self) -> (bool, EngineAction) {
+        // A paste recorded mid-macro is a `<Paste:HEX>` token (see
+        // `paste_in_insert_mode`/`encode_paste_token`), not a key — handle it
+        // before the generic key decode below, which would otherwise treat
+        // its leading `<` as a literal character.
+        if let Some(text) = Self::take_paste_token(&mut self.macro_playback_queue) {
+            self.paste_in_insert_mode(&text);
+            return (!self.macro_playback_queue.is_empty(), EngineAction::None);
+        }
+
         // Decode the next key sequence
         if let Some((key_name, unicode, ctrl, consume_count)) = self.decode_macro_sequence() {
             // Remove consumed characters from queue
@@ -7682,6 +7691,16 @@ impl Engine {
         self.insert_text_buffer.push_str(&to_insert);
         self.record_dot_paste(&to_insert);
 
+        // A paste edits the buffer directly instead of going through
+        // `handle_key`, so the top-of-`handle_key_dispatch` recording hook
+        // never sees it. Fold it into an active macro recording as the same
+        // `<Paste:HEX>` token dot-repeat uses — `advance_macro_playback` and
+        // `drain_macro_queue` turn it back into a `paste_in_insert_mode` call.
+        if self.macro_recording.is_some() {
+            self.recording_buffer
+                .extend(Self::encode_paste_token(&to_insert).chars());
+        }
+
         // Update cursor position: count newlines and find final line/col.
         let newlines = to_insert.chars().filter(|&c| c == '\n').count();
         if newlines > 0 {
@@ -9451,30 +9470,41 @@ impl Engine {
         chars.into_iter().collect()
     }
 
-    /// Prefix of the dot-repeat token that stands for a bulk paste.
-    const DOT_PASTE_TOKEN: &'static str = "<Paste:";
+    /// Prefix of the replay token that stands for a bulk paste. Shared by
+    /// dot-repeat (`dot_scratch`/`last_dot_keys`) and macro recording
+    /// (`recording_buffer`/`macro_playback_queue`) — both record the
+    /// keystrokes that produced a change and both need a stand-in for a
+    /// paste, which edits the buffer directly instead of going through
+    /// `handle_key`.
+    const PASTE_TOKEN: &'static str = "<Paste:";
 
-    /// Fold a bulk paste into the in-progress dot-repeat candidate.
-    ///
-    /// A paste edits the buffer directly instead of going through
-    /// `handle_key`, so it never reaches `record_dot_keystroke`. It is
-    /// recorded as one `<Paste:HEX>` token (the UTF-8 bytes of the text in
-    /// lowercase hex, which keeps every character of the payload clear of the
-    /// `<…>` key-notation grammar) that `replay_dot_keys` turns back into a
+    /// Encode `text` as one `<Paste:HEX>` token (the UTF-8 bytes of the text
+    /// in lowercase hex, which keeps every character of the payload clear of
+    /// the `<…>` key-notation grammar). `take_paste_token` turns it back into
+    /// the original text.
+    fn encode_paste_token(text: &str) -> String {
+        let mut token = String::from(Self::PASTE_TOKEN);
+        for b in text.bytes() {
+            token.push_str(&format!("{b:02x}"));
+        }
+        token.push('>');
+        token
+    }
+
+    /// Fold a bulk paste into the in-progress dot-repeat candidate. See
+    /// `encode_paste_token`; `replay_dot_keys` turns the token back into a
     /// `paste_in_insert_mode` call.
     fn record_dot_paste(&mut self, text: &str) {
-        self.dot_scratch.extend(Self::DOT_PASTE_TOKEN.chars());
-        for b in text.bytes() {
-            self.dot_scratch.extend(format!("{b:02x}").chars());
-        }
-        self.dot_scratch.push('>');
+        self.dot_scratch
+            .extend(Self::encode_paste_token(text).chars());
         self.dot_scratch_any_change = true;
     }
 
     /// If `queue` starts with a `<Paste:HEX>` token, consume it and return the
-    /// pasted text.
-    fn take_dot_paste(queue: &mut VecDeque<char>) -> Option<String> {
-        let prefix: Vec<char> = Self::DOT_PASTE_TOKEN.chars().collect();
+    /// pasted text. Used by dot-repeat replay (`replay_dot_keys`) and by
+    /// macro playback (`advance_macro_playback`, `drain_macro_queue`).
+    fn take_paste_token(queue: &mut VecDeque<char>) -> Option<String> {
+        let prefix: Vec<char> = Self::PASTE_TOKEN.chars().collect();
         if queue.len() < prefix.len() || !queue.iter().zip(&prefix).all(|(a, b)| a == b) {
             return None;
         }
@@ -9510,7 +9540,7 @@ impl Engine {
         let saved_recording = self.macro_recording.take();
         let mut queue: VecDeque<char> = keys.chars().collect();
         loop {
-            if let Some(text) = Self::take_dot_paste(&mut queue) {
+            if let Some(text) = Self::take_paste_token(&mut queue) {
                 self.paste_in_insert_mode(&text);
                 continue;
             }
@@ -11167,7 +11197,9 @@ impl Engine {
         let max_iterations = 100_000;
         let mut iterations = 0;
         while !self.macro_playback_queue.is_empty() && iterations < max_iterations {
-            if let Some((key_name, unicode, ctrl, consumed)) = self.decode_macro_sequence() {
+            if let Some(text) = Self::take_paste_token(&mut self.macro_playback_queue) {
+                self.paste_in_insert_mode(&text);
+            } else if let Some((key_name, unicode, ctrl, consumed)) = self.decode_macro_sequence() {
                 for _ in 0..consumed {
                     self.macro_playback_queue.pop_front();
                 }
