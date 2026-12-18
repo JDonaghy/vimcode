@@ -5653,9 +5653,14 @@ impl Engine {
             }
         }
 
-        // Regular character
+        // Regular character. A typed `<` is written as `<lt>` so playback
+        // can't mistake typed text like `<CR>` for a key token.
         if let Some(ch) = unicode {
-            ch.to_string()
+            if ch == '<' {
+                "<lt>".to_string()
+            } else {
+                ch.to_string()
+            }
         } else {
             String::new()
         }
