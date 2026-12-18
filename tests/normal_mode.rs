@@ -990,3 +990,33 @@ fn test_dip_on_a_middle_paragraph_is_unaffected() {
     assert_buf(&e, "\nb\n");
     assert_cursor(&e, 0, 0);
 }
+
+#[test]
+fn test_dot_repeat_replays_tab_typed_in_insert() {
+    // Tab arrives from every backend as a named key with no unicode char;
+    // it must be part of the recorded insert, not silently dropped.
+    let mut e = engine_with("a\nb\n");
+    e.settings.expand_tab = false;
+    press(&mut e, 'A');
+    press_key(&mut e, "Tab");
+    press(&mut e, 'x');
+    press_key(&mut e, "Escape");
+    assert_buf(&e, "a\tx\nb\n");
+
+    press(&mut e, 'j');
+    press(&mut e, '.');
+    assert_buf(&e, "a\tx\nb\tx\n");
+}
+
+#[test]
+fn test_macro_replays_tab_typed_in_insert() {
+    let mut e = engine_with("a\nb\n");
+    e.settings.expand_tab = false;
+    type_chars(&mut e, "qaA");
+    press_key(&mut e, "Tab");
+    type_chars(&mut e, "x");
+    press_key(&mut e, "Escape");
+    type_chars(&mut e, "qj@a");
+    drain_macro_queue(&mut e);
+    assert_buf(&e, "a\tx\nb\tx\n");
+}

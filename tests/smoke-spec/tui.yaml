@@ -668,6 +668,37 @@ steps:
     id: 'vim-dw-deletes-word-check-settle'
     ms: 350
     timeout_ms: 4000
+  # vim-dot-repeat-replays-tab (#2292): buffer is 'foo baz' (Normal). 'A<Tab>Q<Esc>'
+  # appends a tab (expandtab, tabstop 4: one space to column 8) then 'Q'; '.'
+  # must replay the Tab too, giving 'Q' + three spaces + 'Q'. Before the fix the
+  # real Tab byte was dropped from the recording and the repeat painted 'QQ'.
+  - type: key
+    id: 'dot-tab-append'
+    key: 'A'
+  - type: key
+    id: 'dot-tab-key'
+    key: 'tab'
+  - type: key
+    id: 'dot-tab-q'
+    key: 'Q'
+  - type: key
+    id: 'dot-tab-esc'
+    key: 'esc'
+  - type: expect_within
+    id: 'dot-tab-first-landed'
+    text: 'foo baz Q'
+    ms: 5000
+  - type: key
+    id: 'dot-tab-repeat'
+    key: '.'
+  - type: expect_within
+    id: 'vim-dot-repeat-replays-tab-check'
+    text: 'Q   Q'
+    ms: 5000
+  - type: wait_idle
+    id: 'vim-dot-repeat-replays-tab-settle'
+    ms: 350
+    timeout_ms: 4000
   # vim-dd-deletes-line setup
   - type: key
     id: 'rebuild5-clear-colon'
