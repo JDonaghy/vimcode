@@ -82,3 +82,36 @@ fn paste_in_insert_mode_mid_line() {
     assert_buf(&e, "abXYcd\n");
     assert_cursor(&e, 0, 4);
 }
+
+#[test]
+fn dot_repeat_replays_text_pasted_in_insert() {
+    let mut e = engine_with("foo bar baz\n");
+    type_chars(&mut e, "cw");
+    e.paste_in_insert_mode("PASTED");
+    press_key(&mut e, "Escape");
+    type_chars(&mut e, "w.");
+    assert_buf(&e, "PASTED PASTED baz\n");
+}
+
+#[test]
+fn dot_repeat_replays_multiline_paste_as_one_undo_step() {
+    let mut e = engine_with("a\nb\n");
+    type_chars(&mut e, "A");
+    e.paste_in_insert_mode("x\n  y");
+    press_key(&mut e, "Escape");
+    type_chars(&mut e, "j.");
+    assert_buf(&e, "ax\n  y\nbx\n  y\n");
+    type_chars(&mut e, "u");
+    assert_buf(&e, "ax\n  y\nb\n");
+}
+
+#[test]
+fn dot_repeat_replays_paste_mixed_with_typed_text() {
+    let mut e = engine_with("one\ntwo\n");
+    type_chars(&mut e, "A<");
+    e.paste_in_insert_mode("mid");
+    type_chars(&mut e, ">");
+    press_key(&mut e, "Escape");
+    type_chars(&mut e, "j.");
+    assert_buf(&e, "one<mid>\ntwo<mid>\n");
+}

@@ -829,6 +829,72 @@ steps:
     id: 'vim-dd-deletes-line-linecount-settle'
     ms: 350
     timeout_ms: 4000
+  # vim-dot-repeat-replays-paste (#2291): rebuild the buffer as 'foo bar baz',
+  # then 'cw' + a real bracketed paste (ESC[200~ ... ESC[201~) + Esc + 'w' + '.'.
+  # The repeat must re-insert the pasted text; before the fix it painted
+  # 'PASTED  baz' because the bulk-paste path never fed the dot recorder.
+  - type: key
+    id: 'dot-paste-clear-colon'
+    key: ':'
+  - type: key
+    id: 'dot-paste-clear-pct'
+    key: '%'
+  - type: key
+    id: 'dot-paste-clear-d'
+    key: 'd'
+  - type: key
+    id: 'dot-paste-clear-enter'
+    key: 'enter'
+  - type: wait_idle
+    id: 'dot-paste-clear-settle'
+    ms: 300
+    timeout_ms: 4000
+  - type: key
+    id: 'dot-paste-insert'
+    key: 'i'
+  - type: type_text
+    id: 'dot-paste-text'
+    text: "foo bar baz"
+  - type: key
+    id: 'dot-paste-esc0'
+    key: 'esc'
+  - type: expect_within
+    id: 'dot-paste-line-landed'
+    text: 'foo bar baz'
+    ms: 5000
+  - type: key
+    id: 'dot-paste-home'
+    key: '0'
+  - type: key
+    id: 'dot-paste-c'
+    key: 'c'
+  - type: key
+    id: 'dot-paste-w'
+    key: 'w'
+  - type: type_text
+    id: 'dot-paste-bracketed'
+    text: "\x1b[200~PASTED\x1b[201~"
+  - type: key
+    id: 'dot-paste-esc1'
+    key: 'esc'
+  - type: expect_within
+    id: 'dot-paste-first-landed'
+    text: 'PASTED bar baz'
+    ms: 5000
+  - type: key
+    id: 'dot-paste-next-word'
+    key: 'w'
+  - type: key
+    id: 'dot-paste-repeat'
+    key: '.'
+  - type: expect_within
+    id: 'vim-dot-repeat-replays-paste-check'
+    text: 'PASTED PASTED baz'
+    ms: 5000
+  - type: wait_idle
+    id: 'vim-dot-repeat-replays-paste-settle'
+    ms: 350
+    timeout_ms: 4000
   # vim-yy-and-p-yank-and-paste-line setup
   - type: key
     id: 'rebuild6-clear-colon'
