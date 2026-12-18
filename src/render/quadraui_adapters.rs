@@ -420,7 +420,7 @@ pub fn to_quadraui_theme(theme: &Theme) -> quadraui::Theme {
 /// because both sites read the identical `theme.*` field.
 fn to_quadraui_theme_chrome(theme: &Theme) -> quadraui::Theme {
     quadraui::Theme {
-        diff_changed_bg: theme.diff_added_bg,
+        diff_changed_bg: theme.diff_changed_bg,
         background: theme.background,
         foreground: theme.foreground,
         tab_bar_bg: theme.tab_bar_bg,
