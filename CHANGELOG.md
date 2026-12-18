@@ -15,6 +15,34 @@ no matching section fails the release job before anything is published (see
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-18
+### Added
+- Diff view highlights the exact changed word within a modified line.
+- The workspace session (open tabs, layout) is saved while the editor runs,
+  not only on exit, and each editor group restores its own active tab.
+- Insert and Replace mode: Ctrl/Shift+Left/Right move by word.
+
+### Changed
+- quadraui and quadraui-lua bumped from 0.14 to 0.20. An edited line in the
+  AI change review and ACP turn review now paints one "changed" background
+  on both panes instead of the old red/green split.
+- Large diffs are faster: only the edited window is re-diffed, and cursor
+  motions no longer scan the whole file.
+
+### Fixed
+- Dot-repeat (`.`) and macros now replay Tab and Shift-Tab typed in an
+  insert, text pasted in Insert mode, and typed text that looks like key
+  notation (such as `<CR>`) as literal text.
+- `.` after an insert that used an arrow, Home/End or Page key, or a mouse
+  click, repeats from that point, matching Vim.
+- Macros capture text pasted in Insert mode.
+- Diff mode: scrolling, cursor visibility, row alignment and filler rows are
+  correct with wrapped lines, folds, short viewports and one-sided tails;
+  closing, `:only` and `:bdelete` on a diff pane end the diff cleanly.
+- `:s///c` no longer panics or acts on a stale loop when the buffer changes
+  mid-confirm.
+- Visual-Block keeps its wanted column across short lines.
+
 ## [0.16.1] - 2026-12-03
 ### Changed
 - quadraui and quadraui-lua bumped from 0.13 to 0.14.0: adds the
