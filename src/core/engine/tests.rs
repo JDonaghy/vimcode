@@ -38593,7 +38593,14 @@ fn macro_records_ctrl_and_shift_arrow_modifiers() {
         "<C-S-Right>"
     );
     assert_eq!(engine.encode_key_for_macro("Left", None, false), "<Left>");
-    for seq in ["<C-Left>", "<C-Right>", "<S-Left>", "<C-S-Right>"] {
+    assert_eq!(engine.encode_key_for_macro("Insert", None, false), "");
+    for seq in [
+        "<C-Left>",
+        "<C-Right>",
+        "<S-Left>",
+        "<C-S-Right>",
+        "<S-Tab>",
+    ] {
         let (name, unicode, ctrl) = engine.parse_key_sequence(seq).unwrap();
         assert_eq!(engine.encode_key_for_macro(&name, unicode, ctrl), seq);
     }
