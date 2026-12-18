@@ -1023,6 +1023,8 @@ impl Engine {
         // Special keys
         match inner {
             "CR" => Some(("Return".to_string(), None, false)),
+            "Tab" => Some(("Tab".to_string(), None, false)),
+            "S-Tab" => Some(("ISO_Left_Tab".to_string(), None, false)),
             "BS" => Some(("BackSpace".to_string(), None, false)),
             "Del" => Some(("Delete".to_string(), None, false)),
             "Left" => Some(("Left".to_string(), None, false)),
