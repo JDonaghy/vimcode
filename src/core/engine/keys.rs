@@ -640,6 +640,13 @@ impl Engine {
         // *before* this key is dispatched (matches Vim: `.` itself is never
         // part of the thing it repeats).
         let dot_was_neutral = self.is_dot_repeat_neutral();
+        let dot_insert_cursor_key = matches!(pre_mode, Mode::Insert | Mode::Replace)
+            && unicode.is_none()
+            && matches!(
+                key_name,
+                "Left" | "Right" | "Up" | "Down" | "Home" | "End" | "Page_Up" | "Page_Down"
+            )
+            && !self.insert_completion_intercepts_key(key_name, ctrl);
         let dot_is_repeat_trigger =
             pre_mode == Mode::Normal && !ctrl && unicode == Some('.') && dot_was_neutral;
         // Use the undo stack (not the `changed` out-param) as the "did this
@@ -796,7 +803,17 @@ impl Engine {
             } else {
                 let dot_did_change =
                     self.active_buffer_state().undo_commit_count() != dot_pre_undo_len;
-                self.record_dot_keystroke(key_name, unicode, ctrl, dot_was_neutral, dot_did_change);
+                if dot_insert_cursor_key && self.mode != Mode::Normal {
+                    self.restart_dot_insert_at_cursor_key();
+                } else {
+                    self.record_dot_keystroke(
+                        key_name,
+                        unicode,
+                        ctrl,
+                        dot_was_neutral,
+                        dot_did_change,
+                    );
+                }
             }
         }
 
@@ -9555,6 +9572,21 @@ impl Engine {
                 }
             }
         }
+    }
+
+    /// A cursor key in Insert/Replace mode ends the insert for `.` purposes
+    /// (`:h ins-special-special`): whatever was typed before it stays the
+    /// repeat target if nothing is typed afterwards, and typing after it
+    /// starts a new `i`-style insert that carries neither the count nor the
+    /// command that opened the original insert.
+    fn restart_dot_insert_at_cursor_key(&mut self) {
+        if self.dot_scratch_any_change {
+            self.dot_scratch.push('\x1b');
+            self.finalize_dot_recording();
+        }
+        self.dot_scratch.clear();
+        self.dot_scratch.push('i');
+        self.dot_scratch_any_change = false;
     }
 
     /// Finalize `dot_scratch` as the new `.` target: split off a purely

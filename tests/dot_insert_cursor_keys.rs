@@ -52,7 +52,12 @@ fn dot_after_arrow_drops_the_operator_that_started_the_insert() {
 #[test]
 fn dot_after_two_arrows_keeps_only_the_last_segment() {
     let mut e = engine_with("abc\nabc\n");
-    keys(&mut e, &["A", "X", "<Left>", "<Left>", "Y", "<Left>", "Z", "<Esc>", "j", "."]);
+    keys(
+        &mut e,
+        &[
+            "A", "X", "<Left>", "<Left>", "Y", "<Left>", "Z", "<Esc>", "j", ".",
+        ],
+    );
     assert_buf(&e, "abZYcX\nabZc\n");
 }
 
