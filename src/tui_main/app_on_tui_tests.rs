@@ -2387,6 +2387,39 @@ mod tests {
     }
 
     // ─────────────────────────────────────────────────────────────────────────
+    // `.` replays a Tab typed inside an insert
+    // ─────────────────────────────────────────────────────────────────────────
+    mod dot_repeat_tab_2292 {
+        use super::*;
+
+        #[test]
+        fn dot_repeat_replays_tab_typed_in_insert_via_shell_app() {
+            let mut engine = plain_engine();
+            engine.buffer_mut().insert(0, "aa\nbb\n");
+            let mut h = harness_no_sidebar(engine);
+            let driver = &mut h.driver;
+            driver.type_char('A');
+            driver.press_named(quadraui::NamedKey::Tab);
+            driver.type_char('x');
+            driver.press_named(quadraui::NamedKey::Escape);
+            driver.type_char('j');
+            driver.type_char('.');
+            let row = driver
+                .screen()
+                .lines()
+                .find(|l| l.contains("bb"))
+                .map(str::to_string)
+                .unwrap_or_default();
+            assert!(
+                row.contains('x') && !row.contains("bbx"),
+                "`.` must replay the Tab as well as the `x`, leaving whitespace \
+                 between `bb` and `x`; row: {row:?}; screen:\n{}",
+                driver.screen()
+            );
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
     // `j`/`k` curswant: display column, not char column
     //
     // `crate::core::engine::tests::test_curswant_display_column` already
