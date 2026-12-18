@@ -2557,6 +2557,40 @@ mod tests {
     }
 
     // ─────────────────────────────────────────────────────────────────────────
+    // A macro recording captures text pasted inside an insert
+    // ─────────────────────────────────────────────────────────────────────────
+    mod macro_paste_2300 {
+        use super::*;
+
+        #[test]
+        fn macro_replays_text_pasted_in_insert_via_shell_app() {
+            let mut engine = plain_engine();
+            engine.buffer_mut().insert(0, "one\ntwo\n");
+            let mut h = harness_no_sidebar(engine);
+            let driver = &mut h.driver;
+            driver.type_char('q');
+            driver.type_char('a');
+            driver.type_char('A');
+            driver.dispatch(quadraui::UiEvent::ClipboardPaste("PASTED".to_string()));
+            driver.press_named(quadraui::NamedKey::Escape);
+            driver.type_char('q');
+            driver.type_char('j');
+            driver.type_char('@');
+            driver.type_char('a');
+            assert!(
+                driver.screen_has("onePASTED"),
+                "the original insert's paste must still land; screen:\n{}",
+                driver.screen()
+            );
+            assert!(
+                driver.screen_has("twoPASTED"),
+                "`@a` must replay the pasted text, not just the surrounding keys; screen:\n{}",
+                driver.screen()
+            );
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
     // `j`/`k` curswant: display column, not char column
     //
     // `crate::core::engine::tests::test_curswant_display_column` already
