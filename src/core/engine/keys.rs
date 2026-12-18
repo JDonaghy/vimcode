@@ -7679,6 +7679,7 @@ impl Engine {
 
         self.insert_with_undo(char_idx, &to_insert);
         self.insert_text_buffer.push_str(&to_insert);
+        self.record_dot_paste(&to_insert);
 
         // Update cursor position: count newlines and find final line/col.
         let newlines = to_insert.chars().filter(|&c| c == '\n').count();
@@ -9449,6 +9450,49 @@ impl Engine {
         chars.into_iter().collect()
     }
 
+    /// Prefix of the dot-repeat token that stands for a bulk paste.
+    const DOT_PASTE_TOKEN: &'static str = "<Paste:";
+
+    /// Fold a bulk paste into the in-progress dot-repeat candidate.
+    ///
+    /// A paste edits the buffer directly instead of going through
+    /// `handle_key`, so it never reaches `record_dot_keystroke`. It is
+    /// recorded as one `<Paste:HEX>` token (the UTF-8 bytes of the text in
+    /// lowercase hex, which keeps every character of the payload clear of the
+    /// `<…>` key-notation grammar) that `replay_dot_keys` turns back into a
+    /// `paste_in_insert_mode` call.
+    fn record_dot_paste(&mut self, text: &str) {
+        self.dot_scratch.extend(Self::DOT_PASTE_TOKEN.chars());
+        for b in text.bytes() {
+            self.dot_scratch.extend(format!("{b:02x}").chars());
+        }
+        self.dot_scratch.push('>');
+        self.dot_scratch_any_change = true;
+    }
+
+    /// If `queue` starts with a `<Paste:HEX>` token, consume it and return the
+    /// pasted text.
+    fn take_dot_paste(queue: &mut VecDeque<char>) -> Option<String> {
+        let prefix: Vec<char> = Self::DOT_PASTE_TOKEN.chars().collect();
+        if queue.len() < prefix.len() || !queue.iter().zip(&prefix).all(|(a, b)| a == b) {
+            return None;
+        }
+        let end = queue.iter().position(|&c| c == '>')?;
+        let hex: String = queue
+            .iter()
+            .skip(prefix.len())
+            .take(end - prefix.len())
+            .collect();
+        let bytes: Option<Vec<u8>> = hex
+            .as_bytes()
+            .chunks(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
+            .collect();
+        let text = String::from_utf8(bytes?).ok()?;
+        queue.drain(..=end);
+        Some(text)
+    }
+
     /// Feed an encoded key-notation string (same alphabet as macro
     /// recording/playback) through `handle_key`, one decoded keystroke at a
     /// time. Used by `.` to replay a recorded command. Unlike macro playback
@@ -9464,7 +9508,15 @@ impl Engine {
         // `@a` then performs one edit too many.
         let saved_recording = self.macro_recording.take();
         let mut queue: VecDeque<char> = keys.chars().collect();
-        while let Some((key_name, unicode, ctrl, consume)) = self.decode_key_from_queue(&queue) {
+        loop {
+            if let Some(text) = Self::take_dot_paste(&mut queue) {
+                self.paste_in_insert_mode(&text);
+                continue;
+            }
+            let Some((key_name, unicode, ctrl, consume)) = self.decode_key_from_queue(&queue)
+            else {
+                break;
+            };
             for _ in 0..consume {
                 queue.pop_front();
             }
