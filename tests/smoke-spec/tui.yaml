@@ -922,6 +922,117 @@ steps:
     id: 'vim-dot-repeat-replays-paste-settle'
     ms: 350
     timeout_ms: 4000
+  # vim-macro-replays-paste (#2300): record a macro across a real bracketed
+  # paste ('qa' + 'A' + paste + esc + 'q'), then replay it with '@a' on a
+  # second line. A paste delivered through the real terminal-input path
+  # (bracketed-paste escape sequence, not a synthetic driver event) must be
+  # captured by the recording the same as any typed key.
+  - type: key
+    id: 'macro-paste-clear-colon'
+    key: ':'
+  - type: key
+    id: 'macro-paste-clear-pct'
+    key: '%'
+  - type: key
+    id: 'macro-paste-clear-d'
+    key: 'd'
+  - type: key
+    id: 'macro-paste-clear-enter'
+    key: 'enter'
+  - type: wait_idle
+    id: 'macro-paste-clear-settle'
+    ms: 300
+    timeout_ms: 4000
+  - type: key
+    id: 'macro-paste-mode0'
+    key: 'i'
+  - type: key
+    key: 'o'
+  - type: key
+    key: 'n'
+  - type: key
+    key: 'e'
+  - type: key
+    id: 'macro-paste-esc0'
+    key: 'esc'
+  - type: expect_within
+    id: 'macro-paste-line0-landed'
+    text: 'one'
+    ms: 5000
+  - type: expect_within
+    id: 'macro-paste-line0-normal'
+    text: 'NORMAL'
+    ms: 3000
+  - type: key
+    id: 'macro-paste-mode1'
+    key: 'o'
+  - type: key
+    key: 't'
+  - type: key
+    key: 'w'
+  - type: key
+    key: 'o'
+  - type: key
+    id: 'macro-paste-esc1'
+    key: 'esc'
+  - type: expect_within
+    id: 'macro-paste-line1-landed'
+    text: 'two'
+    ms: 5000
+  - type: expect_within
+    id: 'macro-paste-line1-normal'
+    text: 'NORMAL'
+    ms: 3000
+  # Rewind to the buffer top, same reason as `rebuild6-rewind-*` below.
+  - type: key
+    id: 'macro-paste-rewind-gg1'
+    key: 'g'
+  - type: key
+    id: 'macro-paste-rewind-gg2'
+    key: 'g'
+  - type: key
+    id: 'macro-paste-record-q'
+    key: 'q'
+  - type: key
+    id: 'macro-paste-record-a'
+    key: 'a'
+  - type: key
+    id: 'macro-paste-record-A'
+    key: 'A'
+  - type: type_text
+    id: 'macro-paste-bracketed'
+    text: "\x1b[200~PASTED\x1b[201~"
+  - type: key
+    id: 'macro-paste-esc2'
+    key: 'esc'
+  - type: key
+    id: 'macro-paste-record-stop'
+    key: 'q'
+  - type: expect_within
+    id: 'macro-paste-first-landed'
+    text: 'onePASTED'
+    ms: 5000
+  - type: wait_idle
+    id: 'macro-paste-first-landed-settle'
+    ms: 300
+    timeout_ms: 4000
+  - type: key
+    id: 'macro-paste-j'
+    key: 'j'
+  - type: key
+    id: 'macro-paste-at'
+    key: '@'
+  - type: key
+    id: 'macro-paste-at-a'
+    key: 'a'
+  - type: expect_within
+    id: 'vim-macro-replays-paste-check'
+    text: 'twoPASTED'
+    ms: 5000
+  - type: wait_idle
+    id: 'vim-macro-replays-paste-settle'
+    ms: 350
+    timeout_ms: 4000
   # vim-yy-and-p-yank-and-paste-line setup
   - type: key
     id: 'rebuild6-clear-colon'

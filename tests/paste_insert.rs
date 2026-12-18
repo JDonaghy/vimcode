@@ -115,3 +115,33 @@ fn dot_repeat_replays_paste_mixed_with_typed_text() {
     type_chars(&mut e, "j.");
     assert_buf(&e, "one<mid>\ntwo<mid>\n");
 }
+
+#[test]
+fn macro_replays_text_pasted_in_insert_mode() {
+    // `qa` + `A` + paste + `<Esc>` + `q`, then `@a`: the paste must be
+    // captured by the recording, exactly as a typed terminal paste is.
+    let mut e = engine_with("one\ntwo\n");
+    type_chars(&mut e, "qaA");
+    e.paste_in_insert_mode("PASTED");
+    press_key(&mut e, "Escape");
+    type_chars(&mut e, "q");
+    assert_register(&e, 'a', "A<Paste:504153544544>\x1b", false);
+
+    type_chars(&mut e, "j@a");
+    drain_macro_queue(&mut e);
+    assert_buf(&e, "onePASTED\ntwoPASTED\n");
+}
+
+#[test]
+fn macro_replays_paste_mixed_with_typed_text() {
+    let mut e = engine_with("one\ntwo\n");
+    type_chars(&mut e, "qaA<");
+    e.paste_in_insert_mode("mid");
+    type_chars(&mut e, ">");
+    press_key(&mut e, "Escape");
+    type_chars(&mut e, "q");
+
+    type_chars(&mut e, "j@a");
+    drain_macro_queue(&mut e);
+    assert_buf(&e, "one<mid>\ntwo<mid>\n");
+}
