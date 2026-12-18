@@ -138,6 +138,9 @@ pub struct Theme {
     // Two-way diff background colours
     pub diff_added_bg: Color,
     pub diff_removed_bg: Color,
+    /// Background of a line that was edited (present on both sides) rather
+    /// than purely added or removed; painted on both panes of a review diff.
+    pub diff_changed_bg: Color,
     pub diff_padding_bg: Color,
     /// Stronger-shade background for the exact characters that differ
     /// within a modified diff line (intra-line diff), layered over
@@ -351,6 +354,7 @@ impl Theme {
             diff_removed_bg: hex("#541a1a"),
             diff_added_text_bg: hex("#14541a").diff_text_tint(),
             diff_removed_text_bg: hex("#541a1a").diff_text_tint(),
+            diff_changed_bg: hex("#4a4232"),
             diff_padding_bg: hex("#2d2d2d"),
 
             // DAP stopped-line (dark amber)
@@ -515,6 +519,7 @@ impl Theme {
             diff_removed_bg: hex("#5e2424"),
             diff_added_text_bg: hex("#1e5e24").diff_text_tint(),
             diff_removed_text_bg: hex("#5e2424").diff_text_tint(),
+            diff_changed_bg: hex("#5e4f2f"),
             diff_padding_bg: hex("#333333"),
 
             dap_stopped_bg: hex("#3a3000"),
@@ -668,6 +673,7 @@ impl Theme {
             diff_removed_bg: hex("#541a28"),
             diff_added_text_bg: hex("#14541a").diff_text_tint(),
             diff_removed_text_bg: hex("#541a28").diff_text_tint(),
+            diff_changed_bg: hex("#494240"),
             diff_padding_bg: hex("#252530"),
 
             dap_stopped_bg: hex("#2a2500"),
@@ -821,6 +827,7 @@ impl Theme {
             diff_removed_bg: hex("#5e1a28"),
             diff_added_text_bg: hex("#005e30").diff_text_tint(),
             diff_removed_text_bg: hex("#5e1a28").diff_text_tint(),
+            diff_changed_bg: hex("#2d4833"),
             diff_padding_bg: hex("#0a3545"),
 
             dap_stopped_bg: hex("#2b2000"),
@@ -974,6 +981,7 @@ impl Theme {
             diff_removed_bg: hex("#541a1a"),
             diff_added_text_bg: hex("#14541a").diff_text_tint(),
             diff_removed_text_bg: hex("#541a1a").diff_text_tint(),
+            diff_changed_bg: hex("#203840"),
             diff_padding_bg: hex("#2d2d2d"),
 
             dap_stopped_bg: hex("#3a3000"),
@@ -1134,6 +1142,7 @@ impl Theme {
             diff_removed_bg: hex("#541a1a"),
             diff_added_text_bg: hex("#14541a").diff_text_tint(),
             diff_removed_text_bg: hex("#541a1a").diff_text_tint(),
+            diff_changed_bg: hex("#193348"),
             diff_padding_bg: hex("#2d2d2d"),
 
             dap_stopped_bg: hex("#3a3000"),
@@ -1292,6 +1301,7 @@ impl Theme {
             diff_removed_bg: hex("#ffdede"),
             diff_added_text_bg: hex("#dfffdf").diff_text_tint(),
             diff_removed_text_bg: hex("#ffdede").diff_text_tint(),
+            diff_changed_bg: hex("#c5ddeb"),
             diff_padding_bg: hex("#f0f0f0"),
 
             dap_stopped_bg: hex("#ffffcc"),
@@ -1651,6 +1661,7 @@ impl Theme {
         // base's stale tint instead of one that matches its own colours.
         theme.diff_added_text_bg = theme.diff_added_bg.diff_text_tint();
         theme.diff_removed_text_bg = theme.diff_removed_bg.diff_text_tint();
+        theme.diff_changed_bg = theme.background.blend(theme.git_modified, 0.22);
 
         // ── Annotations / ghost text ─────────────────────────────────────
         if let Some(c) = color("editorGhostText.foreground") {
@@ -2062,6 +2073,7 @@ pub(crate) mod tests {
         assert_eq!(q.colorcolumn_bg, theme.colorcolumn_bg);
         assert_eq!(q.diff_added_bg, theme.diff_added_bg);
         assert_eq!(q.diff_removed_bg, theme.diff_removed_bg);
+        assert_eq!(q.diff_changed_bg, theme.diff_changed_bg);
         assert_eq!(q.diff_padding_bg, theme.diff_padding_bg);
         assert_eq!(q.line_number_fg, theme.line_number_fg);
         assert_eq!(q.line_number_active_fg, theme.line_number_active_fg);
