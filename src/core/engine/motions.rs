@@ -5637,6 +5637,8 @@ impl Engine {
             match key_name {
                 "Escape" => return "\x1b".to_string(),
                 "Return" => return "<CR>".to_string(),
+                "Tab" if !ctrl => return "<Tab>".to_string(),
+                "ISO_Left_Tab" if !ctrl => return "<S-Tab>".to_string(),
                 "BackSpace" => return "<BS>".to_string(),
                 "Delete" => return "<Del>".to_string(),
                 "Left" => return "<Left>".to_string(),

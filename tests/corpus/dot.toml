@@ -955,3 +955,39 @@ mode = "normal"
 [[case.expect.selections]]
 anchor = { line = 0, col = 2 }
 head = { line = 0, col = 2 }
+
+[[case]]
+label = "dot:A<Tab>x j ."
+lines = ["a", "b"]
+keys = "A<Tab>x<Esc>j."
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a   x", "b   x"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 4 }
+head = { line = 1, col = 4 }
+
+[[case]]
+label = "dot:cw<Tab> w ."
+lines = ["foo bar baz"]
+keys = "cw<Tab>X<Esc>w."
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["    X   X baz"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 8 }
+head = { line = 0, col = 8 }
