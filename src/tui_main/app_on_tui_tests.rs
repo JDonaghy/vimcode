@@ -12206,6 +12206,75 @@ mod tests {
     }
 
     // ─────────────────────────────────────────────────────────────────────────
+    // Review diff: a modified line paints the theme's "changed" background
+    // ─────────────────────────────────────────────────────────────────────────
+    mod review_changed_row_bg {
+        use super::*;
+
+        /// quadraui's `DiffView` paints a `Changed` row (a line edited rather
+        /// than purely added or removed) with one uniform "changed" background
+        /// on both panes, distinct from the added (green) and removed (red)
+        /// backgrounds. An edited line must not read as an addition or a
+        /// deletion.
+        #[test]
+        fn edited_line_in_turn_review_paints_one_changed_bg_on_both_panes_via_shell_app() {
+            let dir = std::env::temp_dir().join(format!(
+                "vimcode_test_changed_bg_{}_{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let a = dir.join("a.txt");
+            std::fs::write(&a, "keep one\nOLDTEXT\nkeep two\n").unwrap();
+
+            let mut engine = plain_engine();
+            engine.check_settings_reload();
+            engine.workspace_root = Some(dir.clone());
+            let theme = crate::render::Theme::from_name(&engine.settings.colorscheme);
+            engine
+                .acp_write_text_file(&a, "keep one\nNEWTEXT\nkeep two\n")
+                .unwrap();
+            engine.acp_end_turn();
+
+            let mut h = crate::tui_main::testing::conformance_harness(engine, 160, 30);
+            h.driver.press_named(quadraui::NamedKey::Escape);
+            h.driver.type_char(':');
+            for c in "AiReview".chars() {
+                h.driver.type_char(c);
+            }
+            h.driver.press_named(quadraui::NamedKey::Enter);
+            h.driver.render();
+            let screen = h.driver.screen();
+            assert!(
+                screen.contains("OLDTEXT") && screen.contains("NEWTEXT"),
+                "the review must paint both sides of the edited line; screen:\n{screen}"
+            );
+
+            let bg_of = |needle: &str| {
+                let (x, y) = h.driver.find(needle).expect("text must be painted");
+                h.driver
+                    .style_at(x as u16, y as u16)
+                    .map(|s| s.bg)
+                    .expect("the cell must carry a style")
+            };
+            let left = bg_of("OLDTEXT");
+            let right = bg_of("NEWTEXT");
+            let added = quadraui::tui::ratatui_color(theme.diff_added_bg);
+            let removed = quadraui::tui::ratatui_color(theme.diff_removed_bg);
+
+            assert_eq!(
+                left, right,
+                "an edited line paints the same background on both panes"
+            );
+            assert_ne!(left, added, "an edited line must not paint as an addition");
+            assert_ne!(left, removed, "an edited line must not paint as a deletion");
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
     // Minimap
     // ─────────────────────────────────────────────────────────────────────────
     mod minimap {
