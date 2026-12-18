@@ -38525,3 +38525,94 @@ fn test_session_autosave_noop_without_workspace() {
     assert!(!engine.tick_session_autosave());
     assert!(engine.last_flushed_workspace_session().is_none());
 }
+
+fn pump_macro(engine: &mut Engine) {
+    let mut n = 0;
+    while !engine.macro_playback_queue.is_empty() && n < 10_000 {
+        engine.advance_macro_playback();
+        n += 1;
+    }
+}
+
+fn buffer_text(engine: &Engine) -> String {
+    engine.buffer().content.to_string()
+}
+
+#[test]
+fn insert_ctrl_left_moves_back_one_word() {
+    let mut engine = Engine::new();
+    engine.buffer_mut().insert(0, "ab cd");
+    press_char(&mut engine, 'A');
+    engine.handle_key("Left", None, true);
+    press_char(&mut engine, 'Y');
+    press_special(&mut engine, "Escape");
+    assert_eq!(buffer_text(&engine), "ab Ycd");
+}
+
+#[test]
+fn insert_ctrl_right_moves_forward_one_word_and_to_eol_on_last_word() {
+    let mut engine = Engine::new();
+    engine.buffer_mut().insert(0, "ab cd");
+    press_char(&mut engine, 'i');
+    engine.handle_key("Right", None, true);
+    press_char(&mut engine, 'Y');
+    engine.handle_key("Right", None, true);
+    press_char(&mut engine, 'Z');
+    press_special(&mut engine, "Escape");
+    assert_eq!(buffer_text(&engine), "ab YcdZ");
+}
+
+#[test]
+fn insert_shift_left_right_move_by_word() {
+    let mut engine = Engine::new();
+    engine.buffer_mut().insert(0, "ab cd ef");
+    press_char(&mut engine, 'A');
+    engine.handle_key("Shift_Left", None, false);
+    engine.handle_key("Shift_Left", None, false);
+    press_char(&mut engine, 'X');
+    engine.handle_key("Shift_Right", None, false);
+    press_char(&mut engine, 'Y');
+    press_special(&mut engine, "Escape");
+    assert_eq!(buffer_text(&engine), "ab Xcd Yef");
+}
+
+#[test]
+fn macro_records_ctrl_and_shift_arrow_modifiers() {
+    let engine = Engine::new();
+    assert_eq!(engine.encode_key_for_macro("Left", None, true), "<C-Left>");
+    assert_eq!(
+        engine.encode_key_for_macro("Right", None, true),
+        "<C-Right>"
+    );
+    assert_eq!(
+        engine.encode_key_for_macro("Shift_Left", None, false),
+        "<S-Left>"
+    );
+    assert_eq!(
+        engine.encode_key_for_macro("Shift_Right", None, true),
+        "<C-S-Right>"
+    );
+    assert_eq!(engine.encode_key_for_macro("Left", None, false), "<Left>");
+    for seq in ["<C-Left>", "<C-Right>", "<S-Left>", "<C-S-Right>"] {
+        let (name, unicode, ctrl) = engine.parse_key_sequence(seq).unwrap();
+        assert_eq!(engine.encode_key_for_macro(&name, unicode, ctrl), seq);
+    }
+}
+
+#[test]
+fn macro_replays_insert_ctrl_left_as_word_motion() {
+    let mut engine = Engine::new();
+    engine.buffer_mut().insert(0, "ab cd\nef gh");
+    for ch in "qaA".chars() {
+        press_char(&mut engine, ch);
+    }
+    engine.handle_key("Left", None, true);
+    press_char(&mut engine, 'Y');
+    press_special(&mut engine, "Escape");
+    press_char(&mut engine, 'j');
+    press_char(&mut engine, 'q');
+    press_char(&mut engine, '@');
+    press_char(&mut engine, 'a');
+    pump_macro(&mut engine);
+    assert_eq!(buffer_text(&engine), "ab Ycd\nef Ygh");
+}

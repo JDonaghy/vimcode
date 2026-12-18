@@ -1368,6 +1368,12 @@ fn press_special_multi(engine: &mut Engine, name: &str) {
     pump(engine);
 }
 
+fn press_special_ctrl_multi(engine: &mut Engine, name: &str, ctrl: bool) {
+    let action = engine.handle_key(name, None, ctrl);
+    handle_multi_action(engine, action);
+    pump(engine);
+}
+
 fn press_ctrl_multi(engine: &mut Engine, ch: char) {
     let action = engine.handle_key(&ch.to_string(), Some(ch), true);
     handle_multi_action(engine, action);
@@ -1383,6 +1389,9 @@ fn send_keys_multi(engine: &mut Engine, keys: &str) {
             KeyUnit::Char(c) => press_char_multi(engine, c),
             KeyUnit::Special(name) => press_special_multi(engine, &name),
             KeyUnit::Ctrl(c) => press_ctrl_multi(engine, c),
+            KeyUnit::ModifiedSpecial { name, ctrl } => {
+                press_special_ctrl_multi(engine, &name, ctrl)
+            }
         }
     }
 }
@@ -5802,6 +5811,50 @@ const CASES_INS: &[Case] = &[
     c("ins:C-h as BS", &["abc"], 1, 3, "a<C-h><Esc>"),
     c("ins:C-j newline", &["ab"], 1, 2, "a<C-j><Esc>"),
     c("ins:3ix Left y", &["a"], 1, 1, "3ix<Left>y<Esc>"),
+    c("ins:C-Left word back", &["ab cd"], 1, 5, "A<C-Left>Y<Esc>"),
+    c(
+        "ins:C-Right word fwd",
+        &["ab cd ef"],
+        1,
+        1,
+        "i<C-Right>Y<Esc>",
+    ),
+    c(
+        "ins:C-Right last word",
+        &["ab cd"],
+        1,
+        4,
+        "i<C-Right>Y<Esc>",
+    ),
+    c("ins:S-Left word back", &["ab cd"], 1, 5, "A<S-Left>Y<Esc>"),
+    c(
+        "ins:S-Right word fwd",
+        &["ab cd ef"],
+        1,
+        1,
+        "i<S-Right>Y<Esc>",
+    ),
+    c(
+        "ins:C-Left wraps line",
+        &["ab", "cd"],
+        2,
+        1,
+        "i<C-Left>Y<Esc>",
+    ),
+    c(
+        "ins:C-Left then dot",
+        &["ab cd", "ef gh"],
+        1,
+        5,
+        "A<C-Left>Y<Esc>j$.",
+    ),
+    c(
+        "ins:C-Left in macro",
+        &["ab cd", "ef gh"],
+        1,
+        1,
+        "qaA<C-Left>Y<Esc>jq@a",
+    ),
     c("ins:( no autopair", &["a"], 1, 1, "i(<Esc>"),
     c("ins:\" no autopair", &["a"], 1, 1, "i\"<Esc>"),
     c("ins:{ CR no autopair", &["a"], 1, 1, "i{<CR><Esc>"),

@@ -310,12 +310,54 @@ pub fn press_ctrl(engine: &mut Engine, ch: char) {
     pump(engine);
 }
 
+/// Send a modifier-carrying named key (`<C-Left>` is `("Left", true)`,
+/// `<S-Left>` is `("Shift_Left", false)`).
+pub fn press_special_ctrl(engine: &mut Engine, name: &str, ctrl: bool) {
+    engine.handle_key(name, None, ctrl);
+    pump(engine);
+}
+
 /// One tokenized unit of a Vim-style key sequence, in vimcode's own key
 /// names (`<Esc>` already mapped to `"Escape"`, etc).
 pub enum KeyUnit {
     Char(char),
     Special(String),
     Ctrl(char),
+    /// A named key carrying a modifier, in vimcode's key names: `<C-Left>`
+    /// is `{ name: "Left", ctrl: true }`, `<S-Right>` is
+    /// `{ name: "Shift_Right", ctrl: false }`, `<C-S-Left>` is
+    /// `{ name: "Shift_Left", ctrl: true }`.
+    ModifiedSpecial {
+        name: String,
+        ctrl: bool,
+    },
+}
+
+/// Map a modifier-prefixed arrow/Home/End key name (`C-Left`, `S-Right`,
+/// `C-S-Left`, `C-Home`, …) onto vimcode's `(key_name, ctrl)` pair, the
+/// same spelling `render::key_decode::engine_key_from_ui` produces for the
+/// real keystroke. `None` for anything else (`C-d`, plain `Left`, …).
+pub fn modified_special_key(name: &str) -> Option<(String, bool)> {
+    let (ctrl, rest) = match name.strip_prefix("C-") {
+        Some(rest) => (true, rest),
+        None => (false, name),
+    };
+    let (shift, base) = match rest.strip_prefix("S-") {
+        Some(base) => (true, base),
+        None => (false, rest),
+    };
+    if !ctrl && !shift {
+        return None;
+    }
+    match base {
+        "Left" | "Right" | "Up" | "Down" | "Home" | "End" => {}
+        _ => return None,
+    }
+    if shift {
+        Some((format!("Shift_{base}"), ctrl))
+    } else {
+        Some((base.to_string(), ctrl))
+    }
 }
 
 /// One token of a key sequence, still in **Neovim's** notation.
@@ -391,6 +433,10 @@ pub fn parse_keys(keys: &str) -> Vec<KeyUnit> {
                 "Right" => KeyUnit::Special("Right".to_string()),
                 "Home" => KeyUnit::Special("Home".to_string()),
                 "End" => KeyUnit::Special("End".to_string()),
+                n if modified_special_key(n).is_some() => {
+                    let (name, ctrl) = modified_special_key(n).unwrap();
+                    KeyUnit::ModifiedSpecial { name, ctrl }
+                }
                 n if n.starts_with("C-") => KeyUnit::Ctrl(n.chars().nth(2).unwrap()),
                 other => KeyUnit::Special(other.to_string()),
             },
@@ -406,6 +452,7 @@ pub fn send_keys(engine: &mut Engine, keys: &str) {
             KeyUnit::Char(c) => press_char(engine, c),
             KeyUnit::Special(name) => press_special(engine, &name),
             KeyUnit::Ctrl(c) => press_ctrl(engine, c),
+            KeyUnit::ModifiedSpecial { name, ctrl } => press_special_ctrl(engine, &name, ctrl),
         }
     }
 }
