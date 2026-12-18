@@ -12152,6 +12152,34 @@ mod tests {
     }
 
     // ─────────────────────────────────────────────────────────────────────────
+    // `.` after an insert that contained a cursor key
+    // ─────────────────────────────────────────────────────────────────────────
+    mod dot_repeat_insert_cursor_key_2293 {
+        use super::*;
+
+        #[test]
+        fn dot_after_an_arrow_in_insert_repeats_only_the_text_after_it_via_shell_app() {
+            let mut engine = plain_engine();
+            engine.buffer_mut().insert(0, "abc\nabc\n");
+            let mut h = harness_no_sidebar(engine);
+            let driver = &mut h.driver;
+            driver.type_char('A');
+            driver.type_char('X');
+            driver.press_named(quadraui::NamedKey::Left);
+            driver.type_char('Y');
+            driver.press_named(quadraui::NamedKey::Escape);
+            driver.type_char('j');
+            driver.type_char('.');
+            assert!(
+                driver.screen_has("abYc") && driver.screen_has("abcYX"),
+                "`.` must insert only the `Y` typed after the arrow, at the cursor; \
+                 screen:\n{}",
+                driver.screen()
+            );
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
     // Minimap
     // ─────────────────────────────────────────────────────────────────────────
     mod minimap {

@@ -1235,6 +1235,69 @@ steps:
     id: 'vim-dot-repeats-last-change-text-settle'
     ms: 350
     timeout_ms: 4000
+  # vim-dot-after-arrow-in-insert (#2293): rebuild the buffer as 'abc', then
+  # 'A X <Left> Y <Esc>' gives 'abcYX'; '0' '.' must repeat only the 'Y' typed
+  # after the arrow ('i'-style, at the cursor) giving 'YabcYX'. A real Left
+  # arrow escape sequence goes through the terminal input parser. Before the
+  # fix the repeat replayed the whole insert and painted 'abcYXYX'.
+  - type: key
+    id: 'dot-arrow-clear-colon'
+    key: ':'
+  - type: key
+    id: 'dot-arrow-clear-pct'
+    key: '%'
+  - type: key
+    id: 'dot-arrow-clear-d'
+    key: 'd'
+  - type: key
+    id: 'dot-arrow-clear-enter'
+    key: 'enter'
+  - type: wait_idle
+    id: 'dot-arrow-clear-settle'
+    ms: 300
+    timeout_ms: 4000
+  - type: key
+    id: 'dot-arrow-insert'
+    key: 'i'
+  - type: type_text
+    id: 'dot-arrow-text'
+    text: "abc"
+  - type: key
+    id: 'dot-arrow-esc0'
+    key: 'esc'
+  - type: key
+    id: 'dot-arrow-append'
+    key: 'A'
+  - type: key
+    id: 'dot-arrow-x'
+    key: 'X'
+  - type: key
+    id: 'dot-arrow-left'
+    key: 'left'
+  - type: key
+    id: 'dot-arrow-y'
+    key: 'Y'
+  - type: key
+    id: 'dot-arrow-esc1'
+    key: 'esc'
+  - type: expect_within
+    id: 'dot-arrow-first-landed'
+    text: 'abcYX'
+    ms: 5000
+  - type: key
+    id: 'dot-arrow-home'
+    key: '0'
+  - type: key
+    id: 'dot-arrow-repeat'
+    key: '.'
+  - type: expect_within
+    id: 'vim-dot-after-arrow-in-insert-check'
+    text: 'YabcYX'
+    ms: 5000
+  - type: wait_idle
+    id: 'vim-dot-after-arrow-in-insert-settle'
+    ms: 350
+    timeout_ms: 4000
   # vim-undo-and-redo setup
   - type: key
     id: 'rebuild10-clear-colon'
