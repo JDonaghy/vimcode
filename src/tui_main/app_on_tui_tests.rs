@@ -2420,6 +2420,33 @@ mod tests {
     }
 
     // ─────────────────────────────────────────────────────────────────────────
+    // `.` replays typed key notation (`<CR>`) as literal text
+    // ─────────────────────────────────────────────────────────────────────────
+    mod dot_repeat_typed_key_notation {
+        use super::*;
+
+        #[test]
+        fn dot_repeat_replays_typed_cr_notation_as_text_via_shell_app() {
+            let mut engine = plain_engine();
+            engine.buffer_mut().insert(0, "aa\nbb\n");
+            let mut h = harness_no_sidebar(engine);
+            let driver = &mut h.driver;
+            driver.type_char('A');
+            for ch in "<CR>x".chars() {
+                driver.type_char(ch);
+            }
+            driver.press_named(quadraui::NamedKey::Escape);
+            driver.type_char('j');
+            driver.type_char('.');
+            assert!(
+                driver.screen_has("bb<CR>x"),
+                "`.` must re-type `<CR>x` literally, not press Enter; screen:\n{}",
+                driver.screen()
+            );
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
     // `.` replays text pasted inside an insert
     // ─────────────────────────────────────────────────────────────────────────
     mod dot_repeat_paste_2291 {

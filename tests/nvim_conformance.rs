@@ -3674,6 +3674,20 @@ const CASES_DOT: &[Case] = &[
     c("dot:ciw then . at eol", &["ab cd"], 1, 1, "ciwX<Esc>$."),
     c("dot:A<Tab>x j .", &["a", "b"], 1, 1, "A<Tab>x<Esc>j."),
     c("dot:cw<Tab> w .", &["foo bar baz"], 1, 1, "cw<Tab>X<Esc>w."),
+    c(
+        "dot:A typed <CR> text j .",
+        &["a", "b"],
+        1,
+        1,
+        "A<lt>CR>x<Esc>j.",
+    ),
+    c(
+        "dot:macro typed <CR> text",
+        &["a", "b"],
+        1,
+        1,
+        "qaA<lt>CR>x<Esc>jq@a",
+    ),
 ];
 
 // ─────────────────────────── C. undo ───────────────────────────
