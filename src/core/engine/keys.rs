@@ -644,7 +644,16 @@ impl Engine {
             && unicode.is_none()
             && matches!(
                 key_name,
-                "Left" | "Right" | "Up" | "Down" | "Home" | "End" | "Page_Up" | "Page_Down"
+                "Left"
+                    | "Right"
+                    | "Shift_Left"
+                    | "Shift_Right"
+                    | "Up"
+                    | "Down"
+                    | "Home"
+                    | "End"
+                    | "Page_Up"
+                    | "Page_Down"
             )
             && !self.insert_completion_intercepts_key(key_name, ctrl);
         let dot_is_repeat_trigger =
@@ -1035,6 +1044,28 @@ impl Engine {
         if inner.starts_with("C-") && inner.len() == 3 {
             let ch = inner.chars().nth(2).unwrap().to_lowercase().next().unwrap();
             return Some((ch.to_string(), Some(ch), true));
+        }
+
+        // Modified arrow/Home/End keys: <C-Left>, <S-Right>, <C-S-Left>, …
+        // Shift is carried in the key name (`Shift_Left`), Ctrl as the flag.
+        {
+            let (ctrl, rest) = match inner.strip_prefix("C-") {
+                Some(rest) => (true, rest),
+                None => (false, inner),
+            };
+            let (shift, base) = match rest.strip_prefix("S-") {
+                Some(base) => (true, base),
+                None => (false, rest),
+            };
+            if (ctrl || shift) && matches!(base, "Left" | "Right" | "Up" | "Down" | "Home" | "End")
+            {
+                let name = if shift {
+                    format!("Shift_{base}")
+                } else {
+                    base.to_string()
+                };
+                return Some((name, None, ctrl));
+            }
         }
 
         // Special keys
@@ -7426,6 +7457,18 @@ impl Engine {
                     }
                     *changed = true;
                 }
+            }
+            // `:h i_<S-Left>` / `:h i_<C-Left>`: one word back, like `b`.
+            "Left" | "Shift_Left" if ctrl || key_name == "Shift_Left" => {
+                self.cancel_insert_repeat_count();
+                self.move_word_backward_insert();
+                self.split_insert_undo_group();
+            }
+            // `:h i_<S-Right>` / `:h i_<C-Right>`: one word forward, like `w`.
+            "Right" | "Shift_Right" if ctrl || key_name == "Shift_Right" => {
+                self.cancel_insert_repeat_count();
+                self.move_word_forward_insert();
+                self.split_insert_undo_group();
             }
             "Left" => {
                 self.cancel_insert_repeat_count();
