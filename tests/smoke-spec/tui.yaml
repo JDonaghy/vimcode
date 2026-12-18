@@ -699,6 +699,33 @@ steps:
     id: 'vim-dot-repeat-replays-tab-settle'
     ms: 350
     timeout_ms: 4000
+  # vim-dot-repeat-typed-key-notation: buffer is 'foo baz Q   Q' (Normal).
+  # 'A' then typing the characters '<CR>x' as text, '<Esc>', '.' must re-type
+  # '<CR>x' literally; replaying it as the Enter key would split the line.
+  - type: key
+    id: 'dot-notation-append'
+    key: 'A'
+  - type: type_text
+    id: 'dot-notation-text'
+    text: "<CR>x"
+  - type: key
+    id: 'dot-notation-esc'
+    key: 'esc'
+  - type: expect_within
+    id: 'dot-notation-first-landed'
+    text: 'Q<CR>x'
+    ms: 5000
+  - type: key
+    id: 'dot-notation-repeat'
+    key: '.'
+  - type: expect_within
+    id: 'vim-dot-repeat-typed-key-notation-check'
+    text: '<CR>x<CR>x'
+    ms: 5000
+  - type: wait_idle
+    id: 'vim-dot-repeat-typed-key-notation-settle'
+    ms: 350
+    timeout_ms: 4000
   # vim-dd-deletes-line setup
   - type: key
     id: 'rebuild5-clear-colon'

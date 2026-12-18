@@ -345,6 +345,12 @@ pub fn tokenize_keys(keys: &str) -> Vec<KeyToken> {
     while let Some(ch) = chars.next() {
         if ch == '<' {
             let rest: String = chars.clone().collect();
+            if rest.starts_with("lt>") {
+                // `<lt>` is a literal `<`, as in Vim key notation.
+                chars.nth(2);
+                tokens.push(KeyToken::Char('<'));
+                continue;
+            }
             let has_closing = rest.contains('>');
             let starts_special = chars
                 .peek()
