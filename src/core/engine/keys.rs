@@ -1039,6 +1039,7 @@ impl Engine {
 
         // Special keys
         match inner {
+            "lt" => Some((String::new(), Some('<'), false)),
             "CR" => Some(("Return".to_string(), None, false)),
             "Tab" => Some(("Tab".to_string(), None, false)),
             "S-Tab" => Some(("ISO_Left_Tab".to_string(), None, false)),
