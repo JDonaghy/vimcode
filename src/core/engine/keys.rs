@@ -10734,6 +10734,15 @@ impl Engine {
     /// Handle a single mouse click at the given buffer position.
     /// Exits visual mode if active, positions cursor, clears drag state.
     pub fn mouse_click(&mut self, window_id: WindowId, line: usize, col: usize) {
+        // A click that repositions the cursor while in Insert/Replace mode
+        // ends the current insert for `.` purposes exactly like a cursor
+        // key (`:h ins-special-special`): only text typed after the click
+        // is replayed by `.`, as a plain `i`-insert with no count and no
+        // opening command. Mirrors `restart_dot_insert_at_cursor_key`'s
+        // cursor-key call site in `handle_key`.
+        if matches!(self.mode, Mode::Insert | Mode::Replace) {
+            self.restart_dot_insert_at_cursor_key();
+        }
         // Exit visual mode if active
         if matches!(
             self.mode,

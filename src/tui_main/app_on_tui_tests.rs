@@ -24838,6 +24838,65 @@ mod tests {
         }
     }
 
+    // ─────────────────────────────────────────────────────────────────────────
+    // A mouse click that repositions the cursor in Insert/Replace mode must
+    // restart the `.` target exactly like a cursor key (`:h ins-special-
+    // special`): text typed before the click is dropped from the repeat, and
+    // `.` replays only what follows the click.
+    mod dot_repeat_mouse_click_2301 {
+        use super::*;
+
+        /// `A`, type `X`, click elsewhere on the line, type `Y`, `<Esc>`,
+        /// move to another line, `.` — mirrors
+        /// `dot_after_home_and_end_restart_the_insert` in
+        /// `tests/dot_insert_cursor_keys.rs`, with the cursor key swapped for
+        /// a real mouse click through the full pixel-resolution pipeline
+        /// (`App::handle_dispatch` → `click::handle_mouse_click` →
+        /// `Engine::mouse_click`), so only `Y` is replayed by `.`.
+        #[test]
+        fn click_in_insert_mode_restarts_dot_insert() {
+            let mut engine = plain_engine();
+            engine.buffer_mut().insert(0, "abc\nabc\n");
+            let mut h = harness_no_sidebar(engine);
+            let driver = &mut h.driver;
+
+            driver.type_char('A'); // append at end of line 1 → Insert mode
+            driver.type_char('X'); // line 1: "abcX"
+
+            let (x, y) = driver
+                .find("abcX")
+                .expect("the typed text must paint before the click");
+            driver.click(x, y); // click on the leading "a" — cursor to col 0, still Insert
+
+            driver.type_char('Y'); // line 1: "YabcX"
+            driver.press_named(quadraui::NamedKey::Escape);
+            driver.type_char('j'); // move to line 2 ("abc"), same column (0)
+            driver.type_char('.'); // repeat — must replay only "Y"
+
+            let screen = driver.screen().to_string();
+            let line1 = screen
+                .lines()
+                .find(|r| r.contains("abc"))
+                .unwrap_or_else(|| panic!("line 1 must paint; screen:\n{screen}"));
+            assert!(
+                line1.contains("YabcX"),
+                "precondition: the click-then-type must still produce \
+                 \"YabcX\" on line 1; screen:\n{screen}"
+            );
+            let line2 = screen
+                .lines()
+                .filter(|r| r.contains("abc"))
+                .nth(1)
+                .unwrap_or_else(|| panic!("line 2 must paint; screen:\n{screen}"));
+            assert!(
+                line2.contains("Yabc") && !line2.contains("YabcX"),
+                "`.` after a mouse click in Insert mode must replay only the \
+                 text typed after the click (\"Y\"), not the whole earlier \
+                 insert (\"X\" too); screen:\n{screen}"
+            );
+        }
+    }
+
     #[test]
     fn settings_colorscheme_cycles_on_return() {
         use crate::core::engine::sidebar::PANEL_SETTINGS;
