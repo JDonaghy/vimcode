@@ -122,6 +122,7 @@ pub fn build_tab_bar_primitive(
     });
 
     quadraui::TabBar {
+        mnemonics: false,
         id: quadraui::WidgetId::new(EDITOR_TAB_BAR_WIDGET_ID),
         tabs: tab_items,
         scroll_offset: tab_scroll_offset,
@@ -193,6 +194,7 @@ pub fn build_bottom_panel_tab_bar(
     };
 
     quadraui::TabBar {
+        mnemonics: false,
         id: quadraui::WidgetId::new("tabs:bottom_panel"),
         tabs,
         scroll_offset: 0,
@@ -306,6 +308,7 @@ pub fn build_terminal_toolbar(panel: &TerminalPanel, theme: &Theme) -> TerminalT
         ];
 
         TerminalToolbar::TabStrip(quadraui::TabBar {
+            mnemonics: false,
             id: quadraui::WidgetId::new("term_toolbar"),
             tabs,
             scroll_offset: 0,
@@ -417,6 +420,7 @@ pub fn to_quadraui_theme(theme: &Theme) -> quadraui::Theme {
 /// because both sites read the identical `theme.*` field.
 fn to_quadraui_theme_chrome(theme: &Theme) -> quadraui::Theme {
     quadraui::Theme {
+        diff_changed_bg: theme.diff_added_bg,
         background: theme.background,
         foreground: theme.foreground,
         tab_bar_bg: theme.tab_bar_bg,
@@ -725,6 +729,7 @@ pub fn to_q_editor(rw: &RenderedWindow) -> quadraui::Editor {
 
 fn to_q_editor_line(rl: &RenderedLine) -> quadraui::EditorLine {
     quadraui::EditorLine {
+        annotation_runs: Vec::new(),
         raw_text: rl.raw_text.clone(),
         gutter_text: rl.gutter_text.clone(),
         spans: rl.spans.iter().map(to_q_styled_span).collect(),

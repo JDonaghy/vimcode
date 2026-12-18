@@ -515,6 +515,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
+name = "color_quant"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d7b894f5411737b7867f4827955924d7c254fc9f4d91a6aad6b097804b1018b"
+
+[[package]]
 name = "compact_str"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1408,6 +1414,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "gif"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee8cfcc411d9adbbaba82fb72661cc1bcca13e8bba98b364e62b2dba8f960159"
+dependencies = [
+ "color_quant",
+ "weezl",
+]
+
+[[package]]
 name = "gio"
 version = "0.22.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1716,10 +1732,25 @@ checksum = "85ab80394333c02fe689eaf900ab500fbd0c2213da414687ebf995a65d5a6104"
 dependencies = [
  "bytemuck",
  "byteorder-lite",
+ "color_quant",
+ "gif",
+ "image-webp",
  "moxcms",
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
+]
+
+[[package]]
+name = "image-webp"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c8d2831f3eb9706eeac62164959a288f12c047a3c53b353c6c00d5d60eb5c7f"
+dependencies = [
+ "byteorder-lite",
+ "quick-error",
 ]
 
 [[package]]
@@ -2922,9 +2953,9 @@ checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
 name = "quadraui"
-version = "0.14.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6b4554c1541ba2108d41f8790bb2a320a0b4b19e392eff84a91fe9c928a7f18"
+checksum = "c477c0fe572ce944e088815de2e52747eee3a7470cada17aaf8d9e4dd4e78bed"
 dependencies = [
  "arboard",
  "block2",
@@ -2935,6 +2966,7 @@ dependencies = [
  "dispatch2",
  "foreign-types",
  "gtk4",
+ "image",
  "keyring",
  "libc",
  "objc2",
@@ -2944,6 +2976,8 @@ dependencies = [
  "pangocairo",
  "pkg-config",
  "portable-pty",
+ "quadraui-editor",
+ "quadraui-text",
  "ratatui",
  "regex",
  "schemars",
@@ -2960,9 +2994,9 @@ dependencies = [
 
 [[package]]
 name = "quadraui-binding-core"
-version = "0.14.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "abf0cdc234d9877c73f8dd5c6ba13cca7866beb01f12fe3b0540883ec314e9e4"
+checksum = "bfc58efecd69ae417aa4fa72b18a8de16109c4f1878f87333b73abf060505db0"
 dependencies = [
  "quadraui",
  "ratatui",
@@ -2972,16 +3006,55 @@ dependencies = [
 ]
 
 [[package]]
-name = "quadraui-lua"
-version = "0.14.0"
+name = "quadraui-edit"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c4aece25203d346ac7234aedf259e36f273335a09adf09ab45e04795938fafe"
+checksum = "730578da45a44094e02c308f4395ca7b92320b50847db610e1c0cb7701ff3e7e"
+dependencies = [
+ "quadraui-text",
+]
+
+[[package]]
+name = "quadraui-editor"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a39f246a1be6462f233db9e1fbc64cd02fe55066ea2da2607cc130c804216294"
+dependencies = [
+ "quadraui-edit",
+ "quadraui-text",
+ "quadraui-vim",
+ "ropey",
+]
+
+[[package]]
+name = "quadraui-lua"
+version = "0.20.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aaee26e2734fceb5987f5ba164cf59e42588ed08b9a9137aa649e4cfd7585cef"
 dependencies = [
  "jsonschema",
  "mlua",
  "quadraui",
  "quadraui-binding-core",
  "serde_json",
+]
+
+[[package]]
+name = "quadraui-text"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4073862a4818f97d87605f5b53278a76ad30054c19297e502c29c032c3230a7f"
+
+[[package]]
+name = "quadraui-vim"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "abcbbfb177f46fe8c60b1be456bd98b2bc2b4db371c8949fab87d6282facbc42"
+dependencies = [
+ "fancy-regex 0.11.0",
+ "quadraui-text",
+ "regex",
+ "unicode-width",
 ]
 
 [[package]]
