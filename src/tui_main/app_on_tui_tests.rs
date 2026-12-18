@@ -2420,6 +2420,32 @@ mod tests {
     }
 
     // ─────────────────────────────────────────────────────────────────────────
+    // `.` replays text pasted inside an insert
+    // ─────────────────────────────────────────────────────────────────────────
+    mod dot_repeat_paste_2291 {
+        use super::*;
+
+        #[test]
+        fn dot_repeat_replays_text_pasted_in_insert_via_shell_app() {
+            let mut engine = plain_engine();
+            engine.buffer_mut().insert(0, "foo bar baz\n");
+            let mut h = harness_no_sidebar(engine);
+            let driver = &mut h.driver;
+            driver.type_char('c');
+            driver.type_char('w');
+            driver.dispatch(quadraui::UiEvent::ClipboardPaste("PASTED".to_string()));
+            driver.press_named(quadraui::NamedKey::Escape);
+            driver.type_char('w');
+            driver.type_char('.');
+            assert!(
+                driver.screen_has("PASTED PASTED baz"),
+                "`.` must re-insert the pasted text; screen:\n{}",
+                driver.screen()
+            );
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
     // `j`/`k` curswant: display column, not char column
     //
     // `crate::core::engine::tests::test_curswant_display_column` already
