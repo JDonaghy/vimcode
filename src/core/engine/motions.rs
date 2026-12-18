@@ -5,12 +5,31 @@ impl Engine {
 
     pub(crate) fn move_word_forward(&mut self) {
         let total_chars = self.buffer().len_chars();
+        let Some(mut pos) = self.word_forward_target() else {
+            return;
+        };
+
+        if pos >= total_chars {
+            pos = total_chars.saturating_sub(1);
+        }
+
+        let new_line = self.buffer().content.char_to_line(pos);
+        let line_start = self.buffer().line_to_char(new_line);
+        self.view_mut().cursor.line = new_line;
+        self.view_mut().cursor.col = pos - line_start;
+    }
+
+    /// Char index a `w` motion from the cursor lands on, unclamped: it is
+    /// `len_chars()` when the motion runs off the end of the buffer. `None`
+    /// when the cursor is already at or past the end.
+    fn word_forward_target(&self) -> Option<usize> {
+        let total_chars = self.buffer().len_chars();
         let line = self.view().cursor.line;
         let col = self.view().cursor.col;
         let mut pos = self.buffer().line_to_char(line) + col;
 
         if pos >= total_chars {
-            return;
+            return None;
         }
 
         let first = self.buffer().content.char(pos);
@@ -33,12 +52,30 @@ impl Engine {
             }
         }
 
-        pos = self.skip_separators_forward_word_aware(pos);
+        Some(self.skip_separators_forward_word_aware(pos))
+    }
 
-        if pos >= total_chars {
-            pos = total_chars.saturating_sub(1);
+    /// Insert/Replace-mode `<S-Left>`/`<C-Left>` (`:h i_<S-Left>`): one word
+    /// back, like `b`, crossing to the previous line when at column 0.
+    pub(crate) fn move_word_backward_insert(&mut self) {
+        self.move_word_backward();
+    }
+
+    /// Insert/Replace-mode `<S-Right>`/`<C-Right>` (`:h i_<S-Right>`): one
+    /// word forward, like `w`, except that running off the end of the buffer
+    /// lands one past the last character (the Insert-mode end-of-line
+    /// column) rather than on it.
+    pub(crate) fn move_word_forward_insert(&mut self) {
+        let total = self.buffer().len_chars();
+        let Some(mut pos) = self.word_forward_target() else {
+            return;
+        };
+        if pos >= total {
+            pos = total;
+            if total > 0 && self.buffer().content.char(total - 1) == '\n' {
+                pos = total - 1;
+            }
         }
-
         let new_line = self.buffer().content.char_to_line(pos);
         let line_start = self.buffer().line_to_char(new_line);
         self.view_mut().cursor.line = new_line;
@@ -1295,7 +1332,6 @@ impl Engine {
         ctrl: bool,
         changed: &mut bool,
     ) {
-        let _ = ctrl;
         match key_name {
             "Escape" => {
                 // `2Rxy` re-applies the typed text `count - 1` more times, still
@@ -1367,6 +1403,10 @@ impl Engine {
                     None => self.move_left(),
                 }
             }
+            "Left" if ctrl => self.move_word_backward_insert(),
+            "Right" if ctrl => self.move_word_forward_insert(),
+            "Shift_Left" => self.move_word_backward_insert(),
+            "Shift_Right" => self.move_word_forward_insert(),
             "Left" => self.move_left_insert_whichwrap('['),
             "Right" => self.move_right_insert_whichwrap(']'),
             "Up" => {
@@ -5632,6 +5672,22 @@ impl Engine {
             }
         }
 
+        // Arrow/Home/End keys keep their modifiers (`<C-Left>`, `<S-Right>`,
+        // `<C-S-Left>`), spelled the way `parse_key_sequence` reads them back.
+        // Shift+arrow arrives with a `Shift_` key name rather than a flag.
+        if unicode.is_none() {
+            let (shift, base) = match key_name.strip_prefix("Shift_") {
+                Some(base) => (true, base),
+                None => (false, key_name),
+            };
+            if (ctrl || shift) && matches!(base, "Left" | "Right" | "Up" | "Down" | "Home" | "End")
+            {
+                let c = if ctrl { "C-" } else { "" };
+                let s = if shift { "S-" } else { "" };
+                return format!("<{c}{s}{base}>");
+            }
+        }
+
         // Handle special keys (no unicode)
         if unicode.is_none() {
             match key_name {
@@ -5649,7 +5705,11 @@ impl Engine {
                 "End" => return "<End>".to_string(),
                 "Page_Up" => return "<PageUp>".to_string(),
                 "Page_Down" => return "<PageDown>".to_string(),
-                _ => return String::new(), // Unknown key, don't record
+                // Not recorded: keys with no editing effect in the engine.
+                // That includes `Insert`, which only reaches a terminal
+                // pane's PTY; Insert/Replace mode gives it no meaning, so
+                // there is nothing for a replay to reproduce.
+                _ => return String::new(),
             }
         }
 
