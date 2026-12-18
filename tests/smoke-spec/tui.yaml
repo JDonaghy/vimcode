@@ -726,6 +726,50 @@ steps:
     id: 'vim-dot-repeat-typed-key-notation-settle'
     ms: 350
     timeout_ms: 4000
+  # vim-insert-ctrl-left-moves-by-word: clear the buffer, type 'ab cd',
+  # then 'A', a real xterm Ctrl+Left byte sequence (ESC [1;5D), 'Y', Esc.
+  # Ctrl+Left in Insert moves back one word, so 'Y' lands before 'cd'
+  # ('ab Ycd'); a one-character move would paint 'ab cYd'.
+  - type: type_text
+    id: 'ins-ctrl-left-clear'
+    text: ":%d\r"
+  - type: wait_idle
+    id: 'ins-ctrl-left-clear-settle'
+    ms: 300
+    timeout_ms: 4000
+  - type: key
+    id: 'ins-ctrl-left-insert'
+    key: 'i'
+  - type: type_text
+    id: 'ins-ctrl-left-text'
+    text: 'ab cd'
+  - type: key
+    id: 'ins-ctrl-left-esc0'
+    key: 'esc'
+  - type: expect_within
+    id: 'ins-ctrl-left-text-landed'
+    text: 'ab cd'
+    ms: 5000
+  - type: key
+    id: 'ins-ctrl-left-append'
+    key: 'A'
+  - type: type_text
+    id: 'ins-ctrl-left-key'
+    text: "\x1b[1;5D"
+  - type: key
+    id: 'ins-ctrl-left-y'
+    key: 'Y'
+  - type: key
+    id: 'ins-ctrl-left-esc1'
+    key: 'esc'
+  - type: expect_within
+    id: 'vim-insert-ctrl-left-moves-by-word-check'
+    text: 'ab Ycd'
+    ms: 5000
+  - type: wait_idle
+    id: 'vim-insert-ctrl-left-moves-by-word-settle'
+    ms: 350
+    timeout_ms: 4000
   # vim-dd-deletes-line setup
   - type: key
     id: 'rebuild5-clear-colon'

@@ -2420,6 +2420,90 @@ mod tests {
     }
 
     // ─────────────────────────────────────────────────────────────────────────
+    // Insert-mode Ctrl/Shift+Left/Right move by word
+    // ─────────────────────────────────────────────────────────────────────────
+    mod insert_modified_arrow_word_motion {
+        use super::*;
+
+        fn press_arrow(
+            driver: &mut quadraui::tui::testing::TuiDriver<impl quadraui::AppLogic>,
+            key: quadraui::NamedKey,
+            ctrl: bool,
+            shift: bool,
+        ) {
+            driver.dispatch(quadraui::UiEvent::KeyPressed {
+                key: quadraui::Key::Named(key),
+                modifiers: quadraui::Modifiers {
+                    ctrl,
+                    shift,
+                    ..quadraui::Modifiers::default()
+                },
+                repeat: false,
+            });
+        }
+
+        #[test]
+        fn insert_ctrl_left_moves_back_a_word_via_shell_app() {
+            let mut engine = plain_engine();
+            engine.buffer_mut().insert(0, "ab cd\n");
+            let mut h = harness_no_sidebar(engine);
+            let driver = &mut h.driver;
+            driver.type_char('A');
+            press_arrow(driver, quadraui::NamedKey::Left, true, false);
+            driver.type_char('Y');
+            driver.press_named(quadraui::NamedKey::Escape);
+            assert!(
+                driver.screen_has("ab Ycd") && !driver.screen_has("ab cYd"),
+                "Ctrl+Left in Insert must move back one word; screen:\n{}",
+                driver.screen()
+            );
+        }
+
+        #[test]
+        fn insert_shift_right_moves_forward_a_word_via_shell_app() {
+            let mut engine = plain_engine();
+            engine.buffer_mut().insert(0, "ab cd\n");
+            let mut h = harness_no_sidebar(engine);
+            let driver = &mut h.driver;
+            driver.type_char('i');
+            press_arrow(driver, quadraui::NamedKey::Right, false, true);
+            driver.type_char('Y');
+            driver.press_named(quadraui::NamedKey::Escape);
+            assert!(
+                driver.screen_has("ab Ycd"),
+                "Shift+Right in Insert must move forward one word; screen:\n{}",
+                driver.screen()
+            );
+        }
+
+        #[test]
+        fn macro_replays_insert_ctrl_left_as_a_word_motion_via_shell_app() {
+            let mut engine = plain_engine();
+            engine.buffer_mut().insert(0, "ab cd\nef gh\n");
+            let mut h = harness_no_sidebar(engine);
+            let driver = &mut h.driver;
+            for ch in "qaA".chars() {
+                driver.type_char(ch);
+            }
+            press_arrow(driver, quadraui::NamedKey::Left, true, false);
+            driver.type_char('Y');
+            driver.press_named(quadraui::NamedKey::Escape);
+            driver.type_char('j');
+            driver.type_char('q');
+            driver.type_char('@');
+            driver.type_char('a');
+            for _ in 0..20 {
+                driver.tick();
+            }
+            assert!(
+                driver.screen_has("ef Ygh"),
+                "`@a` must replay Ctrl+Left as a word motion; screen:\n{}",
+                driver.screen()
+            );
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
     // `.` replays typed key notation (`<CR>`) as literal text
     // ─────────────────────────────────────────────────────────────────────────
     mod dot_repeat_typed_key_notation {
