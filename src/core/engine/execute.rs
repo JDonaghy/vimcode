@@ -1817,6 +1817,7 @@ impl Engine {
             match state.reload_from_disk() {
                 Ok(()) => {
                     let name = state.display_name();
+                    self.clamp_views_to_buffer(buf_id);
                     self.message = format!("\"{}\" reloaded", name);
                     // Re-sync the buffer with the LSP server so
                     // semantic_tokens (which override tree-sitter for
@@ -5927,7 +5928,8 @@ impl Engine {
         if !self.search_matches.is_empty() {
             // Get the starting cursor position
             let start_cursor = self.search_start_cursor.unwrap_or(self.view().cursor);
-            let start_char = self.buffer().line_to_char(start_cursor.line) + start_cursor.col;
+            let start_line = start_cursor.line.min(self.buffer().content.len_lines() - 1);
+            let start_char = self.buffer().line_to_char(start_line) + start_cursor.col;
 
             // Find the appropriate match based on search direction. When
             // 'wrapscan' is off and there is no match in the requested direction
