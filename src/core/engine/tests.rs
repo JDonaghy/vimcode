@@ -38626,8 +38626,8 @@ fn macro_replays_insert_ctrl_left_as_word_motion() {
 
 /// A clean buffer silently reloaded by the file watcher after the file shrank
 /// on disk must not leave another tab's cursor past the new end of the
-/// buffer: switching back and starting an incremental `/` search used to
-/// panic in `line_to_char`.
+/// buffer: switching back and starting an incremental `/` search must not
+/// index a line past the end.
 #[test]
 fn test_autoread_shrunk_file_does_not_strand_cursor_in_other_tab() {
     let dir = test_temp_path("vimcode_autoread_shrink_ws");
