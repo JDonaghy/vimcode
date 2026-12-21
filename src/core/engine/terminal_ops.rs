@@ -1686,6 +1686,36 @@ fn quote_shell_arg(arg: &str, is_powershell: bool) -> String {
 // injected PTY input" technique the two wrappers above already use.
 // ---------------------------------------------------------------------------
 
+/// The interactive-shell binary [`Engine::acp_terminal_create`] hands to
+/// `TerminalSession::spawn` for its hidden, fire-and-forget PTY.
+///
+/// Unlike the visible Terminal panel, this PTY is never shown to the user
+/// and only ever runs the one command an agent asked for — so, on Unix
+/// (`is_windows == false`), it deliberately ignores `default_shell()` (the
+/// user's own configured `$SHELL`) and always returns a plain, unconfigured
+/// `"sh"`. The user's actual login shell may be interactive-only
+/// (zsh/fish/etc. sourcing `.zshrc`/`config.fish`), and an interactive
+/// shell attached to a PTY prints its own prompt — and whatever
+/// theme/plugins that prompt runs — before the injected wrapper's marker
+/// lines ever appear. A custom prompt can land marker-lookalike text, or
+/// multi-line/wrapped prompt output, right next to the real markers, which
+/// [`extract_acp_terminal_output`] has no reliable way to distinguish from
+/// the command's own output. A bare `sh` never reads an interactive rc
+/// file, so its output is deterministic regardless of the host's
+/// configured login shell.
+///
+/// On Windows (`is_windows == true`), falls back to `default_shell()`,
+/// which that function's own doc says always already returns
+/// `powershell.exe` unconditionally there — so there is no equivalent
+/// per-user-config variance on that platform to avoid.
+fn acp_terminal_shell(is_windows: bool) -> String {
+    if is_windows {
+        default_shell()
+    } else {
+        "sh".to_string()
+    }
+}
+
 /// `"cmd arg1 arg2"` for the live tool-call card header — plain
 /// space-joining, purely for display; never re-executed, unlike
 /// [`build_acp_terminal_wrapper`]'s shell-quoted splice.
@@ -1933,7 +1963,10 @@ impl Engine {
     /// the dispatching session by `poll_acp`/`acp_dispatch_events` — see
     /// that module's doc). `cols`/`rows` are fixed at a conventional
     /// default: unlike the visible Terminal panel, nothing ever paints
-    /// this PTY to a real viewport, so there is no size to inherit.
+    /// this PTY to a real viewport, so there is no size to inherit. The
+    /// shell itself is [`acp_terminal_shell`] — see its doc for why this
+    /// deliberately is *not* the visible Terminal panel's
+    /// `default_shell()`.
     pub(crate) fn acp_terminal_create(
         &mut self,
         command: &str,
@@ -1942,7 +1975,7 @@ impl Engine {
         cwd: Option<&Path>,
         output_byte_limit: Option<usize>,
     ) -> Result<String, String> {
-        let shell = default_shell();
+        let shell = acp_terminal_shell(cfg!(windows));
         let is_powershell =
             shell.to_lowercase().contains("powershell") || shell.to_lowercase().contains("pwsh");
         let history_cap = self.settings.terminal_scrollback_lines;
@@ -2427,11 +2460,11 @@ pub fn key_to_pty_bytes(key_name: &str, unicode: Option<char>, ctrl: bool) -> Ve
 #[cfg(test)]
 mod tests {
     use super::{
-        acp_terminal_command_display, build_acp_auth_wrapper, build_acp_terminal_wrapper,
-        build_ext_terminal_wrapper, build_terminal_install_launch_line,
-        build_terminal_install_wrapper, extract_acp_terminal_output, install_exit_code_path,
-        install_exit_code_ready, install_script_path, invalidate_install_exit_code,
-        read_install_exit_code, truncate_terminal_output,
+        acp_terminal_command_display, acp_terminal_shell, build_acp_auth_wrapper,
+        build_acp_terminal_wrapper, build_ext_terminal_wrapper, build_terminal_install_launch_line,
+        build_terminal_install_wrapper, default_shell, extract_acp_terminal_output,
+        install_exit_code_path, install_exit_code_ready, install_script_path,
+        invalidate_install_exit_code, read_install_exit_code, truncate_terminal_output,
     };
     use std::path::PathBuf;
 
@@ -3035,6 +3068,29 @@ mod tests {
             acp_terminal_command_display("echo", &["hello".to_string(), "world".to_string()]),
             "echo hello world"
         );
+    }
+
+    /// On Unix, the hidden ACP terminal's shell must always be a plain
+    /// `"sh"` — never whatever `default_shell()`/`$SHELL` names — so a
+    /// customized interactive login shell (zsh theme, fish greeting, …)
+    /// can never leak its own prompt into the marker-delimited output
+    /// `extract_acp_terminal_output` parses. This is a pure, deterministic
+    /// unit test rather than a GTK/TUI driver test because the bug this
+    /// guards against only reproduces on a host whose configured `$SHELL`
+    /// prints something unusual — not something a driver test can
+    /// reliably force without mutating the process-global `$SHELL` env var
+    /// that other, unrelated tests also read concurrently.
+    #[test]
+    fn acp_terminal_shell_ignores_the_configured_shell_on_unix() {
+        assert_eq!(acp_terminal_shell(false), "sh");
+    }
+
+    /// On Windows there's no equivalent per-user variance to dodge —
+    /// `default_shell()` already always returns `powershell.exe`
+    /// unconditionally there — so the Windows branch just delegates.
+    #[test]
+    fn acp_terminal_shell_delegates_to_default_shell_on_windows() {
+        assert_eq!(acp_terminal_shell(true), default_shell());
     }
 
     #[test]
