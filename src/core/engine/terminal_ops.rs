@@ -1686,6 +1686,28 @@ fn quote_shell_arg(arg: &str, is_powershell: bool) -> String {
 // injected PTY input" technique the two wrappers above already use.
 // ---------------------------------------------------------------------------
 
+/// The interactive-shell binary [`Engine::acp_terminal_create`] hands to
+/// `TerminalSession::spawn` for its hidden, fire-and-forget PTY.
+///
+/// `override_shell` is [`Engine::acp_terminal_shell_override`] — `None` on
+/// every real agent command, which always gets `default_shell()` (the
+/// user's own configured `$SHELL`, with its `PATH`/aliases/rc files) so an
+/// agent-run `cargo test`/`npm test` keeps working exactly like every other
+/// terminal use in this module. Driver tests (`Engine::new_for_test`) set
+/// it to `Some("sh")`: an interactive shell attached to a PTY prints its
+/// own prompt — and whatever theme/plugins that prompt runs — right next
+/// to the injected wrapper's marker lines, which
+/// [`extract_acp_terminal_output`] has no reliable way to distinguish from
+/// the command's own output, so a test run against the developer's own
+/// customized shell would see that noise. A bare `sh` never reads an
+/// interactive rc file, so a test's output is deterministic regardless of
+/// the host's configured login shell.
+fn acp_terminal_shell(override_shell: Option<&str>) -> String {
+    override_shell
+        .map(str::to_string)
+        .unwrap_or_else(default_shell)
+}
+
 /// `"cmd arg1 arg2"` for the live tool-call card header — plain
 /// space-joining, purely for display; never re-executed, unlike
 /// [`build_acp_terminal_wrapper`]'s shell-quoted splice.
@@ -1933,7 +1955,11 @@ impl Engine {
     /// the dispatching session by `poll_acp`/`acp_dispatch_events` — see
     /// that module's doc). `cols`/`rows` are fixed at a conventional
     /// default: unlike the visible Terminal panel, nothing ever paints
-    /// this PTY to a real viewport, so there is no size to inherit.
+    /// this PTY to a real viewport, so there is no size to inherit. The
+    /// shell itself is [`acp_terminal_shell`], fed from
+    /// `self.acp_terminal_shell_override` — see that field's and
+    /// function's docs for why real agent commands always get
+    /// `default_shell()` while driver tests get a deterministic override.
     pub(crate) fn acp_terminal_create(
         &mut self,
         command: &str,
@@ -1942,7 +1968,7 @@ impl Engine {
         cwd: Option<&Path>,
         output_byte_limit: Option<usize>,
     ) -> Result<String, String> {
-        let shell = default_shell();
+        let shell = acp_terminal_shell(self.acp_terminal_shell_override.as_deref());
         let is_powershell =
             shell.to_lowercase().contains("powershell") || shell.to_lowercase().contains("pwsh");
         let history_cap = self.settings.terminal_scrollback_lines;
@@ -2427,11 +2453,11 @@ pub fn key_to_pty_bytes(key_name: &str, unicode: Option<char>, ctrl: bool) -> Ve
 #[cfg(test)]
 mod tests {
     use super::{
-        acp_terminal_command_display, build_acp_auth_wrapper, build_acp_terminal_wrapper,
-        build_ext_terminal_wrapper, build_terminal_install_launch_line,
-        build_terminal_install_wrapper, extract_acp_terminal_output, install_exit_code_path,
-        install_exit_code_ready, install_script_path, invalidate_install_exit_code,
-        read_install_exit_code, truncate_terminal_output,
+        acp_terminal_command_display, acp_terminal_shell, build_acp_auth_wrapper,
+        build_acp_terminal_wrapper, build_ext_terminal_wrapper, build_terminal_install_launch_line,
+        build_terminal_install_wrapper, default_shell, extract_acp_terminal_output,
+        install_exit_code_path, install_exit_code_ready, install_script_path,
+        invalidate_install_exit_code, read_install_exit_code, truncate_terminal_output,
     };
     use std::path::PathBuf;
 
@@ -3035,6 +3061,27 @@ mod tests {
             acp_terminal_command_display("echo", &["hello".to_string(), "world".to_string()]),
             "echo hello world"
         );
+    }
+
+    /// With no override (every real agent command — see the field's doc
+    /// on `Engine::acp_terminal_shell_override`), the hidden ACP terminal
+    /// must spawn the exact same shell as every other terminal use in
+    /// this module, so an agent-run `cargo test`/`npm test` sees the
+    /// user's own `PATH`/aliases/rc files.
+    #[test]
+    fn acp_terminal_shell_falls_back_to_default_shell_with_no_override() {
+        assert_eq!(acp_terminal_shell(None), default_shell());
+    }
+
+    /// With an override set (driver tests, via `Engine::new_for_test`),
+    /// the hidden ACP terminal's shell must be exactly the override —
+    /// never `default_shell()`/`$SHELL` — so a customized interactive
+    /// login shell (zsh theme, fish greeting, …) on the machine running
+    /// the test can never leak its own prompt into the marker-delimited
+    /// output `extract_acp_terminal_output` parses.
+    #[test]
+    fn acp_terminal_shell_honours_an_override_when_set() {
+        assert_eq!(acp_terminal_shell(Some("sh")), "sh");
     }
 
     #[test]
