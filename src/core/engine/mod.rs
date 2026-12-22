@@ -5174,6 +5174,17 @@ pub struct Engine {
     /// same "app decides when frames advance, primitive has no timer of its
     /// own" contract every other quadraui `Spinner` adopter follows.
     pub ai_spinner_frame: usize,
+
+    /// Test-only override for the shell [`Engine::acp_terminal_create`]
+    /// spawns for the hidden, fire-and-forget PTY behind ACP's
+    /// `terminal/create`. Always `None` on a production `Engine::new()`,
+    /// so real agent commands keep inheriting the user's own configured
+    /// `$SHELL` (`PATH`, aliases, rc files) exactly as every other
+    /// terminal use in this module does. [`Engine::new_for_test`] sets it
+    /// to `Some("sh")` so GTK/TUI driver tests get a deterministic PTY
+    /// shell instead of the developer's own interactive shell and
+    /// whatever prompt it prints.
+    pub(crate) acp_terminal_shell_override: Option<String>,
 }
 
 impl Engine {
@@ -5214,15 +5225,22 @@ impl Engine {
     /// state in the first place, including `settings_mtime` (also an ambient
     /// disk read via `Settings::settings_file_path()` + `fs::metadata`, left
     /// as `None` here rather than snuck back in).
+    ///
+    /// Also sets `acp_terminal_shell_override` to `Some("sh")` — see that
+    /// field's doc — so every GTK/TUI driver test built on this
+    /// constructor gets a deterministic ACP hidden-terminal shell
+    /// regardless of the host's own configured `$SHELL`/prompt.
     #[cfg(any(test, feature = "test-support"))]
     pub fn new_for_test() -> Self {
-        Self::new_from_state(
+        let mut engine = Self::new_from_state(
             Settings::default(),
             SessionState::default(),
             HistoryState::default(),
             None,
             None,
-        )
+        );
+        engine.acp_terminal_shell_override = Some("sh".to_string());
+        engine
     }
 
     fn new_from_state(
@@ -5882,6 +5900,7 @@ impl Engine {
             session_autosave_last_check: std::time::Instant::now(),
             session_last_flushed: None,
             ai_spinner_frame: 0,
+            acp_terminal_shell_override: None,
         };
         // A freshly-built `ShellView` (above) defaults `sidebar_visible: true`,
         // so this only ever needs to *hide* it here — but it's expressed via the

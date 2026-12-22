@@ -1689,31 +1689,23 @@ fn quote_shell_arg(arg: &str, is_powershell: bool) -> String {
 /// The interactive-shell binary [`Engine::acp_terminal_create`] hands to
 /// `TerminalSession::spawn` for its hidden, fire-and-forget PTY.
 ///
-/// Unlike the visible Terminal panel, this PTY is never shown to the user
-/// and only ever runs the one command an agent asked for — so, on Unix
-/// (`is_windows == false`), it deliberately ignores `default_shell()` (the
-/// user's own configured `$SHELL`) and always returns a plain, unconfigured
-/// `"sh"`. The user's actual login shell may be interactive-only
-/// (zsh/fish/etc. sourcing `.zshrc`/`config.fish`), and an interactive
-/// shell attached to a PTY prints its own prompt — and whatever
-/// theme/plugins that prompt runs — before the injected wrapper's marker
-/// lines ever appear. A custom prompt can land marker-lookalike text, or
-/// multi-line/wrapped prompt output, right next to the real markers, which
+/// `override_shell` is [`Engine::acp_terminal_shell_override`] — `None` on
+/// every real agent command, which always gets `default_shell()` (the
+/// user's own configured `$SHELL`, with its `PATH`/aliases/rc files) so an
+/// agent-run `cargo test`/`npm test` keeps working exactly like every other
+/// terminal use in this module. Driver tests (`Engine::new_for_test`) set
+/// it to `Some("sh")`: an interactive shell attached to a PTY prints its
+/// own prompt — and whatever theme/plugins that prompt runs — right next
+/// to the injected wrapper's marker lines, which
 /// [`extract_acp_terminal_output`] has no reliable way to distinguish from
-/// the command's own output. A bare `sh` never reads an interactive rc
-/// file, so its output is deterministic regardless of the host's
-/// configured login shell.
-///
-/// On Windows (`is_windows == true`), falls back to `default_shell()`,
-/// which that function's own doc says always already returns
-/// `powershell.exe` unconditionally there — so there is no equivalent
-/// per-user-config variance on that platform to avoid.
-fn acp_terminal_shell(is_windows: bool) -> String {
-    if is_windows {
-        default_shell()
-    } else {
-        "sh".to_string()
-    }
+/// the command's own output, so a test run against the developer's own
+/// customized shell would see that noise. A bare `sh` never reads an
+/// interactive rc file, so a test's output is deterministic regardless of
+/// the host's configured login shell.
+fn acp_terminal_shell(override_shell: Option<&str>) -> String {
+    override_shell
+        .map(str::to_string)
+        .unwrap_or_else(default_shell)
 }
 
 /// `"cmd arg1 arg2"` for the live tool-call card header — plain
@@ -1964,9 +1956,10 @@ impl Engine {
     /// that module's doc). `cols`/`rows` are fixed at a conventional
     /// default: unlike the visible Terminal panel, nothing ever paints
     /// this PTY to a real viewport, so there is no size to inherit. The
-    /// shell itself is [`acp_terminal_shell`] — see its doc for why this
-    /// deliberately is *not* the visible Terminal panel's
-    /// `default_shell()`.
+    /// shell itself is [`acp_terminal_shell`], fed from
+    /// `self.acp_terminal_shell_override` — see that field's and
+    /// function's docs for why real agent commands always get
+    /// `default_shell()` while driver tests get a deterministic override.
     pub(crate) fn acp_terminal_create(
         &mut self,
         command: &str,
@@ -1975,7 +1968,7 @@ impl Engine {
         cwd: Option<&Path>,
         output_byte_limit: Option<usize>,
     ) -> Result<String, String> {
-        let shell = acp_terminal_shell(cfg!(windows));
+        let shell = acp_terminal_shell(self.acp_terminal_shell_override.as_deref());
         let is_powershell =
             shell.to_lowercase().contains("powershell") || shell.to_lowercase().contains("pwsh");
         let history_cap = self.settings.terminal_scrollback_lines;
@@ -3070,27 +3063,25 @@ mod tests {
         );
     }
 
-    /// On Unix, the hidden ACP terminal's shell must always be a plain
-    /// `"sh"` — never whatever `default_shell()`/`$SHELL` names — so a
-    /// customized interactive login shell (zsh theme, fish greeting, …)
-    /// can never leak its own prompt into the marker-delimited output
-    /// `extract_acp_terminal_output` parses. This is a pure, deterministic
-    /// unit test rather than a GTK/TUI driver test because the bug this
-    /// guards against only reproduces on a host whose configured `$SHELL`
-    /// prints something unusual — not something a driver test can
-    /// reliably force without mutating the process-global `$SHELL` env var
-    /// that other, unrelated tests also read concurrently.
+    /// With no override (every real agent command — see the field's doc
+    /// on `Engine::acp_terminal_shell_override`), the hidden ACP terminal
+    /// must spawn the exact same shell as every other terminal use in
+    /// this module, so an agent-run `cargo test`/`npm test` sees the
+    /// user's own `PATH`/aliases/rc files.
     #[test]
-    fn acp_terminal_shell_ignores_the_configured_shell_on_unix() {
-        assert_eq!(acp_terminal_shell(false), "sh");
+    fn acp_terminal_shell_falls_back_to_default_shell_with_no_override() {
+        assert_eq!(acp_terminal_shell(None), default_shell());
     }
 
-    /// On Windows there's no equivalent per-user variance to dodge —
-    /// `default_shell()` already always returns `powershell.exe`
-    /// unconditionally there — so the Windows branch just delegates.
+    /// With an override set (driver tests, via `Engine::new_for_test`),
+    /// the hidden ACP terminal's shell must be exactly the override —
+    /// never `default_shell()`/`$SHELL` — so a customized interactive
+    /// login shell (zsh theme, fish greeting, …) on the machine running
+    /// the test can never leak its own prompt into the marker-delimited
+    /// output `extract_acp_terminal_output` parses.
     #[test]
-    fn acp_terminal_shell_delegates_to_default_shell_on_windows() {
-        assert_eq!(acp_terminal_shell(true), default_shell());
+    fn acp_terminal_shell_honours_an_override_when_set() {
+        assert_eq!(acp_terminal_shell(Some("sh")), "sh");
     }
 
     #[test]
