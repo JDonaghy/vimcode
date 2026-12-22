@@ -51,6 +51,17 @@ impl Drop for TestSettingsPathGuard {
     }
 }
 
+/// `true` when the calling test thread has redirected
+/// [`Settings::settings_file_path`] away from the host's real
+/// `~/.config/vimcode/settings.json` — via [`TestSettingsPathGuard`] or
+/// `crate::core::paths::set_test_home`. Without either, that path is the
+/// developer's own config file, which a test must never load.
+#[cfg(test)]
+pub(crate) fn test_settings_path_isolated() -> bool {
+    TEST_SETTINGS_PATH_OVERRIDE.with(|cell| cell.borrow().is_some())
+        || super::paths::test_home_override().is_some()
+}
+
 /// Which editing paradigm the editor uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]

@@ -6781,7 +6781,17 @@ impl Engine {
     /// Returns `true` if settings were reloaded (caller should redraw).
     /// Self-saves (`:set`, settings panel) are detected via save_revision
     /// and skipped.
+    ///
+    /// In `--lib` test builds this never reloads unless the test thread has
+    /// redirected the settings path (`TestSettingsPathGuard` or
+    /// `paths::set_test_home`): otherwise the path is the host's real
+    /// `settings.json`, and loading it would make a test's theme, fonts and
+    /// keymaps depend on whoever runs it.
     pub fn check_settings_reload(&mut self) -> bool {
+        #[cfg(test)]
+        if !crate::core::settings::test_settings_path_isolated() {
+            return false;
+        }
         let path = Settings::settings_file_path();
         let mtime = std::fs::metadata(&path)
             .ok()
