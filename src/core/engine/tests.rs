@@ -38623,3 +38623,44 @@ fn macro_replays_insert_ctrl_left_as_word_motion() {
     pump_macro(&mut engine);
     assert_eq!(buffer_text(&engine), "ab Ycd\nef Ygh");
 }
+
+/// A clean buffer silently reloaded by the file watcher after the file shrank
+/// on disk must not leave another tab's cursor past the new end of the
+/// buffer: switching back and starting an incremental `/` search must not
+/// index a line past the end.
+#[test]
+fn test_autoread_shrunk_file_does_not_strand_cursor_in_other_tab() {
+    let dir = test_temp_path("vimcode_autoread_shrink_ws");
+    std::fs::create_dir_all(&dir).unwrap();
+    let a = dir.join("vimcode_autoread_shrink_a.txt");
+    let b = dir.join("vimcode_autoread_shrink_b.txt");
+    let long: String = (0..200).map(|i| format!("line {i}\n")).collect();
+    std::fs::write(&a, &long).unwrap();
+    std::fs::write(&b, "bbb\n").unwrap();
+
+    let mut engine = Engine::new();
+    engine.settings.autoread = true;
+    engine.open_file_with_mode(&a, OpenMode::Permanent).unwrap();
+    send_keys(&mut engine, "173G");
+    assert_eq!(engine.view().cursor.line, 172);
+    engine.new_tab(Some(&b));
+
+    let short: String = (0..126).map(|i| format!("line {i}\n")).collect();
+    std::fs::write(&a, &short).unwrap();
+    let a_id = engine
+        .buffer_manager
+        .iter()
+        .find(|(_, s)| s.file_path.as_deref() == Some(a.as_path()))
+        .map(|(id, _)| *id)
+        .unwrap();
+    engine.buffer_manager.get_mut(a_id).unwrap().file_mtime =
+        Some(std::time::SystemTime::UNIX_EPOCH);
+    assert!(engine.check_file_changes());
+
+    engine.goto_tab(0);
+    send_keys(&mut engine, "/l");
+    assert!(engine.view().cursor.line < 126);
+
+    let _ = std::fs::remove_file(&a);
+    let _ = std::fs::remove_file(&b);
+}
