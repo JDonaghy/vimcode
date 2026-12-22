@@ -15,6 +15,11 @@ no matching section fails the release job before anything is published (see
 
 ## [Unreleased]
 
+## [0.17.1] - 2026-12-22
+### Fixed
+- Starting a `/` search no longer crashes after a file open in another tab shrank
+  on disk and was reloaded; cursors in every window are clamped after a reload.
+
 ## [0.17.0] - 2026-12-18
 ### Added
 - Diff view highlights the exact changed word within a modified line.

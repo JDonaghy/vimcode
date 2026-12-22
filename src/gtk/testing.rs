@@ -19842,6 +19842,17 @@ mod command_line_selection {
     /// dragged a selection over the command line got working `cmd_sel` state
     /// and Ctrl+C copy but literally zero pixel change. Asserts on the actual
     /// painted pixel at the selected column, not on `cmd_sel` being `Some`.
+    ///
+    /// Probes near the *top* of the row rather than `col_center`'s vertical
+    /// middle: the selection highlight paints behind the glyph
+    /// (`native_surface_paint::paint` fills it before drawing the text run),
+    /// so a point dead-centre on a letter like 'w' sits on fully opaque
+    /// glyph ink both before and after the drag and shows no change either
+    /// way. A couple of pixels below the row's top edge is still inside
+    /// `CommandLineLayout::selection_bounds`'s full-row-height rect but
+    /// above any lowercase ascender, so it reads the highlight fill itself —
+    /// same "read the background, not the glyph" rule `picker_row_probe`
+    /// documents for the picker's result rows.
     #[test]
     fn drag_select_paints_a_visible_highlight_over_the_selected_columns() {
         let mut engine = Engine::new_for_test();
@@ -19855,11 +19866,13 @@ mod command_line_selection {
             .expect("command line text must paint");
 
         // Probe pixels before any drag: column 1 ('w', will be selected)
-        // and column 3 ('!', will stay outside the drag).
-        let (wx, wy) = col_center(&h, 1);
-        let (ex, ey) = col_center(&h, 3);
-        let w_before = h.driver.pixel(wx.round() as i32, wy.round() as i32);
-        let excl_before = h.driver.pixel(ex.round() as i32, ey.round() as i32);
+        // and column 3 ('!', will stay outside the drag), both read a couple
+        // of pixels below the row's top edge — see the doc comment above.
+        let (wx, _) = col_center(&h, 1);
+        let (ex, _) = col_center(&h, 3);
+        let probe_y = h.engine.borrow().command_line_rect.get().y + 2.0;
+        let w_before = h.driver.pixel(wx.round() as i32, probe_y.round() as i32);
+        let excl_before = h.driver.pixel(ex.round() as i32, probe_y.round() as i32);
 
         // Drag-select columns 1..2 ("wq") — same inclusive contract
         // `drag_select_then_ctrl_c_copies_the_command_buffer_substring`
@@ -19874,8 +19887,8 @@ mod command_line_selection {
             "a drag over the command line must arm a selection"
         );
 
-        let w_after = h.driver.pixel(wx.round() as i32, wy.round() as i32);
-        let excl_after = h.driver.pixel(ex.round() as i32, ey.round() as i32);
+        let w_after = h.driver.pixel(wx.round() as i32, probe_y.round() as i32);
+        let excl_after = h.driver.pixel(ex.round() as i32, probe_y.round() as i32);
 
         assert_ne!(
             w_before, w_after,

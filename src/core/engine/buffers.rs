@@ -767,6 +767,30 @@ impl Engine {
     ///
     /// Call this from the UI backend on window focus gain or periodic tick.
     /// Returns `true` if any buffer was reloaded or a warning was shown.
+    /// Pull every window showing `buf_id` back inside the buffer's current
+    /// extent (cursor, extra cursors and scroll), after its text was replaced.
+    pub(crate) fn clamp_views_to_buffer(&mut self, buf_id: BufferId) {
+        let Some(state) = self.buffer_manager.get(buf_id) else {
+            return;
+        };
+        let last_line = state.buffer.len_lines().saturating_sub(1);
+        let line_len: Vec<usize> = (0..=last_line)
+            .map(|l| state.buffer.line_len_chars(l))
+            .collect();
+        let clamp = |c: &mut Cursor| {
+            c.line = c.line.min(last_line);
+            let len = line_len[c.line];
+            let has_nl = len > 0 && c.line < last_line;
+            let max_col = if has_nl { len - 1 } else { len }.saturating_sub(1);
+            c.col = c.col.min(max_col);
+        };
+        for w in self.windows.values_mut().filter(|w| w.buffer_id == buf_id) {
+            clamp(&mut w.view.cursor);
+            w.view.extra_cursors.iter_mut().for_each(clamp);
+            w.view.scroll_top = w.view.scroll_top.min(last_line);
+        }
+    }
+
     pub fn check_file_changes(&mut self) -> bool {
         if !self.settings.autoread {
             return false;
@@ -825,6 +849,7 @@ impl Engine {
                     .unwrap_or_default();
                 if let Some(state) = self.buffer_manager.get_mut(buf_id) {
                     if state.reload_from_disk().is_ok() {
+                        self.clamp_views_to_buffer(buf_id);
                         // Re-sync the buffer with the LSP server so
                         // semantic_tokens (which override tree-sitter for
                         // Rust) are refreshed against the new content.

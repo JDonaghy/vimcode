@@ -1640,6 +1640,7 @@ mod tests {
             let diff_bgs = [
                 quadraui::tui::ratatui_color(theme.diff_added_bg),
                 quadraui::tui::ratatui_color(theme.diff_removed_bg),
+                quadraui::tui::ratatui_color(theme.diff_changed_bg),
             ];
             let mut h = harness_no_sidebar(engine);
 
