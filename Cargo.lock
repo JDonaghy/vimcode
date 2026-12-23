@@ -2958,6 +2958,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c477c0fe572ce944e088815de2e52747eee3a7470cada17aaf8d9e4dd4e78bed"
 dependencies = [
  "arboard",
+ "directories",
+ "image",
+ "keyring",
+ "libc",
+ "pkg-config",
+ "quadraui-editor",
+ "quadraui-text",
+ "ratatui",
+ "regex",
+ "schemars",
+ "serde",
+ "serde_json",
+ "trash",
+ "unicode-width",
+]
+
+[[package]]
+name = "quadraui"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dab7ca72e3b3f3f28dcf8fb731d2f5df87e4de40f171bdf14aa52e3001f085c7"
+dependencies = [
+ "arboard",
  "block2",
  "core-foundation 0.9.4",
  "core-graphics",
@@ -2966,7 +2989,6 @@ dependencies = [
  "dispatch2",
  "foreign-types",
  "gtk4",
- "image",
  "keyring",
  "libc",
  "objc2",
@@ -2980,7 +3002,6 @@ dependencies = [
  "quadraui-text",
  "ratatui",
  "regex",
- "schemars",
  "serde",
  "serde_json",
  "trash",
@@ -2998,7 +3019,7 @@ version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bfc58efecd69ae417aa4fa72b18a8de16109c4f1878f87333b73abf060505db0"
 dependencies = [
- "quadraui",
+ "quadraui 0.20.0",
  "ratatui",
  "schemars",
  "serde",
@@ -3016,9 +3037,9 @@ dependencies = [
 
 [[package]]
 name = "quadraui-editor"
-version = "0.1.0"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a39f246a1be6462f233db9e1fbc64cd02fe55066ea2da2607cc130c804216294"
+checksum = "b920b7ecc32c135aebb6458ab47b185dd22c38acdb2bd3ae3939db88eeed2312"
 dependencies = [
  "quadraui-edit",
  "quadraui-text",
@@ -3034,7 +3055,7 @@ checksum = "aaee26e2734fceb5987f5ba164cf59e42588ed08b9a9137aa649e4cfd7585cef"
 dependencies = [
  "jsonschema",
  "mlua",
- "quadraui",
+ "quadraui 0.20.0",
  "quadraui-binding-core",
  "serde_json",
 ]
@@ -3047,9 +3068,9 @@ checksum = "4073862a4818f97d87605f5b53278a76ad30054c19297e502c29c032c3230a7f"
 
 [[package]]
 name = "quadraui-vim"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "abcbbfb177f46fe8c60b1be456bd98b2bc2b4db371c8949fab87d6282facbc42"
+checksum = "fe71db96f85389e0383f04eeadddfb572b020722cafb941f1927c977a27bc97a"
 dependencies = [
  "fancy-regex 0.11.0",
  "quadraui-text",
@@ -4438,7 +4459,7 @@ dependencies = [
  "png",
  "portable-pty",
  "pulldown-cmark",
- "quadraui",
+ "quadraui 0.21.0",
  "quadraui-lua",
  "ratatui",
  "regex",
