@@ -326,6 +326,24 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 # a dependency of `arboard`'s clipboard-image support), same reasoning.
 base64 = "0.22"
 png = "0.18"
+# #2321 (first step of #2119): `src/core/vim_bridge.rs` implements
+# `quadraui_text::TextBuffer`/`RegisterStore` over this crate's own rope
+# buffer and `Engine.registers`, so `quadraui_vim::VimEngine` can run
+# against the real engine state instead of only the reference
+# `quadraui_text::VecBuffer`. `tests/common/vim_driver.rs`'s `Quadraui`
+# driver is `tests/vim_corpus.rs`'s way of measuring how much of the
+# Neovim-recorded corpus that shared engine already matches — nothing in
+# `src/core/` dispatches a real keystroke through it yet, so this is
+# test-only reach, not a shipped behaviour change.
+#
+# Both versions were already present in `Cargo.lock` transitively (through
+# `quadraui`'s own `quadraui-editor` dependency), so adding them here as
+# direct dependencies resolves without moving the `quadraui` pin itself —
+# `cargo tree --invert quadraui-vim` confirms the only two packages that
+# bump are `quadraui-vim` and `quadraui-text` themselves (0.1.0 -> 0.1.2 and
+# 0.1.0 -> 0.1.1), both within quadraui's existing 0.20 line.
+quadraui-vim = "0.1.2"
+quadraui-text = "0.1.1"
 
 [dev-dependencies]
 # Self-dependency that activates `test-build-guard` (see that feature's

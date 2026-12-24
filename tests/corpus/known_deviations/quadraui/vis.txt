@@ -1,0 +1,6 @@
+# Labels in tests/corpus/vis.toml that Quadraui does not yet match.
+# All need a ':'-command run over the Visual range (see ex.txt).
+vis:Vj:normal
+vis:Vj=
+vis:vj: shows range then s
+vis:vjgq

@@ -41,11 +41,13 @@ it. Its labels are `nvim:<name>`.
 ## Running the corpus
 
 `tests/vim_corpus.rs` loads every `*.toml` here and runs each fixture
-through the `Builtin` driver (vimcode's own `Engine`, no `nvim` needed),
-comparing lines, selections and mode against `expect`. Cases `Builtin` does
-not yet match are listed per area in
-`known_deviations/builtin/<area>.txt`, one label per line (`#` comments).
-The gate is bidirectional: an unlisted failure is a regression, and a listed
+through two drivers, each no `nvim` needed: `Builtin` (vimcode's own
+`Engine`) and `Quadraui` (`quadraui_vim::VimEngine` driving that same
+`Engine` through `src/core/vim_bridge.rs` — see that module's doc comment),
+comparing lines, selections and mode against `expect`. Cases a driver does
+not yet match are listed per area in `known_deviations/<driver>/<area>.txt`
+(`builtin` or `quadraui`), one label per line (`#` comments). The gate is
+bidirectional, per driver: an unlisted failure is a regression, and a listed
 label that starts passing must be deleted from its file.
 
 ## Positions are 0-based char columns

@@ -1,0 +1,23 @@
+# Labels in tests/corpus/dot.toml that Quadraui does not yet match.
+# Several exercise motions/features quadraui_vim does not implement yet
+# (Insert-mode Ctrl-Left/Ctrl-Right word motions, :normal, @: register
+# replay) — the dot-repeat itself only ever replays what the underlying
+# keys already do.
+dot:"1p . . increments
+dot:& repeat sub
+dot:3ix Left y j .
+dot:@:
+dot:A X Home Y j .
+dot:A X Left Esc keeps insert
+dot:A X Left Y j .
+dot:A X Up Y jj .
+dot:Left then BS BS j .
+dot:cc j .
+dot:cw X Left Y .
+dot:g&
+dot:i X End Y j .
+dot:i<C-w> .
+dot:o .
+dot:o x Left y j .
+dot:ofoo<CR>bar .
+dot:two Lefts keep last segment

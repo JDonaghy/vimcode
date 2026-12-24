@@ -36,6 +36,13 @@ pub mod tool_acquire;
 pub mod tool_client;
 pub mod undofile;
 pub mod view;
+/// `quadraui_vim::VimEngine` ↔ `Engine` glue — see that module's own doc.
+/// Compiled under `test-support` for the same reason `tui_main::testing`/
+/// `gtk::testing` are: `tests/common/vim_driver.rs`'s `Quadraui` driver,
+/// which this exists for, links `vimcode_core` as an ordinary dependency,
+/// where plain `cfg(test)` is never true.
+#[cfg(any(test, feature = "test-support"))]
+pub mod vim_bridge;
 pub mod vim_regex;
 pub mod window;
 

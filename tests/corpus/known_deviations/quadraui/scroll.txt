@@ -1,0 +1,15 @@
+# Labels in tests/corpus/scroll.toml that Quadraui does not yet match.
+# quadraui_vim's scroll module implements Ctrl-D/U/F/B/E/Y and H/M/L/
+# zt/zz/zb (see its module doc) but not the horizontal-scroll motions
+# (zh/zl/zH/zL/zs/ze) or H/M/L as an operator-pending target (dH/dM/dL).
+scroll:dH
+scroll:dL
+scroll:dM
+scroll:so=5 30G H
+scroll:so=5 C-e
+scroll:zH scrolls a half screenwidth left
+scroll:zL scrolls a half screenwidth right
+scroll:ze scrolls so cursor is at the right edge
+scroll:zh scrolls view left and pulls the cursor into it
+scroll:zl scrolls view right and pulls the cursor into it
+scroll:zs scrolls so cursor is at the left edge

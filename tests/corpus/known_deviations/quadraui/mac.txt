@@ -1,0 +1,5 @@
+# Labels in tests/corpus/mac.toml that Quadraui does not yet match.
+# Both need a ':s'/Ctrl-A ex/host effect this first integration does
+# not interpret (see ex.txt).
+mac:macro with :s
+mac:macro with ctrl-a

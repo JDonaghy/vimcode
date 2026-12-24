@@ -1,0 +1,11 @@
+# Labels in tests/corpus/map.toml that Quadraui does not yet match.
+# quadraui_vim's grammar is fixed — it has no :map/:noremap-style
+# user-keymap hook a host can register custom bindings through, so a
+# fixture's own 'setup' (which only configures vimcode's own Engine,
+# never consulted by VimEngine's dispatch) has no effect here.
+map:inoremap_jk_to_escape
+map:leader_expands_in_lhs
+map:nmap_chases_recursively
+map:nnoremap_does_not_chase
+map:onoremap_extends_a_motion
+map:recursive_cycle_hits_depth_guard

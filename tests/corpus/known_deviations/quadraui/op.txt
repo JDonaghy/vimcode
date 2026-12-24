@@ -1,0 +1,43 @@
+# Labels in tests/corpus/op.toml that Quadraui does not yet match.
+# A mix of ':'-command-dependent cases (see ex.txt), 'gq' formatting
+# (textwidth-aware reflow isn't implemented), and a handful of other
+# operator/motion combinations quadraui_vim doesn't cover yet.
+op:!!tr
+op:!Gsort
+op:2O
+op:3o
+op:<< shiftround rounds down
+op:== single
+op:=G braces
+op:=ip flat
+op:>> existing tab noet
+op:>> noet ts4
+op:>> shiftround rounds up
+op:>>>> noet ts4
+op:A Tab noet
+op:Vgq
+op:[p
+op:]p
+op:cc noautoindent
+op:d'a
+op:d,
+op:d;
+op:d<C-v>j blockwise force
+op:dVj linewise force
+op:dVw linewise force
+op:d`a
+op:dv$
+op:dve exclusive force
+op:dvj charwise force
+op:gqip tw20
+op:gqj joins short
+op:gqq cursor
+op:gqq indented
+op:gqq tw20
+op:gwip cursor
+op:mb:2x counts cells not codepoints
+op:mb:rX replaces combining-mark cluster with one char
+op:mb:x deletes combining-mark cluster
+op:mb:x deletes decomposed hangul jamo cluster
+op:o noai
+op:y`a cursor

@@ -1,0 +1,10 @@
+# Labels in tests/corpus/num.toml that Quadraui does not yet match.
+# Visual-mode Ctrl-A/Ctrl-X (sequential and per-line increment) are not
+# yet implemented in quadraui_vim's addsub grammar.
+num:V 2g C-a
+num:V C-a
+num:V C-a cursor
+num:V C-a skips lines without numbers
+num:V C-x
+num:V g C-a
+num:V g C-x

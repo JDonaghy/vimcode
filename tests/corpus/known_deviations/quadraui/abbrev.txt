@@ -1,0 +1,10 @@
+# Labels in tests/corpus/abbrev.toml that Quadraui does not yet match.
+# :iabbrev/:cabbrev go through HostContext::abbrev_lookup, which this
+# first integration leaves None (see src/core/vim_bridge.rs).
+abbrev:2-char :ca prefix defines a cabbrev
+abbrev:2-char :ia prefix defines an iabbrev
+abbrev:cabbrev on the command line runs the expanded command
+abbrev:end-id expands on trigger char
+abbrev:expands on CR
+abbrev:expands on Esc with nothing typed after
+abbrev:full-id expands on trigger char
