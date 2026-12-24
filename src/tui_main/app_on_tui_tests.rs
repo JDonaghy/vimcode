@@ -15641,11 +15641,11 @@ mod tests {
         /// scrollbar at the pane's true right edge), the wrap width used to
         /// split a long line must agree with the column count quadraui's
         /// own paint actually gives the text. `render_viewport_cols` (the
-        /// value recorded as [`painted_wrap_cols`]) used to count the
-        /// scrollbar's own column as text width whenever the minimap strip
-        /// was off, one column too wide — so the last character of each
-        /// wrapped row landed exactly on the column the scrollbar paints
-        /// over and was never shown anywhere, on screen or on the next row.
+        /// value recorded as [`painted_wrap_cols`]) must exclude the
+        /// scrollbar's own column even when the minimap strip is off;
+        /// counting it would make the wrap one column too wide, landing the
+        /// last character of each wrapped row on the column the scrollbar
+        /// paints over, where it is never shown anywhere.
         ///
         /// Probes `vp` from a short filler buffer first (same two-step
         /// shape as [`linebreak_scroll_to_last_line_shows_it`]), then builds
