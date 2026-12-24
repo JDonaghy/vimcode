@@ -623,9 +623,28 @@ pub(crate) fn build_rendered_window(
     // `scrollbar_reserve` keeps the text column count from overestimating
     // into the strip's own columns, even though `rect` itself runs wider
     // than that now.
+    //
+    // `inline_scrollbar_w`: quadraui's own TUI paint (`EditorLayout::resolve`'s
+    // `has_v_scrollbar`) always claims one inline column at the pane's right
+    // edge whenever the buffer overflows the visible rows — independent of
+    // `minimap_w`/`scrollbar_reserve`, and whether or not a minimap strip is
+    // even present. When there *is* a strip, `minimap_w` (see this fn's
+    // caller) already folds that same column in, so nothing more is owed
+    // here. When there is no strip, nothing upstream reserves it, so the
+    // wrap width computed here would otherwise claim one column more than
+    // paint actually gives the text — the column the scrollbar paints over,
+    // silently eating the last character of every wrapped row. Gated on
+    // `total_lines > visible_lines` so a buffer that doesn't overflow (no
+    // scrollbar painted at all) keeps the full width.
+    let inline_scrollbar_w = if minimap_w <= 0.0 && total_lines > visible_lines {
+        scroll_gutter_width(scrollbar_reserve, char_width) - scrollbar_reserve
+    } else {
+        0.0
+    };
     let render_viewport_cols = if char_width > 0.0 {
-        let total_chars =
-            ((rect.width - scrollbar_reserve - minimap_w) / char_width).floor() as usize;
+        let total_chars = ((rect.width - scrollbar_reserve - minimap_w - inline_scrollbar_w)
+            / char_width)
+            .floor() as usize;
         total_chars.saturating_sub(gutter_char_width).max(1)
     } else {
         view.viewport_cols.max(1)
