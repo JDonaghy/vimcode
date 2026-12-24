@@ -477,6 +477,204 @@ pub fn nvim_key_tokens(keys: &str) -> Vec<String> {
         .collect()
 }
 
+// ── Quadraui: run a fixture through quadraui_vim::VimEngine ─────────────
+
+/// Maps a [`KeyUnit`] (already in vimcode's own key-notation vocabulary)
+/// onto a `quadraui_text::Key` + `Modifiers` pair. Lives beside [`KeyUnit`]
+/// rather than in `src/core/vim_bridge.rs`: this is key-*notation*
+/// translation (the same job [`parse_keys`] does for the engine side), not
+/// engine glue, and every other driver in this file does its own key
+/// translation right here too ([`send_keys`] for [`Builtin`], the oracle's
+/// own `nvim_key_tokens` above).
+///
+/// `<C-[>` maps straight to `Escape`: that's a terminal-layer convention
+/// (Ctrl clears the top three bits of an ASCII letter; `[` is `0x5B`, Esc is
+/// `0x1B`), not a `quadraui_vim` grammar rule, so it belongs in this
+/// notation layer the same way `parse_keys` already folds `<Esc>` itself
+/// into one token.
+fn quadraui_key(unit: KeyUnit) -> (quadraui_text::Key, quadraui_text::Modifiers) {
+    use quadraui_text::{Key, Modifiers, NamedKey};
+
+    fn named(name: &str) -> Option<NamedKey> {
+        Some(match name {
+            "Escape" => NamedKey::Escape,
+            "Return" => NamedKey::Enter,
+            "BackSpace" => NamedKey::Backspace,
+            "Tab" => NamedKey::Tab,
+            "Delete" => NamedKey::Delete,
+            "Up" => NamedKey::Up,
+            "Down" => NamedKey::Down,
+            "Left" => NamedKey::Left,
+            "Right" => NamedKey::Right,
+            "Home" => NamedKey::Home,
+            "End" => NamedKey::End,
+            _ => return None,
+        })
+    }
+
+    match unit {
+        KeyUnit::Char(c) => (Key::Char(c), Modifiers::default()),
+        KeyUnit::Special(name) => match named(&name) {
+            Some(key) => (Key::Named(key), Modifiers::default()),
+            // Not one of this corpus's named keys — pass the first
+            // character through literally rather than panicking, so an
+            // unanticipated fixture still runs (and, if it matters,
+            // mismatches loudly instead of aborting the whole suite).
+            None => (
+                Key::Char(name.chars().next().unwrap_or(' ')),
+                Modifiers::default(),
+            ),
+        },
+        KeyUnit::Ctrl('[') => (Key::Named(NamedKey::Escape), Modifiers::default()),
+        KeyUnit::Ctrl(c) => (
+            Key::Char(c),
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        ),
+        KeyUnit::ModifiedSpecial { name, ctrl } => {
+            let (shift, base) = match name.strip_prefix("Shift_") {
+                Some(base) => (true, base),
+                None => (false, name.as_str()),
+            };
+            let key = named(base).unwrap_or(NamedKey::Left);
+            (
+                Key::Named(key),
+                Modifiers {
+                    ctrl,
+                    shift,
+                    ..Modifiers::default()
+                },
+            )
+        }
+    }
+}
+
+/// Map `quadraui_vim::Mode` onto this format's own mode names ([`mode_name`]'s
+/// spellings). `quadraui_vim` has no Command-line/Search mode of its own —
+/// `:`/`/`/`?` are collected a key at a time without ever leaving
+/// `Mode::Normal` (see that crate's module doc) — so a fixture that expects
+/// `"command"`/`"search"` mid-entry can only ever mismatch against this
+/// driver; that is a real, listed deviation, not a bug in this mapping.
+fn quadraui_mode_name(mode: quadraui_vim::Mode) -> &'static str {
+    match mode {
+        quadraui_vim::Mode::Normal => "normal",
+        quadraui_vim::Mode::Insert => "insert",
+        quadraui_vim::Mode::Replace => "replace",
+        quadraui_vim::Mode::Visual(quadraui_vim::VisualKind::Char) => "visual",
+        quadraui_vim::Mode::Visual(quadraui_vim::VisualKind::Line) => "visual_line",
+        quadraui_vim::Mode::Visual(quadraui_vim::VisualKind::Block) => "visual_block",
+        // `VisualKind` is `#[non_exhaustive]` — a future kind falls back to
+        // plain `"visual"`.
+        quadraui_vim::Mode::Visual(_) => "visual",
+        // `Mode` itself is also `#[non_exhaustive]` — a future mode falls
+        // back to `"normal"` rather than failing to compile.
+        _ => "normal",
+    }
+}
+
+/// Runs a [`Fixture`] through `quadraui_vim::VimEngine`, driving vimcode's
+/// own [`Engine`] via `src/core/vim_bridge.rs` — the measurement
+/// `tests/vim_corpus.rs` reports side by side with [`Builtin`] to show how
+/// much of the corpus the shared engine already matches.
+pub struct Quadraui {
+    engine: Engine,
+    vim: quadraui_vim::VimEngine,
+    ctx: quadraui_vim::HostContext,
+    /// Whether an undo group opened by a previous keystroke (an Insert/
+    /// Replace session, a `.`/macro replay still in progress) is still
+    /// open — see `vim_bridge::feed_key`'s own doc comment.
+    session_open: bool,
+}
+
+impl VimDriver for Quadraui {
+    fn from_fixture(fixture: &Fixture) -> Self {
+        let text = fixture.lines.join("\n");
+        let mut engine = engine_with(&text);
+        if !fixture.setup.trim().is_empty() {
+            if let Err(why) = apply_setup(&mut engine.settings, &fixture.setup) {
+                panic!("fixture {:?}: bad `setup` — {why}", fixture.label);
+            }
+            engine.rebuild_user_keymaps();
+        }
+        // Mirror [`Builtin::from_fixture`]'s own window/fold setup exactly,
+        // so a screen-relative key (`H`/`M`/`L`, `<C-d>`, `zt`, …) means the
+        // same thing on both drivers.
+        engine.set_viewport_lines(UI_HEIGHT as usize - 2);
+        engine.set_viewport_cols(UI_WIDTH as usize);
+        if matches!(engine.settings.foldmethod.as_str(), "indent" | "marker") {
+            engine.apply_foldlevel(engine.settings.foldlevel);
+        }
+        apply_selection(&mut engine, &fixture.selections);
+        engine.ensure_cursor_visible();
+
+        let ctx = vimcode_core::core::vim_bridge::host_context(&engine);
+        // Read the selection/mode straight back off `engine` rather than
+        // re-deriving it from `fixture.selections` a second time, so this
+        // driver's starting `VimEngine` state can never drift from what
+        // `apply_selection` actually wrote (e.g. its own Visual-mode rule).
+        let sel = read_selection(&engine)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| Selection::cursor(Pos::default()));
+        let q_pos = |p: Pos| quadraui_text::Pos::new(p.line, p.col);
+        let selections = quadraui_text::Selections::single(quadraui_text::Selection::new(
+            q_pos(sel.anchor),
+            q_pos(sel.head),
+        ));
+        let mode = if sel.anchor == sel.head {
+            quadraui_vim::Mode::Normal
+        } else {
+            quadraui_vim::Mode::Visual(quadraui_vim::VisualKind::Char)
+        };
+        let vim = quadraui_vim::VimEngine::from_state(mode, selections);
+        Self {
+            engine,
+            vim,
+            ctx,
+            session_open: false,
+        }
+    }
+
+    fn feed_keys(&mut self, keys: &str) {
+        for unit in parse_keys(keys) {
+            let (key, mods) = quadraui_key(unit);
+            vimcode_core::core::vim_bridge::feed_key(
+                &mut self.engine,
+                &mut self.vim,
+                &self.ctx,
+                &mut self.session_open,
+                key,
+                mods,
+            );
+        }
+    }
+
+    fn lines(&self) -> Vec<String> {
+        buffer_lines(&self.engine)
+    }
+
+    fn selections(&self) -> Vec<Selection> {
+        self.vim
+            .selections()
+            .iter()
+            .map(|s| Selection {
+                anchor: Pos::new(s.anchor.line, s.anchor.col),
+                head: Pos::new(s.head.line, s.head.col),
+            })
+            .collect()
+    }
+
+    fn mode(&self) -> String {
+        quadraui_mode_name(self.vim.mode()).to_string()
+    }
+
+    fn regs(&self) -> HashMap<char, (String, RegType)> {
+        self.engine.registers.clone()
+    }
+}
+
 // ── Byte↔char conversion at the nvim edge ────────────────────────────────
 //
 // Neovim's own APIs (`nvim_win_get_cursor`/`nvim_win_set_cursor`, `getpos`,
@@ -1747,6 +1945,92 @@ mod tests {
         for (name, expected) in fixture.expect.regs.as_ref().unwrap() {
             assert_eq!(regs.get(name), Some(expected));
         }
+    }
+
+    /// The [`Quadraui`] twin of [`builtin_output_matches_fixture_expect`] —
+    /// `quadraui_vim::VimEngine`, driving this crate's own `Engine` through
+    /// `src/core/vim_bridge.rs`, runs the exact same simple `dw` fixture and
+    /// reads back the same lines/selection/mode/register shape.
+    #[test]
+    fn quadraui_output_matches_fixture_expect() {
+        let fixture = Fixture {
+            label: "self-test:quadraui-expect".to_string(),
+            lines: vec!["one two".to_string()],
+            selections: vec![Selection::cursor(Pos::new(0, 0))],
+            keys: "dw".to_string(),
+            setup: String::new(),
+            expect: Expect {
+                lines: vec!["two".to_string()],
+                selections: vec![Selection::cursor(Pos::new(0, 0))],
+                mode: "normal".to_string(),
+                regs: Some(HashMap::from([(
+                    '"',
+                    ("one ".to_string(), RegType::Charwise),
+                )])),
+                effects: None,
+            },
+        };
+
+        let driver = Quadraui::run(&fixture);
+
+        assert_eq!(driver.lines(), fixture.expect.lines);
+        assert_eq!(driver.selections(), fixture.expect.selections);
+        assert_eq!(driver.mode(), fixture.expect.mode);
+        let regs = driver.regs();
+        for (name, expected) in fixture.expect.regs.as_ref().unwrap() {
+            assert_eq!(regs.get(name), Some(expected));
+        }
+    }
+
+    /// [`Quadraui::from_fixture`] starts char-wise Visual mode when the
+    /// fixture's `head` is distinct from its `anchor`, the same rule
+    /// [`Builtin`]'s own `apply_selection` uses — and a multi-byte line
+    /// doesn't misplace the anchor/head here either (see
+    /// [`builtin_round_trips_multibyte_line_and_visual_selection`] for why
+    /// that specifically needs checking).
+    #[test]
+    fn quadraui_round_trips_multibyte_line_and_visual_selection() {
+        let fixture = Fixture {
+            label: "self-test:quadraui-multibyte-visual".to_string(),
+            lines: vec!["café 日本語 end".to_string()],
+            selections: vec![Selection::cursor(Pos::new(0, 3))],
+            keys: "v3l".to_string(),
+            setup: String::new(),
+            expect: Expect::default(),
+        };
+
+        let driver = Quadraui::run(&fixture);
+
+        assert_eq!(driver.lines(), vec!["café 日本語 end".to_string()]);
+        assert_eq!(driver.mode(), "visual");
+
+        let selections = driver.selections();
+        assert_eq!(selections.len(), 1);
+        let sel = selections[0];
+        assert!(!sel.is_cursor(), "expected an open Visual selection");
+        assert_eq!(sel.anchor, Pos::new(0, 3));
+        assert_eq!(sel.head, Pos::new(0, 6));
+    }
+
+    /// An insert session spanning several keys (`i`, typed text, `<Esc>`)
+    /// undoes as a single step through [`Quadraui`] too — the driver-level
+    /// twin of `src/core/vim_bridge.rs`'s own
+    /// `feed_key_types_a_character_in_insert_mode_as_one_undo_group` unit
+    /// test, run through the actual [`VimDriver`] surface this issue adds.
+    #[test]
+    fn quadraui_insert_session_undoes_as_one_step() {
+        let fixture = Fixture {
+            label: "self-test:quadraui-insert-undo".to_string(),
+            lines: vec!["ab".to_string()],
+            selections: vec![Selection::cursor(Pos::new(0, 0))],
+            keys: "ihi<Esc>u".to_string(),
+            setup: String::new(),
+            expect: Expect::default(),
+        };
+
+        let driver = Quadraui::run(&fixture);
+
+        assert_eq!(driver.lines(), vec!["ab".to_string()]);
     }
 
     /// [`char_col_to_byte`]/[`byte_col_to_char`] round-trip every char

@@ -1,0 +1,4 @@
+# Labels in tests/corpus/vb.toml that Quadraui does not yet match.
+# Visual-block Ctrl-A ('g Ctrl-A' sequential increment down a block)
+# is not yet implemented in quadraui_vim's addsub grammar.
+vb:g C-a

@@ -1,0 +1,12 @@
+# Labels in tests/corpus/search.toml that Quadraui does not yet match.
+search:* then :s//
+search:* with ic scs
+search:/ then :s//
+search:cgn .
+search:dgn
+search:gN
+search:gd
+search:gn selects
+search:gn wraps when wrapscan on
+search:ic
+search:scs lower

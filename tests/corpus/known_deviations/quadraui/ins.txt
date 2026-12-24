@@ -1,0 +1,34 @@
+# Labels in tests/corpus/ins.toml that Quadraui does not yet match.
+# Mostly Insert-mode features quadraui_vim doesn't implement yet
+# (completion Ctrl-n/Ctrl-p/Ctrl-x variants, Ctrl-Left/Ctrl-Right word
+# motions, softtabstop) or that need a ':'-command (see ex.txt).
+ins:A with count and CR
+ins:BS join with autoindent
+ins:BS mid indent
+ins:BS over indent (nvim smarttab)
+ins:BS over softtabstop removes a whole soft-tab
+ins:C-Left in macro
+ins:C-Left then dot
+ins:C-Left word back
+ins:C-Left wraps line
+ins:C-Right last word
+ins:C-Right word fwd
+ins:C-e
+ins:C-n completion
+ins:C-o :s
+ins:C-p completion
+ins:C-r register linewise mid line
+ins:C-r with tab in register
+ins:C-t noet
+ins:C-x C-f filename completion
+ins:C-x C-l line completion
+ins:C-y
+ins:CR CR keeps prev line empty
+ins:S-Left word back
+ins:S-Right word fwd
+ins:Tab at start (nosmarttab)
+ins:Tab mid line ts8
+ins:Tab uses softtabstop not tabstop
+ins:typing prefix then CR no completion
+ins:typing prefix then Esc
+ins:typing prefix then Tab

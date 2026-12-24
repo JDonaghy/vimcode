@@ -1,0 +1,16 @@
+# Labels in tests/corpus/reg.toml that Quadraui does not yet match.
+# Most are Ctrl-R{reg} in Insert mode: HostContext::register_lookup is
+# a bare 'fn(char) -> Option<String>' with no captured state, so this
+# bridge cannot serve it from live engine registers (see this issue's
+# final report). The rest need a ':'-command (see ex.txt).
+reg:"/ last search
+reg:": last cmd
+reg:"= expr
+reg:"a in :normal
+reg:"ayy "ap count in visual
+reg:C-r = in insert
+reg:i C-r "
+reg:i C-r 0
+reg:i C-r a
+reg:i C-r a linewise
+reg:p from "1 then u then "2p

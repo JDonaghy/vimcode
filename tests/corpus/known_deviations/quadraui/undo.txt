@@ -1,0 +1,17 @@
+# Labels in tests/corpus/undo.toml that Quadraui does not yet match.
+# Vim's 'U' (restore the current line) and branch navigation (g-/g+
+# across an abandoned branch) differ from what quadraui_vim's plain
+# Undo/Redo effect counts produce through this bridge's one-group-per-
+# key-or-session mapping (see src/core/vim_bridge.rs's module doc).
+undo:2u after insert ×3
+undo:A xyz u cursor
+undo:C-g u splits
+undo:U
+undo:UU
+undo:arrow breaks undo
+undo:g+ crosses a branch abandoned by u then edit
+undo:g- crosses a branch abandoned by u then edit
+undo:u after :%s cursor
+undo:u after J
+undo:u after o cursor
+undo:u after p

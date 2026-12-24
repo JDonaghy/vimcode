@@ -1,0 +1,30 @@
+# Labels in tests/corpus/word.toml that Quadraui does not yet match.
+# quadraui_vim's motion module doesn't yet implement the bracket/
+# method/comment/preprocessor paragraph motions ([[, ]], [(, ]), ][, [],
+# ]m, [m, ]M, ]*, [*, ]/, [/, ]#, [#), the screen-line motions (g0, g^,
+# g$, g<End>, gm, gM, go), or 'virtualedit' (see this issue's final
+# report).
+word:[# backward to matching #if/#else
+word:[(
+word:[* comment start
+word:[/ comment start
+word:[[
+word:[]
+word:[m previous method start
+word:]# forward to matching #else/#endif
+word:])
+word:]* comment end
+word:]/ comment end
+word:]M next method end
+word:][
+word:]]
+word:]m next method start
+word:g$ end of screen line
+word:g0
+word:g<End> end of screen line
+word:g<Home> start of screen line
+word:gM
+word:g^ first non-blank of screen line
+word:gm
+word:go
+word:virtualedit=all lets l pass $

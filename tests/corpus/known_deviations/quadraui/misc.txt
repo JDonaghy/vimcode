@@ -1,0 +1,23 @@
+# Labels in tests/corpus/misc.toml that Quadraui does not yet match.
+# A mix of ':'-command-dependent cases (see ex.txt) and motions/
+# operators quadraui_vim doesn't implement yet.
+misc:& after &&
+misc:. after :g normal
+misc:. after :normal
+misc:3:s
+misc:3J then u
+misc:: with count
+misc:C then .
+misc:C-c in insert
+misc:C-l noop
+misc:R at eol then BS
+misc:cc on last line indent
+misc:count then : then range
+misc:dot after @: 
+misc:g& after range
+misc:gR spans a tab's full width
+misc:gp charwise multi
+misc:gqgq
+misc:gv after p
+misc:gwgw
+misc:r Tab

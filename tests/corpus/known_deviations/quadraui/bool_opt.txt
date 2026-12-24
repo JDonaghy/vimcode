@@ -1,0 +1,11 @@
+# Labels in tests/corpus/bool_opt.toml that Quadraui does not yet match.
+# magic/nomagic/cindent/smartindent all need a :s or :set ex-command run
+# through Effect::HostCommand, which this first integration does not
+# interpret (see ex.txt).
+bool_opt:cindent alone (no autoindent) indents after '{'
+bool_opt:cindent alone moves a typed '#' to column 0
+bool_opt:cindent alone outdents a lone closing brace
+bool_opt:magic :s treats '.' as any-char wildcard
+bool_opt:nomagic :s still substitutes an escaped \.
+bool_opt:nomagic search treats '.' as a literal dot
+bool_opt:smartindent alone (no autoindent) indents after '{'

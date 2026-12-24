@@ -1,5 +1,7 @@
-//! Replays the engine-neutral Vim corpus (`tests/corpus/*.toml`) against
-//! vimcode's own `Engine`, via the `Builtin` driver — no `nvim` needed.
+//! Replays the engine-neutral Vim corpus (`tests/corpus/*.toml`) against two
+//! drivers — vimcode's own `Engine` (`Builtin`), and `quadraui_vim::VimEngine`
+//! driving that same `Engine` through `src/core/vim_bridge.rs` (`Quadraui`)
+//! — no `nvim` needed for either.
 //!
 //! The fixtures are Neovim's recorded end states, exported from
 //! `tests/nvim_conformance.rs`'s `CATEGORIES` by its `export_vim_corpus`
@@ -9,8 +11,8 @@
 //!
 //! ## Known deviations — per driver, per area
 //!
-//! Cases `Builtin` does not yet match are listed one label per line in
-//! `tests/corpus/known_deviations/builtin/<area>.txt` (`#` starts a comment;
+//! Cases a driver does not yet match are listed one label per line in
+//! `tests/corpus/known_deviations/<driver>/<area>.txt` (`#` starts a comment;
 //! a missing file is an empty list). One file per area keeps parallel fixes
 //! in different areas from editing the same list. The gate is
 //! **bidirectional**, like `nvim_conformance`'s `KNOWN_DEVIATIONS`:
@@ -22,18 +24,15 @@
 //!
 //! `VIM_CORPUS_FILTER=<label-substring>` restricts the run (and skips the
 //! stale check); `VIM_CORPUS_VERBOSE=1` prints every failure, listed or not.
+//! Both apply to every driver's `#[test]` — there is no per-driver filter.
 
 mod common;
 
-use common::vim_driver::{Builtin, Expect, Fixture, Pos, Selection, VimDriver};
+use common::vim_driver::{Builtin, Expect, Fixture, Pos, Quadraui, Selection, VimDriver};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use vimcode_core::RegType;
-
-/// The driver whose deviation lists live under
-/// `tests/corpus/known_deviations/<DRIVER>/`.
-const DRIVER: &str = "builtin";
 
 // ── TOML loading ──────────────────────────────────────────────────────────
 
@@ -190,13 +189,14 @@ fn parse_deviations(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn deviations_dir() -> PathBuf {
-    corpus_dir().join("known_deviations").join(DRIVER)
+fn deviations_dir(driver_name: &str) -> PathBuf {
+    corpus_dir().join("known_deviations").join(driver_name)
 }
 
-/// `area`'s deviation list for [`DRIVER`]; a missing file is an empty list.
-fn load_deviations(area: &str) -> Vec<String> {
-    let path = deviations_dir().join(format!("{area}.txt"));
+/// `area`'s deviation list for `driver_name`; a missing file is an empty
+/// list.
+fn load_deviations(driver_name: &str, area: &str) -> Vec<String> {
+    let path = deviations_dir(driver_name).join(format!("{area}.txt"));
     match std::fs::read_to_string(&path) {
         Ok(text) => parse_deviations(&text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
@@ -330,8 +330,12 @@ fn classify(
 
 // ── Tests ─────────────────────────────────────────────────────────────────
 
-#[test]
-fn vim_corpus_builtin() {
+/// Runs the whole corpus through `D`, enforcing `driver_name`'s bidirectional
+/// known-deviations gate (`tests/corpus/known_deviations/<driver_name>/`).
+/// Shared by [`vim_corpus_builtin`] and [`vim_corpus_quadraui`] so the two
+/// drivers can never drift on how a fixture is loaded, compared, or
+/// reported — only on `driver_name` and which deviation list applies.
+fn run_vim_corpus<D: VimDriver>(driver_name: &str) {
     let corpus = load_corpus();
     assert!(
         !corpus.is_empty(),
@@ -343,7 +347,7 @@ fn vim_corpus_builtin() {
     // Every deviation file must belong to an area that has a corpus file —
     // otherwise its entries are silently never checked.
     let areas: HashSet<&str> = corpus.iter().map(|(a, _)| a.as_str()).collect();
-    if let Ok(entries) = std::fs::read_dir(deviations_dir()) {
+    if let Ok(entries) = std::fs::read_dir(deviations_dir(driver_name)) {
         for entry in entries {
             let path = entry.expect("read deviation dir entry").path();
             let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
@@ -366,34 +370,41 @@ fn vim_corpus_builtin() {
                 f.label
             );
         }
-        let known = load_deviations(area);
+        let known = load_deviations(driver_name, area);
         let mut outcomes: Vec<(&str, bool)> = Vec::new();
         let mut detail: HashMap<&str, String> = HashMap::new();
         for f in fixtures {
             if filter.as_deref().is_some_and(|s| !f.label.contains(s)) {
                 continue;
             }
-            let driver = Builtin::run(f);
+            let driver = D::run(f);
             let result = compare(f, &driver);
             total += 1;
+            // `load_deviations`/`parse_deviations` trims surrounding
+            // whitespace off every list entry (so a human can indent one for
+            // readability) — matched against `f.label.trim()` here, not the
+            // raw label, so a label whose *own* text happens to carry
+            // incidental leading/trailing whitespace (e.g. `misc.toml`'s
+            // `"misc:dot after @: "`) can still be listed.
+            let label = f.label.trim();
             match result {
                 None => {
                     passed += 1;
-                    outcomes.push((f.label.as_str(), true));
+                    outcomes.push((label, true));
                 }
                 Some(why) => {
                     if verbose {
                         eprintln!("{area}: {why}");
                     }
-                    outcomes.push((f.label.as_str(), false));
-                    detail.insert(f.label.as_str(), why);
+                    outcomes.push((label, false));
+                    detail.insert(label, why);
                 }
             }
         }
         listed += known.len();
-        let all: HashSet<&str> = fixtures.iter().map(|f| f.label.as_str()).collect();
+        let all: HashSet<&str> = fixtures.iter().map(|f| f.label.trim()).collect();
         let verdict = classify(&outcomes, &known, filter.is_none().then_some(&all));
-        let file = format!("tests/corpus/known_deviations/{DRIVER}/{area}.txt");
+        let file = format!("tests/corpus/known_deviations/{driver_name}/{area}.txt");
         for label in &verdict.regressions {
             problems.push(format!(
                 "REGRESSION ({area}): {}\n  (or, if intentional, add the label to {file})",
@@ -412,10 +423,25 @@ fn vim_corpus_builtin() {
         }
     }
     eprintln!(
-        "vim corpus ({DRIVER}): {passed}/{total} match, {} failing, {listed} listed deviations",
+        "vim corpus ({driver_name}): {passed}/{total} match, {} failing, {listed} listed deviations",
         total - passed
     );
     assert!(problems.is_empty(), "\n\n{}\n", problems.join("\n\n"));
+}
+
+#[test]
+fn vim_corpus_builtin() {
+    run_vim_corpus::<Builtin>("builtin");
+}
+
+/// Measures how much of the corpus `quadraui_vim::VimEngine` already matches
+/// when driving vimcode's own `Engine` through `src/core/vim_bridge.rs` —
+/// see that module's doc comment. Run both this and [`vim_corpus_builtin`]
+/// with `VIM_CORPUS_VERBOSE=1 cargo test --test vim_corpus -- --nocapture`
+/// to see both drivers' pass counts side by side.
+#[test]
+fn vim_corpus_quadraui() {
+    run_vim_corpus::<Quadraui>("quadraui");
 }
 
 #[test]
