@@ -166,7 +166,8 @@ pub trait VimDriver {
 
 An engine-neutral way to build a driver from a `Fixture`, feed it keys, and
 read back the state `expect` asserts on. `Builtin` runs the fixture through
-vimcode's own `Engine`; `Nvim` runs it through a real `nvim --embed` (what
-the exporter uses to record `expect`). Both drivers present the same
-80-column, 22-line window, so screen-relative keys mean the same thing on
-either.
+vimcode's own `Engine`; `Quadraui` runs it through `quadraui_vim::VimEngine`
+driving that same `Engine` (`src/core/vim_bridge.rs`); `Nvim` runs it
+through a real `nvim --embed` (what the exporter uses to record `expect`).
+All three drivers present the same 80-column, 22-line window, so
+screen-relative keys mean the same thing on any of them.
