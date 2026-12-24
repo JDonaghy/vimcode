@@ -15635,6 +15635,91 @@ mod tests {
                  line into view; screen:\n{screen}"
             );
         }
+
+        /// With `'wrap'` on, `'minimap'` off, and a buffer tall enough to
+        /// overflow the window (so quadraui paints its inline vertical
+        /// scrollbar at the pane's true right edge), the wrap width used to
+        /// split a long line must agree with the column count quadraui's
+        /// own paint actually gives the text. `render_viewport_cols` (the
+        /// value recorded as [`painted_wrap_cols`]) used to count the
+        /// scrollbar's own column as text width whenever the minimap strip
+        /// was off, one column too wide — so the last character of each
+        /// wrapped row landed exactly on the column the scrollbar paints
+        /// over and was never shown anywhere, on screen or on the next row.
+        ///
+        /// Probes `vp` from a short filler buffer first (same two-step
+        /// shape as [`linebreak_scroll_to_last_line_shows_it`]), then builds
+        /// a marker line of `3 * vp` `'Z'`s — exactly three full wrapped
+        /// rows, no short remainder row to complicate the check — and
+        /// confirms column `vp - 1` of the text area, on every wrapped row
+        /// but the last, still paints `'Z'` rather than the scrollbar's
+        /// `'█'`/`'░'` glyph.
+        ///
+        /// RED verified against unfixed `develop`: reverting
+        /// `window_builder.rs`'s `inline_scrollbar_w` subtraction makes this
+        /// fail — column `vp - 1` reads a scrollbar glyph instead of `'Z'`.
+        #[test]
+        fn wrap_without_minimap_paints_up_to_the_scrollbar_column_not_past_it() {
+            let _settings_guard = crate::core::settings::TestSettingsPathGuard::install(
+                std::env::temp_dir().join(format!(
+                    "vimcode_test_2318_no_settings_{}_{:?}.json",
+                    std::process::id(),
+                    std::thread::current().id()
+                )),
+            );
+            let mut engine = plain_engine();
+            engine.settings.minimap = false;
+            engine.settings.wrap = true;
+            // Enough filler lines to overflow the window vertically, so
+            // quadraui paints an inline vertical scrollbar at all.
+            let mut probe_text = String::new();
+            for _ in 0..60 {
+                probe_text.push_str("x\n");
+            }
+            engine.buffer_mut().insert(0, &probe_text);
+            let mut h = harness_no_sidebar(engine);
+            h.driver.render();
+            h.driver.tick();
+            let vp = painted_wrap_cols(&h);
+
+            // Three full wrapped rows of 'Z' (no spaces, so word-wrap falls
+            // back to a hard character wrap at exactly `vp` per row), then
+            // the same filler lines to keep the window overflowing.
+            let marker_len = vp * 3;
+            let text = format!("{}\n{}", "Z".repeat(marker_len), "x\n".repeat(60));
+            let cur_len = h.engine.borrow().buffer().len_chars();
+            h.engine.borrow_mut().buffer_mut().delete_range(0, cur_len);
+            h.engine.borrow_mut().buffer_mut().insert(0, &text);
+            h.driver.render();
+
+            let screen = h.driver.screen();
+            let rows: Vec<&str> = screen.lines().collect();
+            let marker_rows: Vec<&&str> = rows.iter().filter(|r| r.contains('Z')).collect();
+            assert!(
+                marker_rows.len() >= 2,
+                "fixture must wrap the marker line across at least two \
+                 rows; screen:\n{screen}"
+            );
+
+            // Skip the last marker row: with word-boundary wrapping a
+            // trailing row isn't guaranteed to be a full `vp` columns wide,
+            // so column `vp - 1` there isn't a meaningful check.
+            for row in &marker_rows[..marker_rows.len() - 1] {
+                let row_chars: Vec<char> = row.chars().collect();
+                let text_start = row_chars
+                    .iter()
+                    .position(|&c| c == 'Z')
+                    .expect("row filtered for containing 'Z' must have one");
+                let last_text_col = text_start + vp - 1;
+                assert_eq!(
+                    row_chars.get(last_text_col).copied(),
+                    Some('Z'),
+                    "the wrapped row's last text column (vp={vp}) must \
+                     still paint the marker character, not be overdrawn by \
+                     the scrollbar column; row: {row:?}, screen:\n{screen}"
+                );
+            }
+        }
     }
 
     // ─────────────────────────────────────────────────────────────────────────
