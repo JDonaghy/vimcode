@@ -1,0 +1,11 @@
+# Labels in tests/corpus/bool_opt.toml whose keys make the built-in engine and
+# quadraui_vim differ under vim_engine = "shadow" (tests/vim_differential.rs).
+# Shadow mode compares the state after *every* key, including registers the
+# corpus `expect` does not assert, so it lists more than quadraui/ does.
+
+# Also listed in quadraui/bool_opt.txt: shared-engine gaps already tracked
+# against Neovim there.
+bool_opt:nomagic search treats '.' as a literal dot
+bool_opt:cindent alone (no autoindent) indents after '{'
+bool_opt:cindent alone outdents a lone closing brace
+bool_opt:cindent alone moves a typed '#' to column 0

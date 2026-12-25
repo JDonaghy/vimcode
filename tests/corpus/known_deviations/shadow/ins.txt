@@ -1,0 +1,45 @@
+# Labels in tests/corpus/ins.toml whose keys make the built-in engine and
+# quadraui_vim differ under vim_engine = "shadow" (tests/vim_differential.rs).
+# Shadow mode compares the state after *every* key, including registers the
+# corpus `expect` does not assert, so it lists more than quadraui/ does.
+
+# Also listed in quadraui/ins.txt: shared-engine gaps already tracked
+# against Neovim there.
+ins:BS over indent (nvim smarttab)
+ins:BS mid indent
+ins:Tab uses softtabstop not tabstop
+ins:BS over softtabstop removes a whole soft-tab
+ins:C-o :s
+ins:C-e
+ins:C-y
+ins:C-Left word back
+ins:C-Right word fwd
+ins:C-Right last word
+ins:S-Left word back
+ins:S-Right word fwd
+ins:C-Left wraps line
+ins:C-Left then dot
+ins:C-Left in macro
+ins:A with count and CR
+ins:C-r register linewise mid line
+ins:C-r with tab in register
+ins:C-x C-l line completion
+ins:C-x C-f filename completion
+ins:BS join with autoindent
+
+# Shadow-only: an intermediate state or an unasserted register differs
+# (e.g. the built-in engine leaves "0 unset after a text-object yank, "1
+# unset after a multi-line delete, or a register charwise where Neovim
+# makes it linewise), or the key needs a host hook the shared engine
+# has no equivalent of yet (folds, `<C-o>` mode reporting, macro replay).
+ins:Tab at start (smarttab)
+ins:0 C-d twice
+ins:C-o dw
+ins:C-o $ then type
+ins:A C-o h
+ins:C-o with count
+ins:C-o p
+ins:C-a reinsert
+ins:CR then Esc removes autoindent
+ins:Down Down col memory
+ins:3ix Left y

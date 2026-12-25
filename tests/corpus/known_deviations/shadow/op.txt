@@ -1,0 +1,54 @@
+# Labels in tests/corpus/op.toml whose keys make the built-in engine and
+# quadraui_vim differ under vim_engine = "shadow" (tests/vim_differential.rs).
+# Shadow mode compares the state after *every* key, including registers the
+# corpus `expect` does not assert, so it lists more than quadraui/ does.
+
+# Also listed in quadraui/op.txt: shared-engine gaps already tracked
+# against Neovim there.
+op:cc noautoindent
+op:d;
+op:d,
+op:d'a
+op:d`a
+op:y`a cursor
+op:]p
+op:[p
+op:gqq tw20
+op:gqip tw20
+op:gqj joins short
+op:gwip cursor
+op:gqq cursor
+op:gqq indented
+op:Vgq
+op:!Gsort
+op:!!tr
+op:2O
+op:o noai
+op:dvj charwise force
+op:dVw linewise force
+op:dVj linewise force
+op:dve exclusive force
+op:dv$
+op:d<C-v>j blockwise force
+op:mb:x deletes combining-mark cluster
+op:mb:rX replaces combining-mark cluster with one char
+op:mb:x deletes decomposed hangul jamo cluster
+op:mb:2x counts cells not codepoints
+
+# Shadow-only: an intermediate state or an unasserted register differs
+# (e.g. the built-in engine leaves "0 unset after a text-object yank, "1
+# unset after a multi-line delete, or a register charwise where Neovim
+# makes it linewise), or the key needs a host hook the shared engine
+# has no equivalent of yet (folds, `<C-o>` mode reporting, macro replay).
+op:dw on empty line
+op:2C
+op:cc on blank
+op:yiw cursor
+op:3D
+op:g~iw
+op:gUap
+op:gUiw then w .
+op:>ip
+op:o x CR esc no trailing ws
+op:3iab
+op:2i with CR

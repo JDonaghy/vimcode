@@ -2771,7 +2771,7 @@ q  Escape           Close popup
 
 /// Encode a keypress into the canonical string used for keymap matching.
 /// Must produce the same format as `parse_key_sequence` output.
-fn encode_keypress(key_name: &str, unicode: Option<char>, ctrl: bool) -> String {
+pub(crate) fn encode_keypress(key_name: &str, unicode: Option<char>, ctrl: bool) -> String {
     if ctrl {
         // Ctrl combinations: <C-x>
         let base = if let Some(ch) = unicode {
@@ -3820,6 +3820,9 @@ pub struct Engine {
     /// Returns Err(error_message) on failure.
     #[allow(clippy::type_complexity)]
     pub clipboard_write: Option<Box<dyn Fn(&str) -> Result<(), String>>>,
+    /// `settings.vim_engine = "shadow"` state (see
+    /// `crate::core::vim_bridge`), created on the first shadowed key.
+    pub vim_shadow: Option<Box<crate::core::vim_bridge::VimShadow>>,
     /// Read a decoded RGBA image off the system clipboard, for
     /// `Engine::acp_attach_clipboard_image`. Set by the GTK backend at
     /// startup the same way `clipboard_read`/`clipboard_write` above are —
@@ -5547,6 +5550,7 @@ impl Engine {
             diff_peek: None,
             clipboard_read: None,
             clipboard_write: None,
+            vim_shadow: None,
             clipboard_read_image: None,
             mouse_drag_active: false,
             mouse_drag_origin_window: None,

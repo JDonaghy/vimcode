@@ -1,0 +1,25 @@
+# Labels in tests/corpus/scroll.toml whose keys make the built-in engine and
+# quadraui_vim differ under vim_engine = "shadow" (tests/vim_differential.rs).
+# Shadow mode compares the state after *every* key, including registers the
+# corpus `expect` does not assert, so it lists more than quadraui/ does.
+
+# Also listed in quadraui/scroll.txt: shared-engine gaps already tracked
+# against Neovim there.
+scroll:dL
+scroll:dH
+scroll:dM
+scroll:so=5 30G H
+scroll:so=5 C-e
+scroll:zl scrolls view right and pulls the cursor into it
+scroll:zh scrolls view left and pulls the cursor into it
+scroll:zL scrolls a half screenwidth right
+scroll:zH scrolls a half screenwidth left
+scroll:ze scrolls so cursor is at the right edge
+scroll:zs scrolls so cursor is at the left edge
+
+# Shadow-only: an intermediate state or an unasserted register differs
+# (e.g. the built-in engine leaves "0 unset after a text-object yank, "1
+# unset after a multi-line delete, or a register charwise where Neovim
+# makes it linewise), or the key needs a host hook the shared engine
+# has no equivalent of yet (folds, `<C-o>` mode reporting, macro replay).
+scroll:so=5 30G L

@@ -171,3 +171,31 @@ driving that same `Engine` (`src/core/vim_bridge.rs`); `Nvim` runs it
 through a real `nvim --embed` (what the exporter uses to record `expect`).
 All three drivers present the same 80-column, 22-line window, so
 screen-relative keys mean the same thing on any of them.
+
+## Shadow mode (`vim_engine = "shadow"`)
+
+`tests/vim_differential.rs` runs every fixture with the built-in engine
+authoritative and `quadraui_vim` shadowing it key by key
+(`src/core/vim_bridge.rs`). It asserts the shadow never changes the
+built-in result, and that every fixture whose keys make the two engines
+differ is listed in `known_deviations/shadow/<area>.txt` (bidirectional, like
+the per-driver lists above). `VIM_SHADOW_VERBOSE=1` prints each difference.
+
+### Turning a shadow log entry into a fixture
+
+With `vim_engine = "shadow"` set, differences are appended as JSON lines to
+`<data dir>/vim_shadow/differences.jsonl` (Linux:
+`~/.local/share/vimcode/vim_shadow/`). They contain buffer text and stay
+local. `:VimShadowReport` summarises them by key. For an entry:
+
+1. `before.lines` becomes the case's `lines`; `before.cursor` (and
+   `before.anchor` in a Visual mode) its `selections`. If `before.mode` isn't
+   `normal`, start from Normal and prefix `keys` with whatever enters it.
+2. The last key of `key_seq_tail` is the one that differed; put it in
+   `keys`, with as much of the preceding tail as it depends on (a pending
+   operator, count or register).
+3. Record `expect` from Neovim (`export_vim_corpus`, or by hand) — never
+   from `builtin_after`/`crate_after`, which are only what each engine did.
+4. Add it to the matching `<area>.toml`, then list the label under whichever
+   driver is wrong (`quadraui/` plus `shadow/` and a quadraui issue for the
+   shared engine; `builtin/` for vimcode).
