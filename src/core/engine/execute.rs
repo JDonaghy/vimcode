@@ -2989,16 +2989,19 @@ impl Engine {
             return self.ex_digraphs(args);
         }
 
-        // Handle `:registers`/`:display` (`:h :registers`): with no arguments,
-        // lists every non-empty register in Neovim's canonical order; with a
-        // `{register-name}...` argument, restricts the listing to just those
-        // registers (`:reg a`, `:reg ab`, `:reg a b` all mean "show a and b").
-        // Both spellings normalize to "registers" via `EX_ABBREVS`.
+        // `:VimShadowReport`: summarises `settings.vim_engine = "shadow"`'s
+        // comparison counts (`src/core/vim_bridge.rs`) — a no-op unless
+        // shadow mode is active.
         if cmd == "VimShadowReport" {
             self.ex_vim_shadow_report();
             return EngineAction::None;
         }
 
+        // Handle `:registers`/`:display` (`:h :registers`): with no arguments,
+        // lists every non-empty register in Neovim's canonical order; with a
+        // `{register-name}...` argument, restricts the listing to just those
+        // registers (`:reg a`, `:reg ab`, `:reg a b` all mean "show a and b").
+        // Both spellings normalize to "registers" via `EX_ABBREVS`.
         if cmd == "registers"
             || cmd.starts_with("registers ")
             || cmd == "display"
