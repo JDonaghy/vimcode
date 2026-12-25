@@ -119,7 +119,12 @@ impl Engine {
         unicode: Option<char>,
         ctrl: bool,
     ) -> EngineAction {
+        let shadowed = self.settings.vim_engine == crate::core::settings::VimEngineKind::Shadow
+            && self.vim_shadow_before_key(key_name, unicode, ctrl);
         let action = self.handle_key_dispatch(key_name, unicode, ctrl);
+        if shadowed {
+            self.vim_shadow_after_key();
+        }
         self.refresh_diff_if_pair_changed();
         action
     }

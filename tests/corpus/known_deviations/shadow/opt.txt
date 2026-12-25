@@ -1,0 +1,10 @@
+# Labels in tests/corpus/opt.toml whose keys make the built-in engine and
+# quadraui_vim differ under vim_engine = "shadow" (tests/vim_differential.rs).
+# Shadow mode compares the state after *every* key, including registers the
+# corpus `expect` does not assert, so it lists more than quadraui/ does.
+
+# Also listed in quadraui/opt.txt: shared-engine gaps already tracked
+# against Neovim there.
+opt:backspace without eol keeps lines separate
+opt:backspace without start blocks BS after cursor moves off the typed line
+opt:whichwrap Visual-mode <BS> wraps like Normal-mode h

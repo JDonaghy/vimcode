@@ -4,12 +4,12 @@
 //! `Engine.registers`, serving `+`/`*` from the real clipboard the same way
 //! [`Engine::get_register_content`] already does).
 //!
-//! Test-only reach: nothing in `src/core/` dispatches a real keystroke
-//! through this yet (gated `cfg(any(test, feature = "test-support"))`, the
-//! same posture as `tui_main::testing`/`gtk::testing`). `tests/common/
-//! vim_driver.rs`'s `Quadraui` driver is what actually uses it, to measure
-//! how much of the Neovim-recorded corpus (`tests/vim_corpus.rs`) the shared
-//! engine already matches before any production call site delegates to it.
+//! Two consumers: `tests/common/vim_driver.rs`'s `Quadraui` driver, which
+//! drives a live `Engine` through [`feed_key`] to measure how much of the
+//! Neovim-recorded corpus (`tests/vim_corpus.rs`) the shared engine already
+//! matches; and `settings.vim_engine = "shadow"` (the bottom half of this
+//! file), which runs the shared engine on a snapshot beside the built-in
+//! one and records where they differ, never applying its effects.
 //!
 //! ## Undo grouping
 //!
@@ -271,6 +271,899 @@ pub fn feed_key(
         // A plain motion (no edit at all) still opened an empty group above
         // — close it now so it can't merge into the *next* keystroke's.
         engine.finish_undo_group();
+    }
+}
+
+// ── Shadow (differential) mode ──────────────────────────────────────────
+//
+// With `settings.vim_engine = "shadow"` the built-in engine stays the only
+// one that ever touches the editor. Before each eligible key reaches it,
+// [`Engine::vim_shadow_before_key`] snapshots the buffer (a `Rope` clone,
+// O(1)), cursor, mode and registers and runs the shared engine on that
+// snapshot; [`Engine::vim_shadow_after_key`] then compares the built-in
+// engine's result against the shared engine's. The shared engine's effects
+// are never applied — no edits, clipboard writes, messages or host commands
+// reach the editor.
+//
+// After a difference or a skipped key the shadow engine is resynchronised
+// from the built-in one, so one bug is recorded once rather than cascading
+// through every following key.
+//
+// ## Turning a log entry into a corpus fixture
+//
+// Each line of `<data dir>/vim_shadow/differences.jsonl` is one difference:
+// `before` is the state the key ran from and `key_seq_tail` the keys that
+// led up to it (the last one is the key that differed). To reproduce it:
+//
+// 1. Copy `before.lines` into a new `[[case]]`'s `lines`, and
+//    `before.cursor`/`before.anchor` into its `selections` (anchor equals
+//    head outside Visual mode). If `before.mode` is not `normal`, prefix
+//    `keys` with whatever enters that mode (`i`, `v`, …) and adjust the
+//    starting cursor to match.
+// 2. Put the differing key (and as much of the preceding `key_seq_tail` as
+//    the difference needs — usually the pending operator/count) in `keys`.
+// 3. Fill `expect` from Neovim, not from either log side: run
+//    `tests/nvim_conformance.rs`'s `export_vim_corpus` (or record it by
+//    hand), since `builtin_after` is only what vimcode did.
+// 4. Add the case to the matching `tests/corpus/<area>.toml`. If the shared
+//    engine is the one that's wrong, list the label in
+//    `tests/corpus/known_deviations/quadraui/<area>.txt` (and `shadow/`)
+//    and file the bug on quadraui; if vimcode is wrong, list it under
+//    `builtin/` and fix it here.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use crate::core::mode::Mode;
+
+/// [`quadraui_text::TextBuffer`] over an owned `Rope` snapshot — what the
+/// shadow engine edits instead of the live buffer.
+pub struct RopeTextBuffer {
+    rope: ropey::Rope,
+    edited: bool,
+}
+
+impl RopeTextBuffer {
+    pub fn new(rope: ropey::Rope) -> Self {
+        Self {
+            rope,
+            edited: false,
+        }
+    }
+
+    pub fn rope(&self) -> &ropey::Rope {
+        &self.rope
+    }
+
+    /// Whether any edit has been applied since [`RopeTextBuffer::new`].
+    pub fn edited(&self) -> bool {
+        self.edited
+    }
+
+    fn pos_to_char(&self, pos: QPos) -> Option<usize> {
+        if pos.line >= self.line_count() || pos.col > self.line_len(pos.line) {
+            return None;
+        }
+        Some(self.rope.line_to_char(pos.line) + pos.col)
+    }
+}
+
+impl TextBuffer for RopeTextBuffer {
+    fn line_count(&self) -> usize {
+        self.rope.len_lines()
+    }
+
+    fn line(&self, index: usize) -> Option<Cow<'_, str>> {
+        if index >= self.line_count() {
+            return None;
+        }
+        let mut text = self.rope.line(index).to_string();
+        if text.ends_with('\n') {
+            text.pop();
+            if text.ends_with('\r') {
+                text.pop();
+            }
+        }
+        Some(Cow::Owned(text))
+    }
+
+    fn apply(&mut self, edit: Edit) -> Result<(), EditError> {
+        match edit {
+            Edit::Insert { pos, text } => {
+                let at = self
+                    .pos_to_char(pos)
+                    .ok_or(EditError::PosOutOfBounds(pos))?;
+                self.rope.insert(at, &text);
+                self.edited = true;
+                Ok(())
+            }
+            Edit::Delete { range } => {
+                let start = self
+                    .pos_to_char(range.start)
+                    .ok_or(EditError::RangeOutOfBounds(range))?;
+                let end = self
+                    .pos_to_char(range.end)
+                    .ok_or(EditError::RangeOutOfBounds(range))?;
+                if start < end {
+                    self.rope.remove(start..end);
+                    self.edited = true;
+                }
+                Ok(())
+            }
+            other => Err(EditError::PosOutOfBounds(match other {
+                Edit::Insert { pos, .. } => pos,
+                _ => QPos::default(),
+            })),
+        }
+    }
+}
+
+/// [`quadraui_text::RegisterStore`] over a snapshot of `Engine.registers`.
+/// `+`/`*` are read from the live clipboard (a read has no side effect) but
+/// written only into the snapshot — the shadow engine never writes the
+/// clipboard.
+pub struct SnapshotRegisters<'a> {
+    pub registers: HashMap<char, (String, RegType)>,
+    pub clipboard_read: &'a Option<Box<dyn Fn() -> Result<String, String>>>,
+}
+
+impl<'a> RegisterStore for SnapshotRegisters<'a> {
+    fn get_register(&self, name: char) -> Option<(String, bool)> {
+        if matches!(name, '+' | '*') {
+            if let Some(read) = self.clipboard_read.as_ref() {
+                if let Ok(text) = read() {
+                    return Some((text, false));
+                }
+            }
+        }
+        self.registers
+            .get(&name)
+            .map(|(text, ty)| (text.clone(), ty.is_linewise()))
+    }
+
+    fn set_register(&mut self, name: char, text: String, linewise: bool) {
+        self.registers
+            .insert(name, (text, RegType::from_linewise(linewise)));
+    }
+
+    fn set_register_blockwise(&mut self, name: char, text: String) {
+        self.registers.insert(name, (text, RegType::Blockwise));
+    }
+
+    fn is_register_blockwise(&self, name: char) -> bool {
+        self.registers
+            .get(&name)
+            .is_some_and(|(_, ty)| matches!(ty, RegType::Blockwise))
+    }
+}
+
+/// The engine shadow mode runs beside the built-in one. Implemented by
+/// `quadraui_vim::VimEngine`; a test can install a wrapper (see
+/// [`Engine::vim_shadow_install`]) to inject a known difference.
+pub trait ShadowEngine {
+    /// Runs one key against the snapshot. The returned effects are
+    /// inspected (to decide whether the key needs a host) but never applied.
+    fn handle_key(
+        &mut self,
+        buf: &mut RopeTextBuffer,
+        ctx: &HostContext,
+        regs: &mut SnapshotRegisters<'_>,
+        key: quadraui_text::Key,
+        mods: quadraui_text::Modifiers,
+    ) -> Vec<quadraui_text::Effect>;
+
+    fn mode(&self) -> quadraui_vim::Mode;
+
+    fn selections(&self) -> quadraui_text::Selections;
+
+    /// Adopts `mode`/`selections` from the built-in engine.
+    fn resync(&mut self, mode: quadraui_vim::Mode, selections: quadraui_text::Selections);
+
+    fn set_scroll_top(&mut self, scroll_top: usize);
+}
+
+impl ShadowEngine for quadraui_vim::VimEngine {
+    fn handle_key(
+        &mut self,
+        buf: &mut RopeTextBuffer,
+        ctx: &HostContext,
+        regs: &mut SnapshotRegisters<'_>,
+        key: quadraui_text::Key,
+        mods: quadraui_text::Modifiers,
+    ) -> Vec<quadraui_text::Effect> {
+        self.handle_key_mod_with_registers(buf, ctx, regs, key, mods)
+    }
+
+    fn mode(&self) -> quadraui_vim::Mode {
+        quadraui_vim::VimEngine::mode(self)
+    }
+
+    fn selections(&self) -> quadraui_text::Selections {
+        quadraui_vim::VimEngine::selections(self).clone()
+    }
+
+    fn resync(&mut self, mode: quadraui_vim::Mode, selections: quadraui_text::Selections) {
+        if quadraui_vim::VimEngine::mode(self) == mode && !self.has_pending_normal_input() {
+            // Same mode: keep `.`/marks/search state, move only the cursor.
+            self.set_selections(selections);
+        } else {
+            let scroll_top = self.scroll_top();
+            *self = quadraui_vim::VimEngine::from_state(mode, selections);
+            self.set_scroll_top(scroll_top);
+        }
+    }
+
+    fn set_scroll_top(&mut self, scroll_top: usize) {
+        quadraui_vim::VimEngine::set_scroll_top(self, scroll_top);
+    }
+}
+
+/// Registers compared between the two engines. The read-only registers
+/// (`.`, `:`, `/`, `%`, `#`) and the clipboard registers are host state the
+/// shared engine doesn't own; the small-delete register `-` is left out
+/// because the built-in engine doesn't maintain it, which would otherwise
+/// make every small delete a difference.
+fn compared_register(name: char) -> bool {
+    name == '"' || name.is_ascii_digit() || name.is_ascii_lowercase()
+}
+
+/// Per-key counts in a [`ShadowReport`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShadowKeyCounts {
+    pub compared: usize,
+    pub differences: usize,
+    pub skipped: usize,
+}
+
+/// What `:VimShadowReport` summarises.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShadowReport {
+    pub compared: usize,
+    pub differences: usize,
+    pub skipped: usize,
+    /// JSON-line entries actually written (or held, with no log file).
+    pub logged: usize,
+    /// Differences not logged because of the rate limit.
+    pub rate_limited: usize,
+    pub by_key: BTreeMap<String, ShadowKeyCounts>,
+    pub skip_reasons: BTreeMap<String, usize>,
+}
+
+impl ShadowReport {
+    /// The `:VimShadowReport` text: totals, then one row per key with a
+    /// difference or skip, most differences first.
+    pub fn render(&self) -> String {
+        let mut lines = vec![format!(
+            "vim shadow: {} compared, {} differences ({} logged, {} rate-limited), {} skipped",
+            self.compared, self.differences, self.logged, self.rate_limited, self.skipped
+        )];
+        let mut rows: Vec<(&String, &ShadowKeyCounts)> = self
+            .by_key
+            .iter()
+            .filter(|(_, c)| c.differences > 0 || c.skipped > 0)
+            .collect();
+        rows.sort_by(|a, b| b.1.differences.cmp(&a.1.differences).then(a.0.cmp(b.0)));
+        if !rows.is_empty() {
+            lines.push(format!(
+                "{:<10} {:>9} {:>11} {:>8}",
+                "key", "compared", "differences", "skipped"
+            ));
+            for (key, c) in rows {
+                lines.push(format!(
+                    "{:<10} {:>9} {:>11} {:>8}",
+                    key, c.compared, c.differences, c.skipped
+                ));
+            }
+        }
+        if !self.skip_reasons.is_empty() {
+            let reasons: Vec<String> = self
+                .skip_reasons
+                .iter()
+                .map(|(r, n)| format!("{r}={n}"))
+                .collect();
+            lines.push(format!("skips: {}", reasons.join(" ")));
+        }
+        lines.join("\n")
+    }
+}
+
+/// One side's state, as compared and logged.
+#[derive(Debug, Clone)]
+struct ShadowState {
+    text: ropey::Rope,
+    /// The built-in buffer's text revision this text was taken at (`0`:
+    /// edited by the shadow engine) — equal revisions mean equal text
+    /// without comparing it.
+    revision: u64,
+    anchor: QPos,
+    head: QPos,
+    mode: &'static str,
+    registers: BTreeMap<char, (String, RegType)>,
+}
+
+impl ShadowState {
+    /// Equal state. Trailing newlines are ignored: the built-in engine keeps
+    /// a final `\n` after a linewise put at the end of the buffer where the
+    /// shared engine doesn't, the same representation quirk
+    /// `tests/vim_corpus.rs` tolerates.
+    fn matches(&self, other: &ShadowState) -> bool {
+        self.anchor == other.anchor
+            && self.head == other.head
+            && self.mode == other.mode
+            && self.registers == other.registers
+            && (self.revision == other.revision
+                || self.text == other.text
+                || self.text.to_string().trim_end_matches('\n')
+                    == other.text.to_string().trim_end_matches('\n'))
+    }
+
+    fn to_json(&self) -> serde_json::Value {
+        let regs: serde_json::Map<String, serde_json::Value> = self
+            .registers
+            .iter()
+            .map(|(name, (text, ty))| {
+                let ty = match ty {
+                    RegType::Charwise => "charwise",
+                    RegType::Linewise => "linewise",
+                    RegType::Blockwise => "blockwise",
+                };
+                (
+                    name.to_string(),
+                    serde_json::json!({ "text": text, "type": ty }),
+                )
+            })
+            .collect();
+        let text = self.text.to_string();
+        let lines: Vec<&str> = text.split('\n').collect();
+        serde_json::json!({
+            "lines": lines,
+            "cursor": { "line": self.head.line, "col": self.head.col },
+            "anchor": { "line": self.anchor.line, "col": self.anchor.col },
+            "mode": self.mode,
+            "registers": regs,
+        })
+    }
+}
+
+fn compared_registers(
+    regs: &HashMap<char, (String, RegType)>,
+) -> BTreeMap<char, (String, RegType)> {
+    regs.iter()
+        .filter(|(name, _)| compared_register(**name))
+        .map(|(name, value)| (*name, value.clone()))
+        .collect()
+}
+
+fn quadraui_mode(mode: Mode) -> Option<quadraui_vim::Mode> {
+    use quadraui_vim::VisualKind;
+    Some(match mode {
+        Mode::Normal => quadraui_vim::Mode::Normal,
+        Mode::Insert => quadraui_vim::Mode::Insert,
+        Mode::Replace => quadraui_vim::Mode::Replace,
+        Mode::Visual => quadraui_vim::Mode::Visual(VisualKind::Char),
+        Mode::VisualLine => quadraui_vim::Mode::Visual(VisualKind::Line),
+        Mode::VisualBlock => quadraui_vim::Mode::Visual(VisualKind::Block),
+        Mode::Command | Mode::Search => return None,
+    })
+}
+
+fn quadraui_mode_name(mode: quadraui_vim::Mode) -> &'static str {
+    use quadraui_vim::VisualKind;
+    match mode {
+        quadraui_vim::Mode::Normal => "normal",
+        quadraui_vim::Mode::Insert => "insert",
+        quadraui_vim::Mode::Replace => "replace",
+        quadraui_vim::Mode::Visual(VisualKind::Line) => "visual_line",
+        quadraui_vim::Mode::Visual(VisualKind::Block) => "visual_block",
+        quadraui_vim::Mode::Visual(_) => "visual",
+        _ => "other",
+    }
+}
+
+/// Translates an [`Engine::handle_key`] triple into a `quadraui_text` key,
+/// plus its Vim-notation label for the report. `None` for a key the shared
+/// engine has no spelling for.
+pub fn shadow_key(
+    key_name: &str,
+    unicode: Option<char>,
+    ctrl: bool,
+) -> Option<(quadraui_text::Key, quadraui_text::Modifiers, String)> {
+    use quadraui_text::{Key, Modifiers, NamedKey};
+    let (shift, base) = match key_name.strip_prefix("Shift_") {
+        Some(base) => (true, base),
+        None => (false, key_name),
+    };
+    let named = match base {
+        "Escape" => Some((NamedKey::Escape, "Esc")),
+        "Return" | "KP_Enter" => Some((NamedKey::Enter, "CR")),
+        "BackSpace" => Some((NamedKey::Backspace, "BS")),
+        "Tab" => Some((NamedKey::Tab, "Tab")),
+        "Delete" => Some((NamedKey::Delete, "Del")),
+        "Up" => Some((NamedKey::Up, "Up")),
+        "Down" => Some((NamedKey::Down, "Down")),
+        "Left" => Some((NamedKey::Left, "Left")),
+        "Right" => Some((NamedKey::Right, "Right")),
+        "Home" => Some((NamedKey::Home, "Home")),
+        "End" => Some((NamedKey::End, "End")),
+        _ => None,
+    };
+    let mods = Modifiers {
+        ctrl,
+        shift,
+        ..Modifiers::default()
+    };
+    if let Some((key, label)) = named {
+        let prefix = match (ctrl, shift) {
+            (true, true) => "C-S-",
+            (true, false) => "C-",
+            (false, true) => "S-",
+            (false, false) => "",
+        };
+        return Some((Key::Named(key), mods, format!("<{prefix}{label}>")));
+    }
+    if shift {
+        return None;
+    }
+    let c = unicode?;
+    if ctrl {
+        if c == '[' {
+            return Some((
+                Key::Named(NamedKey::Escape),
+                Modifiers::default(),
+                "<Esc>".to_string(),
+            ));
+        }
+        return Some((Key::Char(c), mods, format!("<C-{c}>")));
+    }
+    if c.is_control() {
+        return None;
+    }
+    let label = if c == '<' {
+        "<lt>".to_string()
+    } else {
+        c.to_string()
+    };
+    Some((Key::Char(c), Modifiers::default(), label))
+}
+
+/// The shadow engine's own key in flight between
+/// [`Engine::vim_shadow_before_key`] and [`Engine::vim_shadow_after_key`].
+struct Inflight {
+    label: String,
+    before: ShadowState,
+    /// `Some(reason)` when the key is skipped rather than compared.
+    outcome: Result<ShadowState, &'static str>,
+}
+
+/// Most entries written to the log in any one [`LOG_WINDOW`].
+const LOG_BURST: usize = 10;
+const LOG_WINDOW: Duration = Duration::from_secs(60);
+/// Most entries written in one editor session.
+const LOG_SESSION_CAP: usize = 500;
+/// Keys kept for a log entry's `key_seq_tail`.
+const KEY_TAIL_LEN: usize = 16;
+
+/// Shadow-mode state owned by an [`Engine`] while `vim_engine = "shadow"`.
+pub struct VimShadow {
+    engine: Box<dyn ShadowEngine>,
+    needs_resync: bool,
+    last_buffer: Option<crate::core::buffer::BufferId>,
+    key_tail: VecDeque<String>,
+    inflight: Option<Inflight>,
+    in_key: bool,
+    /// The built-in engine is on the `:`/`/`/`?` command line, entered by a
+    /// key the shadow engine also saw: keep feeding it the line (which it
+    /// collects without leaving its own mode) and compare once the built-in
+    /// engine is back in a Vim mode.
+    in_cmdline: bool,
+    report: ShadowReport,
+    log_path: Option<PathBuf>,
+    log_window: VecDeque<Instant>,
+    /// Entries kept in memory (the same JSON written to `log_path`), capped
+    /// like the file — what a test without a log file reads back.
+    entries: Vec<serde_json::Value>,
+}
+
+impl VimShadow {
+    fn new(engine: Box<dyn ShadowEngine>) -> Self {
+        // Integration tests suppress disk saves; they never write the log
+        // unless they point it at a directory themselves.
+        let log_path = (!crate::core::session::saves_suppressed()).then(|| {
+            crate::core::paths::vimcode_data_dir()
+                .join("vim_shadow")
+                .join("differences.jsonl")
+        });
+        Self {
+            engine,
+            needs_resync: true,
+            last_buffer: None,
+            key_tail: VecDeque::new(),
+            inflight: None,
+            in_key: false,
+            in_cmdline: false,
+            report: ShadowReport::default(),
+            log_path,
+            log_window: VecDeque::new(),
+            entries: Vec::new(),
+        }
+    }
+
+    fn skip(&mut self, label: &str, reason: &'static str) {
+        self.report.skipped += 1;
+        self.report
+            .by_key
+            .entry(label.to_string())
+            .or_default()
+            .skipped += 1;
+        *self
+            .report
+            .skip_reasons
+            .entry(reason.to_string())
+            .or_default() += 1;
+        self.needs_resync = true;
+        self.in_cmdline = false;
+    }
+
+    fn record_difference(&mut self, entry: serde_json::Value) {
+        self.report.differences += 1;
+        let now = Instant::now();
+        while self
+            .log_window
+            .front()
+            .is_some_and(|t| now.duration_since(*t) > LOG_WINDOW)
+        {
+            self.log_window.pop_front();
+        }
+        if self.log_window.len() >= LOG_BURST || self.report.logged >= LOG_SESSION_CAP {
+            self.report.rate_limited += 1;
+            return;
+        }
+        self.log_window.push_back(now);
+        self.report.logged += 1;
+        if let Some(path) = &self.log_path {
+            use std::io::Write;
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                let _ = writeln!(file, "{entry}");
+            }
+        }
+        self.entries.push(entry);
+    }
+}
+
+impl Engine {
+    /// The built-in engine's state as the shadow compares it.
+    fn shadow_state(&self, mode: &'static str) -> ShadowState {
+        let cursor = *self.cursor();
+        let visual = matches!(
+            self.mode,
+            Mode::Visual | Mode::VisualLine | Mode::VisualBlock
+        );
+        let anchor = if visual {
+            self.visual_anchor.unwrap_or(cursor)
+        } else {
+            cursor
+        };
+        ShadowState {
+            text: (*self.buffer().content).clone(),
+            revision: self.buffer().content.revision(),
+            anchor: QPos::new(anchor.line, anchor.col),
+            head: QPos::new(cursor.line, cursor.col),
+            mode,
+            registers: compared_registers(&self.registers),
+        }
+    }
+
+    /// True while the built-in engine is between commands — nothing a
+    /// [`ShadowEngine::resync`] would lose is pending.
+    fn shadow_builtin_idle(&self) -> bool {
+        self.pending_key.is_none()
+            && self.pending_operator.is_none()
+            && self.pending_find_operator.is_none()
+            && self.pending_text_object.is_none()
+            && self.count.is_none()
+            && self.operator_count.is_none()
+            && self.selected_register.is_none()
+            && self.keymap_buf.is_empty()
+    }
+
+    /// Why the key must not be shadowed, if it mustn't: it is routed to a
+    /// panel/overlay instead of the editor, or needs a host hook the shared
+    /// engine doesn't have yet (completion, abbreviations, auto-indent, user
+    /// mappings, macro replay).
+    fn shadow_skip_reason(
+        &self,
+        key_name: &str,
+        unicode: Option<char>,
+        ctrl: bool,
+    ) -> Option<&'static str> {
+        if self.dialog.is_some()
+            || self.context_menu.is_some()
+            || self.tab_switcher_open
+            || self.find_replace_open
+            || self.picker_open
+            || self.breadcrumb_focus
+            || self.diff_peek.is_some()
+            || self.change_review.is_some()
+            || self.editor_hover_has_focus
+            || self.confirm_sub.is_some()
+            || self.spell_suggestions.is_some()
+            || self.expr_register_pending.is_some()
+        {
+            return Some("overlay");
+        }
+        if self.has_no_workspace()
+            && self.mode == Mode::Normal
+            && !ctrl
+            && matches!(key_name, "j" | "k" | "Down" | "Up" | "Return" | "KP_Enter")
+        {
+            return Some("overlay");
+        }
+        if self.keymap_replaying || !self.macro_playback_queue.is_empty() {
+            return Some("replay");
+        }
+        if !self.user_keymaps.is_empty() {
+            let encoded = super::engine::encode_keypress(key_name, unicode, ctrl);
+            if !self.keymap_buf.is_empty()
+                || self
+                    .user_keymaps
+                    .iter()
+                    .any(|km| km.keys.contains(&encoded))
+            {
+                return Some("mapping");
+            }
+        }
+        if matches!(self.mode, Mode::Insert | Mode::Replace) {
+            if self.completion_idx.is_some() && key_name != "Escape" {
+                return Some("completion");
+            }
+            if ctrl && matches!(unicode, Some('n' | 'p' | 'x' | 'r')) {
+                return Some("completion");
+            }
+            if matches!(key_name, "Return" | "KP_Enter")
+                && (self.settings.auto_indent || self.settings.smartindent)
+            {
+                return Some("autoindent");
+            }
+            let keyword = unicode.is_some_and(|c| c.is_alphanumeric() || c == '_');
+            if !self.settings.abbreviations.is_empty() && !keyword {
+                return Some("abbreviation");
+            }
+        }
+        None
+    }
+
+    /// Shadow-mode hook run before [`Engine::handle_key`] dispatches a key.
+    /// Returns whether [`Engine::vim_shadow_after_key`] must run after it.
+    pub(crate) fn vim_shadow_before_key(
+        &mut self,
+        key_name: &str,
+        unicode: Option<char>,
+        ctrl: bool,
+    ) -> bool {
+        if self.is_vscode_mode() {
+            return false;
+        }
+        let mut shadow = match self.vim_shadow.take() {
+            Some(shadow) => shadow,
+            None => Box::new(VimShadow::new(Box::new(quadraui_vim::VimEngine::new()))),
+        };
+        // A key the built-in engine feeds itself (`.`, a mapping's rhs, a
+        // macro) belongs to the outer key's comparison.
+        if shadow.in_key {
+            self.vim_shadow = Some(shadow);
+            return false;
+        }
+        let run = self.vim_shadow_prepare(&mut shadow, key_name, unicode, ctrl);
+        shadow.in_key = run;
+        self.vim_shadow = Some(shadow);
+        run
+    }
+
+    fn vim_shadow_prepare(
+        &mut self,
+        shadow: &mut VimShadow,
+        key_name: &str,
+        unicode: Option<char>,
+        ctrl: bool,
+    ) -> bool {
+        let translated = shadow_key(key_name, unicode, ctrl);
+        if let Some((_, _, label)) = &translated {
+            shadow.key_tail.push_back(label.clone());
+            while shadow.key_tail.len() > KEY_TAIL_LEN {
+                shadow.key_tail.pop_front();
+            }
+        }
+        let cmdline = match self.mode {
+            Mode::Command => Some("command"),
+            Mode::Search => Some("search"),
+            _ => None,
+        };
+        if cmdline.is_some() && !shadow.in_cmdline {
+            // A command line the shadow engine never saw open.
+            shadow.needs_resync = true;
+            return false;
+        }
+        let Some((key, mods, label)) = translated else {
+            shadow.skip("<unknown>", "untranslatable");
+            return false;
+        };
+        let before = match (cmdline, quadraui_mode(self.mode)) {
+            (Some(name), _) => self.shadow_state(name),
+            (None, Some(q_mode)) => self.shadow_state(quadraui_mode_name(q_mode)),
+            (None, None) => return false,
+        };
+        let skip = |reason| Inflight {
+            label: label.clone(),
+            before: before.clone(),
+            outcome: Err(reason),
+        };
+        if let Some(reason) = self.shadow_skip_reason(key_name, unicode, ctrl) {
+            shadow.inflight = Some(skip(reason));
+            return true;
+        }
+
+        if let Some(q_mode) = quadraui_mode(self.mode) {
+            let selections = quadraui_text::Selections::single(quadraui_text::Selection::new(
+                before.anchor,
+                before.head,
+            ));
+            let buffer = Some(self.active_buffer_id());
+            let drifted = shadow.last_buffer != buffer
+                || shadow.engine.mode() != q_mode
+                || *shadow.engine.selections().primary() != *selections.primary();
+            if shadow.needs_resync || drifted {
+                if !self.shadow_builtin_idle() {
+                    shadow.inflight = Some(skip("resync"));
+                    return true;
+                }
+                shadow.engine.resync(q_mode, selections);
+                shadow.needs_resync = false;
+                shadow.last_buffer = buffer;
+            }
+        }
+        shadow.engine.set_scroll_top(self.view().scroll_top);
+
+        let ctx = host_context(self);
+        let mut buf = RopeTextBuffer::new(before.text.clone());
+        let mut regs = SnapshotRegisters {
+            registers: self.registers.clone(),
+            clipboard_read: &self.clipboard_read,
+        };
+        let effects = shadow
+            .engine
+            .handle_key(&mut buf, &ctx, &mut regs, key, mods);
+        let host_effect = effects.iter().any(|e| {
+            matches!(
+                e,
+                quadraui_text::Effect::HostCommand(..)
+                    | quadraui_text::Effect::Jump { .. }
+                    | quadraui_text::Effect::Undo { .. }
+                    | quadraui_text::Effect::Redo { .. }
+                    | quadraui_text::Effect::ClipboardGet
+            )
+        });
+        if host_effect {
+            shadow.inflight = Some(skip("host_effect"));
+            return true;
+        }
+        let sel = *shadow.engine.selections().primary();
+        let crate_after = ShadowState {
+            revision: if buf.edited() { 0 } else { before.revision },
+            text: buf.rope,
+            anchor: sel.anchor,
+            head: sel.head,
+            mode: quadraui_mode_name(shadow.engine.mode()),
+            registers: compared_registers(&regs.registers),
+        };
+        shadow.inflight = Some(Inflight {
+            label,
+            before,
+            outcome: Ok(crate_after),
+        });
+        true
+    }
+
+    /// Shadow-mode hook run after [`Engine::handle_key`] dispatched a key
+    /// that [`Engine::vim_shadow_before_key`] prepared.
+    pub(crate) fn vim_shadow_after_key(&mut self) {
+        let Some(mut shadow) = self.vim_shadow.take() else {
+            return;
+        };
+        shadow.in_key = false;
+        if let Some(inflight) = shadow.inflight.take() {
+            self.vim_shadow_compare(&mut shadow, inflight);
+        }
+        self.vim_shadow = Some(shadow);
+    }
+
+    fn vim_shadow_compare(&mut self, shadow: &mut VimShadow, inflight: Inflight) {
+        let label = inflight.label;
+        let crate_after = match inflight.outcome {
+            Ok(after) => after,
+            Err(reason) => {
+                shadow.skip(&label, reason);
+                return;
+            }
+        };
+        let Some(q_mode) = quadraui_mode(self.mode) else {
+            // Still on the command line: nothing to compare until it is
+            // submitted or abandoned.
+            shadow.in_cmdline = true;
+            return;
+        };
+        shadow.in_cmdline = false;
+        if !self.macro_playback_queue.is_empty() {
+            shadow.skip(&label, "replay");
+            return;
+        }
+        let builtin_after = self.shadow_state(quadraui_mode_name(q_mode));
+        shadow.report.compared += 1;
+        shadow
+            .report
+            .by_key
+            .entry(label.clone())
+            .or_default()
+            .compared += 1;
+        if builtin_after.matches(&crate_after) {
+            return;
+        }
+        shadow.report.by_key.entry(label).or_default().differences += 1;
+        let tail: Vec<&str> = shadow.key_tail.iter().map(String::as_str).collect();
+        let entry = serde_json::json!({
+            "key_seq_tail": tail.concat(),
+            "before": inflight.before.to_json(),
+            "builtin_after": builtin_after.to_json(),
+            "crate_after": crate_after.to_json(),
+        });
+        shadow.record_difference(entry);
+        shadow.needs_resync = true;
+    }
+
+    /// Replaces the shadow engine (and resets the report) — how a test
+    /// injects a known difference.
+    pub fn vim_shadow_install(&mut self, engine: Box<dyn ShadowEngine>) {
+        self.vim_shadow = Some(Box::new(VimShadow::new(engine)));
+    }
+
+    /// Points the difference log at `path` (`None`: keep entries in memory
+    /// only).
+    pub fn vim_shadow_set_log_path(&mut self, path: Option<PathBuf>) {
+        let shadow = self.vim_shadow.get_or_insert_with(|| {
+            Box::new(VimShadow::new(Box::new(quadraui_vim::VimEngine::new())))
+        });
+        shadow.log_path = path;
+    }
+
+    /// Shadow-mode counters, `None` before the first shadowed key.
+    pub fn vim_shadow_report(&self) -> Option<ShadowReport> {
+        self.vim_shadow.as_ref().map(|s| s.report.clone())
+    }
+
+    /// The logged difference entries (subject to the rate limit), as JSON.
+    pub fn vim_shadow_entries(&self) -> &[serde_json::Value] {
+        self.vim_shadow
+            .as_ref()
+            .map(|s| s.entries.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// `:VimShadowReport`.
+    pub(crate) fn ex_vim_shadow_report(&mut self) {
+        self.message = match self.vim_shadow_report() {
+            Some(report) => report.render(),
+            None if self.settings.vim_engine == crate::core::settings::VimEngineKind::Shadow => {
+                "vim shadow: no keys shadowed yet".to_string()
+            }
+            None => "vim shadow: off (:set vim_engine=shadow)".to_string(),
+        };
     }
 }
 

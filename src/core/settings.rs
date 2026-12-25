@@ -73,6 +73,46 @@ pub enum EditorMode {
     Vscode,
 }
 
+/// Which Vim engine drives Normal/Visual/Insert/Replace keystrokes.
+///
+/// **Experimental.** `builtin` is vimcode's own engine and the only one that
+/// ever edits text. `shadow` keeps `builtin` authoritative but also runs
+/// every eligible key through `quadraui_vim::VimEngine` on a snapshot of the
+/// buffer, cursor, mode and registers, discarding its effects, and records
+/// any difference between the two engines (see `crate::core::vim_bridge`).
+///
+/// Shadow-mode difference logs are JSON lines that contain **buffer text**:
+/// they are written only to the local data dir
+/// (`<data dir>/vim_shadow/differences.jsonl`), never uploaded anywhere, and
+/// can be deleted at any time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum VimEngineKind {
+    /// vimcode's own Vim engine only (default).
+    #[default]
+    Builtin,
+    /// The built-in engine, with `quadraui_vim` run alongside it on a
+    /// snapshot and every difference logged locally.
+    Shadow,
+}
+
+impl VimEngineKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            VimEngineKind::Builtin => "builtin",
+            VimEngineKind::Shadow => "shadow",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "builtin" => Ok(VimEngineKind::Builtin),
+            "shadow" => Ok(VimEngineKind::Shadow),
+            _ => Err(format!("Unknown vim_engine '{value}' (builtin|shadow)")),
+        }
+    }
+}
+
 /// How right-click context menus are presented — platform look-and-feel,
 /// **not** a keybinding paradigm (that's [`EditorMode`]; the two are
 /// orthogonal and must not be folded together).
@@ -343,6 +383,13 @@ pub struct Settings {
     /// Editing mode: `vim` (modal) or `vscode` (always-insert).
     #[serde(default)]
     pub editor_mode: EditorMode,
+
+    /// Experimental: `builtin` (default) or `shadow`, which also runs
+    /// `quadraui_vim` on a snapshot of every eligible key and logs the
+    /// differences — buffer text included — to a local file. See
+    /// [`VimEngineKind`].
+    #[serde(default)]
+    pub vim_engine: VimEngineKind,
 
     /// How right-click context menus are presented (native OS popup vs.
     /// the in-window rasteriser). See [`MenuStyle`] — orthogonal to
@@ -1812,6 +1859,7 @@ impl Default for Settings {
             panel_keys: PanelKeys::default(),
             completion_keys: CompletionKeys::default(),
             editor_mode: EditorMode::Vim,
+            vim_engine: VimEngineKind::Builtin,
             menu_style: MenuStyle::Auto,
             leader: default_leader(),
             wrap: false,
@@ -3006,6 +3054,7 @@ impl Settings {
                 "vscode" => self.editor_mode = EditorMode::Vscode,
                 _ => return Err(format!("Unknown mode '{}' (vim|vscode)", value)),
             },
+            "vim_engine" => self.vim_engine = VimEngineKind::parse(value)?,
             "scrolloff" | "so" => {
                 let n: usize = value
                     .parse()
@@ -3397,6 +3446,7 @@ impl Settings {
                     EditorMode::Vscode => "vscode",
                 }
             )),
+            "vim_engine" => Ok(format!("vim_engine={}", self.vim_engine.as_str())),
             "wrap" => Ok(if self.wrap {
                 "wrap".to_string()
             } else {
@@ -3885,6 +3935,7 @@ impl Settings {
                 EditorMode::Vim => "vim".to_string(),
                 EditorMode::Vscode => "vscode".to_string(),
             },
+            "vim_engine" => self.vim_engine.as_str().to_string(),
             "menu_style" => match self.menu_style {
                 MenuStyle::Auto => "auto".to_string(),
                 MenuStyle::Native => "native".to_string(),
@@ -4056,6 +4107,7 @@ impl Settings {
                     _ => return Err(format!("Unknown editor_mode: {value}")),
                 };
             }
+            "vim_engine" => self.vim_engine = VimEngineKind::parse(value)?,
             "menu_style" => {
                 self.menu_style = match value {
                     "auto" | "inherit" => MenuStyle::Auto,

@@ -2994,6 +2994,11 @@ impl Engine {
         // `{register-name}...` argument, restricts the listing to just those
         // registers (`:reg a`, `:reg ab`, `:reg a b` all mean "show a and b").
         // Both spellings normalize to "registers" via `EX_ABBREVS`.
+        if cmd == "VimShadowReport" {
+            self.ex_vim_shadow_report();
+            return EngineAction::None;
+        }
+
         if cmd == "registers"
             || cmd.starts_with("registers ")
             || cmd == "display"
