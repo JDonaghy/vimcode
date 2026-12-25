@@ -271,6 +271,26 @@ fn shadow_skips_ex_commands_and_counts_them() {
 }
 
 #[test]
+fn shadow_skips_keys_sent_to_a_focused_panel() {
+    // `j` with Source Control focused is routed to `handle_sc_key`
+    // (`handle_key_dispatch`, `src/core/engine/keys.rs`), never reaching
+    // the editor at all. Shadowing it would run the shared engine on the
+    // editor snapshot while the built-in engine never touched it — a false
+    // "difference" full of buffer text, not a real one.
+    let mut engine = shadow_engine("alpha beta\ngamma delta");
+    engine.sc_has_focus = true;
+    send(&mut engine, "j");
+    let report = engine.vim_shadow_report().unwrap();
+    assert_eq!(report.differences, 0, "{report:?}");
+    assert_eq!(report.compared, 0, "{report:?}");
+    assert_eq!(
+        report.skip_reasons.get("overlay").copied().unwrap_or(0),
+        1,
+        "{report:?}"
+    );
+}
+
+#[test]
 fn vim_shadow_report_summarises_counts_by_key() {
     let mut engine = shadow_engine("alpha beta");
     engine.vim_shadow_install(Box::new(DiffersOnce {

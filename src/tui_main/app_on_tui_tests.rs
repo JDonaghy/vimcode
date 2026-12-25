@@ -1158,6 +1158,46 @@ mod tests {
             );
         }
 
+        /// `:set vim_engine=shadow` plus `:VimShadowReport` must paint a
+        /// comparison summary on the command line through the real `App`
+        /// dispatch path, not just mutate `Engine` state directly the way
+        /// `tests/vim_differential.rs` checks it (`vim_shadow_report()`,
+        /// `engine.message`). Fails on unfixed `develop`, where neither
+        /// `vim_engine` nor `VimShadowReport` exists yet: `:set
+        /// vim_engine=shadow` would paint an "Unknown option" error and
+        /// `:VimShadowReport` an "Unknown command" one, so the screen never
+        /// contains "compared".
+        #[test]
+        fn render_content_paints_vim_shadow_report_via_shell_app() {
+            let mut h = harness_no_sidebar(plain_engine());
+            let driver = &mut h.driver;
+
+            driver.type_char(':');
+            for c in "set vim_engine=shadow".chars() {
+                driver.type_char(c);
+            }
+            driver.press_named(quadraui::NamedKey::Enter);
+
+            driver.type_char('i');
+            for c in "hello".chars() {
+                driver.type_char(c);
+            }
+            driver.press_named(quadraui::NamedKey::Escape);
+
+            driver.type_char(':');
+            for c in "VimShadowReport".chars() {
+                driver.type_char(c);
+            }
+            driver.press_named(quadraui::NamedKey::Enter);
+
+            let screen = driver.screen();
+            assert!(
+                screen.contains("compared"),
+                ":VimShadowReport should paint a comparison summary on the \
+                 command line; screen:\n{screen}"
+            );
+        }
+
         /// Editing the changed line of a diff pane to equal the other side
         /// must repaint with no diff highlight left: the diff is recomputed
         /// from the edited text, not kept from `:diffsplit` time.

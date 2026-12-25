@@ -874,6 +874,38 @@ impl Engine {
             && self.keymap_buf.is_empty()
     }
 
+    /// True when a panel other than the text editor itself currently holds
+    /// keyboard focus, mirroring every intercept `handle_key_dispatch`
+    /// (`src/core/engine/keys.rs`) checks *before* falling through to
+    /// Normal/Insert/Visual-mode buffer editing: quickfix / location-list
+    /// panels (both the legacy `has_focus` flag and a real `WindowLayout`
+    /// leaf via `qf_panel_target`), the debug sidebar, an extension panel
+    /// (whether or not its input field is active), Source Control, Settings,
+    /// Explorer, Search, and a plugin-UI view occupying the active editor
+    /// tab. Any key sent while one of these holds focus never reaches the
+    /// shared engine's view of "the editor", so shadowing it would compare
+    /// the shared engine's edit of the buffer against a built-in engine that
+    /// never touched it — a false difference, not a real one.
+    fn panel_has_keyboard_focus(&self) -> bool {
+        let active_window = self.active_window_id();
+        let loc_has_focus = self
+            .location_lists
+            .get(&active_window)
+            .is_some_and(|l| l.has_focus);
+        self.quickfix.has_focus
+            || loc_has_focus
+            || self.qf_panel_target(active_window).is_some()
+            || self.dap_sidebar_has_focus
+            || self.ext_panel_has_focus
+            || self.sc_has_focus
+            || self.settings_has_focus
+            || self.explorer_has_focus
+            || self.search_has_focus
+            || (self.mode == Mode::Normal
+                && !self.ext_panel_has_focus
+                && self.active_plugin_view_tab().is_some())
+    }
+
     /// Why the key must not be shadowed, if it mustn't: it is routed to a
     /// panel/overlay instead of the editor, or needs a host hook the shared
     /// engine doesn't have yet (completion, abbreviations, auto-indent, user
@@ -896,6 +928,7 @@ impl Engine {
             || self.confirm_sub.is_some()
             || self.spell_suggestions.is_some()
             || self.expr_register_pending.is_some()
+            || self.panel_has_keyboard_focus()
         {
             return Some("overlay");
         }
