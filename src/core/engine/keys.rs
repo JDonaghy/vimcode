@@ -121,9 +121,14 @@ impl Engine {
     ) -> EngineAction {
         let shadowed = self.settings.vim_engine == crate::core::settings::VimEngineKind::Shadow
             && self.vim_shadow_before_key(key_name, unicode, ctrl);
+        let vscode_shadowed =
+            self.vscode_shadow.is_some() && self.vscode_shadow_before_key(key_name, unicode, ctrl);
         let action = self.handle_key_dispatch(key_name, unicode, ctrl);
         if shadowed {
             self.vim_shadow_after_key();
+        }
+        if vscode_shadowed {
+            self.vscode_shadow_after_key();
         }
         self.refresh_diff_if_pair_changed();
         action

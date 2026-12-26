@@ -4439,6 +4439,7 @@ dependencies = [
  "portable-pty",
  "pulldown-cmark",
  "quadraui",
+ "quadraui-edit",
  "quadraui-lua",
  "quadraui-text",
  "quadraui-vim",
