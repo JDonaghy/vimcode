@@ -344,6 +344,16 @@ png = "0.18"
 # 0.1.0 -> 0.1.1), both within quadraui's existing 0.20 line.
 quadraui-vim = "0.1.2"
 quadraui-text = "0.1.1"
+# #2322 (test-only step of #2320): `src/core/vscode_bridge.rs` is the VS
+# Code-mode sibling of `vim_bridge.rs` above — it runs
+# `quadraui_edit::EditEngine` on a snapshot beside `handle_vscode_key`
+# (`src/core/engine/vscode.rs`) and records differences, installed only by
+# `tests/vscode_mode.rs`/`tests/vscode_keybinding_parity.rs` via
+# `Engine::vscode_shadow_install`. Already present in `Cargo.lock`
+# transitively (same `quadraui-editor` chain as `quadraui-vim`/
+# `quadraui-text` above), so this direct dependency resolves without moving
+# the `quadraui` pin.
+quadraui-edit = "0.1.0"
 
 [dev-dependencies]
 # Self-dependency that activates `test-build-guard` (see that feature's
