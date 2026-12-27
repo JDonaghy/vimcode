@@ -229,7 +229,7 @@ test-build-guard = []
 # override works the same way it did against the git dependency, redirecting
 # the build to the local checkout by package name, as long as the local
 # checkout's own `Cargo.toml` version satisfies `^0.14`.
-quadraui = { version = "0.20", features = ["tui", "terminal"] }
+quadraui = { version = "0.25", features = ["tui", "terminal"] }
 # #896: gtk4/pangocairo/gio are ONE version family with quadraui's own
 # gtk4-rs dependency, not three independent bumps. `gtk4-sys` carries
 # `links = "gtk-4"`, so Cargo permits exactly one `gtk4-sys` in the whole
@@ -289,7 +289,7 @@ mlua = { version = "0.9", features = ["lua54", "vendored"] }
 # graph — `quadraui_lua::LuaUi::with_lua` takes ownership of
 # `plugin::PluginManager`'s own `mlua::Lua` and installs `ui.widget`/
 # `ui.tree` onto it, so `vimcode.*` and `ui.*` are globals in the one VM.
-quadraui-lua = { version = "0.20", default-features = false, features = ["lua54", "vendored"] }
+quadraui-lua = { version = "0.25", default-features = false, features = ["lua54", "vendored"] }
 toml = "0.8"
 # #1807: extension manifests declare `requires_vimcode` as a semver
 # requirement string (e.g. ">=0.15.0"); already resolvable transitively
@@ -336,24 +336,19 @@ png = "0.18"
 # `src/core/` dispatches a real keystroke through it yet, so this is
 # test-only reach, not a shipped behaviour change.
 #
-# Both versions were already present in `Cargo.lock` transitively (through
-# `quadraui`'s own `quadraui-editor` dependency), so adding them here as
-# direct dependencies resolves without moving the `quadraui` pin itself —
-# `cargo tree --invert quadraui-vim` confirms the only two packages that
-# bump are `quadraui-vim` and `quadraui-text` themselves (0.1.0 -> 0.1.2 and
-# 0.1.0 -> 0.1.1), both within quadraui's existing 0.20 line.
-quadraui-vim = "0.1.2"
-quadraui-text = "0.1.1"
+# Both are also pulled in transitively by `quadraui`'s own `quadraui-editor`
+# dependency; these direct requirements match the versions that `quadraui`
+# line resolves.
+quadraui-vim = "0.1.3"
+quadraui-text = "0.1.2"
 # #2322 (test-only step of #2320): `src/core/vscode_bridge.rs` is the VS
 # Code-mode sibling of `vim_bridge.rs` above — it runs
 # `quadraui_edit::EditEngine` on a snapshot beside `handle_vscode_key`
 # (`src/core/engine/vscode.rs`) and records differences, installed only by
 # `tests/vscode_mode.rs`/`tests/vscode_keybinding_parity.rs` via
-# `Engine::vscode_shadow_install`. Already present in `Cargo.lock`
-# transitively (same `quadraui-editor` chain as `quadraui-vim`/
-# `quadraui-text` above), so this direct dependency resolves without moving
-# the `quadraui` pin.
-quadraui-edit = "0.1.0"
+# `Engine::vscode_shadow_install`. Also pulled in transitively (same
+# `quadraui-editor` chain as `quadraui-vim`/`quadraui-text` above).
+quadraui-edit = "0.1.1"
 
 [dev-dependencies]
 # Self-dependency that activates `test-build-guard` (see that feature's

@@ -11,7 +11,6 @@ misc:R at eol then BS
 misc:& after &&
 misc:g& after range
 misc:gv after p
-misc:C-l noop
 misc:gqgq
 misc:gwgw
 misc:. after :normal

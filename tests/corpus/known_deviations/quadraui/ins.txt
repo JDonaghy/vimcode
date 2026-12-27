@@ -17,7 +17,6 @@ ins:C-e
 ins:C-n completion
 ins:C-o :s
 ins:C-p completion
-ins:C-r register linewise mid line
 ins:C-r with tab in register
 ins:C-t noet
 ins:C-x C-f filename completion

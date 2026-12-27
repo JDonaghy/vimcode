@@ -12,6 +12,4 @@ undo:arrow breaks undo
 undo:g+ crosses a branch abandoned by u then edit
 undo:g- crosses a branch abandoned by u then edit
 undo:u after :%s cursor
-undo:u after J
 undo:u after o cursor
-undo:u after p

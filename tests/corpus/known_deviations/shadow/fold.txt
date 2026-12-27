@@ -6,24 +6,13 @@
 # Also listed in quadraui/fold.txt: shared-engine gaps already tracked
 # against Neovim there.
 fold:zfap folds paragraph
-fold:zo reopens a closed fold
-fold:za opens a closed fold
-fold:zR opens all folds
-fold:zO opens recursively
-fold:zA recursively toggles nested folds
 fold:zF folds a count of lines
-fold:zx recomputes and clamps a hidden cursor
 fold:zj moves to the defined fold header
 fold:zk moves to the defined fold header
 fold:]z moves to end of open fold
 fold:[z moves to start of open fold
-fold:zd deletes a fold
-fold:zD deletes a fold recursively
 fold:dd on closed fold deletes every line
 fold:yy p on closed fold yanks every line
-fold:J on closed fold joins every line
-fold:C-e with a closed fold in the viewport
-fold:zz then H before a closed fold
 fold:indent:foldlevel1 j skips the closed nested fold
 fold:indent:zc recloses the level-1 fold
 fold:indent:default foldnestmax leaves the level-2 fold closed
@@ -48,6 +37,5 @@ fold:zo then zc recloses the same fold
 fold:za closes an open defined fold
 fold:zM recloses a defined fold
 fold:zC recloses recursively
-fold:zv reveals a cursor hidden by a closed fold
 fold:C-d skips a closed fold in the viewport
 fold:zt then L past a closed fold

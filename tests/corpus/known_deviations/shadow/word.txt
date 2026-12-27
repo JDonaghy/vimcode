@@ -18,6 +18,11 @@ word:]* comment end
 word:[* comment start
 word:]/ comment end
 word:[/ comment start
+# `[`/`]` swallow their next key as an unimplemented two-key chord, so
+# these no longer run `{`/`}`/`M` as a fresh command (JDonaghy/quadraui#3777).
+word:[{
+word:]}
+word:[M previous method end
 word:]# forward to matching #else/#endif
 word:[# backward to matching #if/#else
 word:g0

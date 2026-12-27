@@ -5,11 +5,8 @@ misc:& after &&
 misc:. after :g normal
 misc:. after :normal
 misc:3:s
-misc:3J then u
 misc:: with count
 misc:C then .
-misc:C-c in insert
-misc:C-l noop
 misc:R at eol then BS
 misc:cc on last line indent
 misc:count then : then range

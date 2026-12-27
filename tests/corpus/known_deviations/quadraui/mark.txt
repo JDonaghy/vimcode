@@ -3,4 +3,3 @@ mark:`[ `] after :s
 mark:`] after yank
 mark:c`a
 mark:d'a linewise
-mark:y'a cursor

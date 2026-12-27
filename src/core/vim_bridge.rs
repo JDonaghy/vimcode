@@ -29,7 +29,7 @@
 use std::borrow::Cow;
 
 use quadraui_text::{Edit, EditError, Pos as QPos, RegisterStore, TextBuffer};
-use quadraui_vim::{default_autoindent, default_display_width, HostContext};
+use quadraui_vim::{default_display_width, HostContext, HostHooks};
 
 use super::engine::{Engine, RegType};
 
@@ -162,6 +162,15 @@ impl<'a> RegisterStore for EngineRegisterStore<'a> {
     }
 }
 
+/// The [`HostHooks`] [`host_context`] installs. Every hook keeps
+/// `quadraui_vim`'s default: `'autoindent'` copies the leading whitespace
+/// (`quadraui_vim::default_autoindent`), with no folds, abbreviations,
+/// autopairs or completion engine wired through.
+#[derive(Debug)]
+struct VimcodeHooks;
+
+impl HostHooks for VimcodeHooks {}
+
 /// Builds the [`HostContext`] `quadraui_vim::VimEngine`'s grammar reads from
 /// `engine.settings` — the direct field-for-field mapping, with no
 /// quadraui-side option this crate doesn't already have a setting for.
@@ -183,7 +192,7 @@ pub fn host_context(engine: &Engine) -> HostContext {
     ctx.joinspaces = settings.joinspaces;
     ctx.viewport_rows = engine.view().viewport_lines;
     ctx.display_width = default_display_width;
-    ctx.autoindent = Some(default_autoindent);
+    ctx.hooks = Some(std::rc::Rc::new(VimcodeHooks));
     ctx.nrformats = settings.nrformats.clone();
     ctx.ignorecase = settings.ignorecase;
     ctx.smartcase = settings.smartcase;
@@ -1077,6 +1086,7 @@ impl Engine {
             matches!(
                 e,
                 quadraui_text::Effect::HostCommand(..)
+                    | quadraui_text::Effect::ExCommand(..)
                     | quadraui_text::Effect::Jump { .. }
                     | quadraui_text::Effect::Undo { .. }
                     | quadraui_text::Effect::Redo { .. }

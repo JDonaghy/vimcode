@@ -394,6 +394,20 @@ impl VscodeShadow {
     }
 }
 
+/// Whether the comparison can still represent the state after `effect`
+/// without the host acting on it. Undo-group brackets, messages and mode
+/// names leave the buffer text and primary selection that
+/// [`Engine::vscode_shadow_compare`] checks exactly as the engine left them;
+/// a clipboard round trip, an undo/redo request, a jump or a forwarded
+/// command needs the host to finish the key, so the key is skipped instead.
+fn effect_is_comparable(effect: &quadraui_text::Effect) -> bool {
+    use quadraui_text::Effect;
+    matches!(
+        effect,
+        Effect::UndoGroupBegin | Effect::UndoGroupEnd | Effect::Message(_) | Effect::ModeChanged(_)
+    )
+}
+
 impl Engine {
     /// Installs a fresh [`VscodeShadow`] — the only way one is ever
     /// created; called only by `tests/vscode_mode.rs`'s and
@@ -456,12 +470,9 @@ impl Engine {
         let effects = shadow
             .engine
             .handle_key(key, mods, &mut buf, &mut selections, &ctx);
-        let outcome = if effects.is_empty() {
+        let outcome = if effects.iter().all(effect_is_comparable) {
             Ok((buf_into_rope(buf), *selections.primary()))
         } else {
-            // `Ctrl+C`/`Ctrl+X`/`Ctrl+V`/`Ctrl+G` are already filtered out by
-            // `vscode_shadow_skip_reason` above; any other effect is a
-            // surprise this first integration doesn't expect.
             Err("host_effect")
         };
         shadow.inflight = Some(Inflight { label, outcome });
@@ -637,21 +648,32 @@ mod tests {
 
     #[test]
     fn shadow_records_a_real_difference() {
-        // `Return` always applies smart-indent in vimcode's VS Code mode but
-        // `EditEngine`'s own plain `Enter` never does — a known, expected
-        // gap this bridge's comparison surfaces rather than fixes.
-        let mut engine = test_engine("    abc");
-        engine.view_mut().cursor = crate::core::Cursor { line: 0, col: 7 };
+        // `Return` between an empty `{}` pair: `EditEngine` splits the pair
+        // across three lines (`{`, an indented blank line, `}`), while
+        // vimcode's VS Code mode (auto-indent off by default) breaks the
+        // line once and leaves `}` at its start — a known, expected gap this
+        // bridge's comparison surfaces rather than fixes.
+        let mut engine = test_engine("{}");
+        engine.view_mut().cursor = crate::core::Cursor { line: 0, col: 1 };
         engine.vscode_shadow_install();
-        let before = engine.vscode_shadow_before_key("Return", None, false);
-        assert!(before);
-        // Builtin: smart-indent copies the leading whitespace onto the new line.
-        engine.insert_with_undo(7, "\n    ");
-        engine.view_mut().cursor = crate::core::Cursor { line: 1, col: 4 };
-        engine.vscode_shadow_after_key();
+        engine.handle_key("Return", None, false);
+        assert_eq!(engine.buffer().content.to_string(), "{\n}");
         let report = engine.vscode_shadow_report().unwrap();
-        assert_eq!(report.compared, 1);
+        assert_eq!(report.compared, 1, "{report:?}");
         assert_eq!(report.differences, 1, "{:?}", report.diffs);
+    }
+
+    #[test]
+    fn shadow_compares_typing_through_handle_key() {
+        let mut engine = test_engine("ab");
+        engine.view_mut().cursor = crate::core::Cursor { line: 0, col: 1 };
+        engine.vscode_shadow_install();
+        engine.handle_key("X", Some('X'), false);
+        assert_eq!(engine.buffer().content.to_string(), "aXb");
+        let report = engine.vscode_shadow_report().unwrap();
+        assert_eq!(report.compared, 1, "{report:?}");
+        assert_eq!(report.skipped, 0, "{report:?}");
+        assert_eq!(report.differences, 0, "{:?}", report.diffs);
     }
 
     #[test]
