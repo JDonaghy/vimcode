@@ -6,6 +6,5 @@
 # Also listed in quadraui/bool_opt.txt: shared-engine gaps already tracked
 # against Neovim there.
 bool_opt:nomagic search treats '.' as a literal dot
-bool_opt:cindent alone (no autoindent) indents after '{'
 bool_opt:cindent alone outdents a lone closing brace
 bool_opt:cindent alone moves a typed '#' to column 0

@@ -14,5 +14,3 @@ vb:A on short line padded
 vb:jj$d
 vb:A on empty middle line
 vb:jjy p on shorter
-vb:jIx with CR
-vb:jc with multi chars

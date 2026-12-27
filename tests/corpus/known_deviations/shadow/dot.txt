@@ -20,7 +20,6 @@ dot:g&
 dot:@:
 dot:"1p . . increments
 dot:i<C-w> .
-dot:ofoo<CR>bar .
 
 # Shadow-only: an intermediate state or an unasserted register differs
 # (e.g. the built-in engine leaves "0 unset after a text-object yank, "1
@@ -28,5 +27,4 @@ dot:ofoo<CR>bar .
 # makes it linewise), or the key needs a host hook the shared engine
 # has no equivalent of yet (folds, `<C-o>` mode reporting, macro replay).
 dot:dap .
-dot:ifoo .
 dot:>ip .

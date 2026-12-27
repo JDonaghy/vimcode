@@ -7,18 +7,12 @@
 # against Neovim there.
 reg:": last cmd
 reg:"/ last search
-reg:i C-r a
-reg:i C-r "
-reg:i C-r 0
-reg:i C-r a linewise
 reg:"ayy "ap count in visual
-reg:C-r = in insert
 
 # Shadow-only: an intermediate state or an unasserted register differs
 # (e.g. the built-in engine leaves "0 unset after a text-object yank, "1
 # unset after a multi-line delete, or a register charwise where Neovim
 # makes it linewise), or the key needs a host hook the shared engine
 # has no equivalent of yet (folds, `<C-o>` mode reporting, macro replay).
-reg:". insert register
 reg:yiw viwp swaps
 reg:viw"_dP

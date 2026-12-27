@@ -17,7 +17,6 @@ mark:y'a cursor
 # has no equivalent of yet (folds, `<C-o>` mode reporting, macro replay).
 mark:`< after v
 mark:'< after v
-mark:'a after text insert above
 jump:g;
 jump:g; g;
 jump:g; g; g,

@@ -923,6 +923,12 @@ pub trait ShadowEngine {
     fn resync(&mut self, mode: quadraui_vim::Mode, selections: quadraui_text::Selections);
 
     fn set_scroll_top(&mut self, scroll_top: usize);
+
+    /// How the last key resolved — [`quadraui_text::KeyOutcome::Unhandled`]
+    /// for a chord the host runs itself (a fold command).
+    fn last_key_outcome(&self) -> quadraui_text::KeyOutcome {
+        quadraui_text::KeyOutcome::Consumed
+    }
 }
 
 impl ShadowEngine for quadraui_vim::VimEngine {
@@ -958,6 +964,10 @@ impl ShadowEngine for quadraui_vim::VimEngine {
 
     fn set_scroll_top(&mut self, scroll_top: usize) {
         quadraui_vim::VimEngine::set_scroll_top(self, scroll_top);
+    }
+
+    fn last_key_outcome(&self) -> quadraui_text::KeyOutcome {
+        quadraui_vim::VimEngine::last_key_outcome(self)
     }
 }
 
@@ -1369,9 +1379,10 @@ impl Engine {
     }
 
     /// Why the key must not be shadowed, if it mustn't: it is routed to a
-    /// panel/overlay instead of the editor, or needs a host hook the shared
-    /// engine doesn't have yet (completion, abbreviations, auto-indent, user
-    /// mappings, macro replay).
+    /// panel/overlay instead of the editor, or to something the shared
+    /// engine has no equivalent of (user mappings, macro replay).
+    /// Completion, abbreviations and auto-indent are compared: the shared
+    /// engine reaches vimcode's own through [`VimcodeHooks`].
     fn shadow_skip_reason(
         &self,
         key_name: &str,
@@ -1413,23 +1424,6 @@ impl Engine {
                     .any(|km| km.keys.contains(&encoded))
             {
                 return Some("mapping");
-            }
-        }
-        if matches!(self.mode, Mode::Insert | Mode::Replace) {
-            if self.completion_idx.is_some() && key_name != "Escape" {
-                return Some("completion");
-            }
-            if ctrl && matches!(unicode, Some('n' | 'p' | 'x' | 'r')) {
-                return Some("completion");
-            }
-            if matches!(key_name, "Return" | "KP_Enter")
-                && (self.settings.auto_indent || self.settings.smartindent)
-            {
-                return Some("autoindent");
-            }
-            let keyword = unicode.is_some_and(|c| c.is_alphanumeric() || c == '_');
-            if !self.settings.abbreviations.is_empty() && !keyword {
-                return Some("abbreviation");
             }
         }
         None
@@ -1549,6 +1543,15 @@ impl Engine {
         if host_effect {
             shadow.inflight = Some(skip("host_effect"));
             return true;
+        }
+        // A fold chord the shared engine leaves to its host: what it does
+        // is the built-in engine's own fold command, so there is nothing
+        // to compare until the chord completes and the engines resync.
+        if let quadraui_text::KeyOutcome::Unhandled(chord) = shadow.engine.last_key_outcome() {
+            if is_host_chord(&chord) {
+                shadow.inflight = Some(skip("host_chord"));
+                return true;
+            }
         }
         let sel = *shadow.engine.selections().primary();
         let crate_after = ShadowState {
@@ -1758,6 +1761,43 @@ mod tests {
         let ctx = host_context(&engine);
         assert_eq!(ctx.shiftwidth, 2);
         assert!(ctx.expandtab);
+    }
+
+    #[test]
+    fn fold_query_reports_only_a_closed_fold_and_reads_it_live() {
+        let mut engine = test_engine("a\nb\nc\nd");
+        let ctx = host_context(&engine);
+        let hooks = ctx.hooks.clone().unwrap();
+        assert_eq!(hooks.fold_query(QPos::new(1, 0)), None);
+        engine.view_mut().close_fold(1, 2);
+        let hooks = host_context(&engine).hooks.unwrap();
+        assert_eq!(
+            hooks.fold_query(QPos::new(2, 0)),
+            Some(QRange::new(QPos::new(1, 0), QPos::new(2, 0)))
+        );
+        assert_eq!(hooks.fold_query(QPos::new(3, 0)), None);
+    }
+
+    #[test]
+    fn only_abbreviation_fold_and_option_commands_are_forwarded() {
+        assert!(is_host_ex_command("iabbrev teh the"));
+        assert!(is_host_ex_command("2,3fold"));
+        assert!(is_host_ex_command("set ts=8"));
+        assert!(!is_host_ex_command("%s/a/b/"));
+        assert!(!is_host_ex_command("q"));
+    }
+
+    #[test]
+    fn fold_chords_and_fold_motions_go_to_the_host() {
+        let k = |c| (Key::Char(c), Modifiers::default());
+        assert!(is_host_chord(&[k('z'), k('o')]));
+        assert!(is_host_chord(&[k('3'), k('z'), k('F')]));
+        assert!(is_host_chord(&[k('['), k('z')]));
+        assert!(!is_host_chord(&[k('g'), k('t')]));
+        assert!(!is_host_chord(&[
+            k('z'),
+            (Key::Named(NamedKey::Escape), Modifiers::default())
+        ]));
     }
 
     #[test]
