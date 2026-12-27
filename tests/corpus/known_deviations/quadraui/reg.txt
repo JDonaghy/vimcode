@@ -9,8 +9,3 @@ reg:"= expr
 reg:"a in :normal
 reg:"ayy "ap count in visual
 reg:C-r = in insert
-reg:i C-r "
-reg:i C-r 0
-reg:i C-r a
-reg:i C-r a linewise
-reg:p from "1 then u then "2p

@@ -567,6 +567,7 @@ pub fn divider_to_split(
         ratio,
         first_min: 0.0,
         second_min: 0.0,
+        divider: Default::default(),
     };
     (split, rect)
 }

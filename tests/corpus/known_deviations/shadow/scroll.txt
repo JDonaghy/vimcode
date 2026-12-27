@@ -5,8 +5,6 @@
 
 # Also listed in quadraui/scroll.txt: shared-engine gaps already tracked
 # against Neovim there.
-scroll:dL
-scroll:dH
 scroll:dM
 scroll:so=5 30G H
 scroll:so=5 C-e

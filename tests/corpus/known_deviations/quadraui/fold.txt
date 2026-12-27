@@ -1,8 +1,9 @@
 # Labels in tests/corpus/fold.toml that Quadraui does not yet match.
 # HostContext::fold_query stays None in this first integration (see
-# src/core/vim_bridge.rs): fold-aware motions have nothing to query.
-fold:C-e with a closed fold in the viewport
-fold:J on closed fold joins every line
+# src/core/vim_bridge.rs): fold-aware motions have nothing to query, and
+# `zf{motion}` consumes its motion without creating a fold, so a later
+# `j`/`Ctrl-D`/`L` steps over lines a closed fold would hide.
+fold:C-d skips a closed fold in the viewport
 fold:[z moves to start of open fold
 fold:]z moves to end of open fold
 fold:dd on closed fold deletes every line
@@ -21,16 +22,15 @@ fold:marker:set fdm=marker via :set
 fold:marker:zM recloses after zR
 fold:marker:zc recloses the level-1 fold
 fold:yy p on closed fold yanks every line
-fold:zA recursively toggles nested folds
-fold:zD deletes a fold recursively
+fold:zC recloses recursively
 fold:zF folds a count of lines
-fold:zO opens recursively
-fold:zR opens all folds
-fold:za opens a closed fold
-fold:zd deletes a fold
+fold:zM recloses a defined fold
+fold:za closes an open defined fold
+fold:zf2j hides two lines
 fold:zfap folds paragraph
+fold:zfj hides one line
 fold:zj moves to the defined fold header
 fold:zk moves to the defined fold header
-fold:zo reopens a closed fold
-fold:zx recomputes and clamps a hidden cursor
+fold:zo then zc recloses the same fold
+fold:zt then L past a closed fold
 fold:zz then H before a closed fold
