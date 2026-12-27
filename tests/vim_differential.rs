@@ -260,6 +260,62 @@ fn shadow_resynchronises_so_one_divergence_is_logged_once() {
     assert_eq!(engine.cursor().col, 10);
 }
 
+/// Whole Insert/Replace sessions, each repeated by `.`, run through both
+/// engines with every key compared — including the Insert-mode keys the
+/// shadow engine reaches vimcode's own logic for through its host hooks.
+#[test]
+fn shadow_compares_whole_insert_sessions_and_their_dot_repeat() {
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "one two\nthree four",
+            "ciwfoo<Esc>w.",
+            "foo foo\nthree four",
+        ),
+        ("ab\ncd", "3ix<Esc>j0.", "xxxab\nxxxcd"),
+        ("ab\ncd", "Ayz<Esc>j.", "abyz\ncdyz"),
+        ("ab\ncd", "onew<Esc>j.", "ab\nnew\ncd\nnew"),
+        ("abcd\nefgh", "RXY<Esc>j0.", "XYcd\nXYgh"),
+        ("abc\ndef\nghi", "l<C-v>jI-<Esc>j.", "a-bc\nd--ef\ng-hi"),
+    ];
+    for (text, keys, want) in cases {
+        let mut engine = shadow_engine(text);
+        send(&mut engine, keys);
+        assert_eq!(engine.buffer().to_string(), *want, "{keys}");
+        let report = engine.vim_shadow_report().unwrap();
+        assert_eq!(
+            report.differences,
+            0,
+            "{keys}: {report:?}\n{:?}",
+            engine.vim_shadow_entries()
+        );
+        assert_eq!(report.skipped, 0, "{keys}: every key compared — {report:?}");
+        assert!(report.compared >= keys.len() / 2, "{keys}: {report:?}");
+    }
+}
+
+/// The Insert-mode keys shadow mode used to skip — `<CR>` with
+/// auto-indent, an abbreviation trigger, `Ctrl-N` — are compared now.
+#[test]
+fn shadow_compares_autoindent_abbreviation_and_completion_keys() {
+    let mut engine = shadow_engine("if x {\nfoobar\nf");
+    engine.settings.smartindent = true;
+    engine.settings.abbreviations = vec!["i teh the".to_string()];
+    engine.rebuild_user_abbrevs();
+    send(&mut engine, "A<CR>teh <Esc>GA<C-n><Esc>");
+    assert_eq!(
+        engine.buffer().to_string(),
+        "if x {\n    the \nfoobar\nfoobar"
+    );
+    let report = engine.vim_shadow_report().unwrap();
+    assert_eq!(
+        report.differences,
+        0,
+        "{report:?}\n{:?}",
+        engine.vim_shadow_entries()
+    );
+    assert_eq!(report.skipped, 0, "{report:?}");
+}
+
 #[test]
 fn shadow_skips_ex_commands_and_counts_them() {
     let mut engine = shadow_engine("a\nb\nc");

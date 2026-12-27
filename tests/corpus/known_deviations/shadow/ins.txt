@@ -20,11 +20,7 @@ ins:S-Right word fwd
 ins:C-Left wraps line
 ins:C-Left then dot
 ins:C-Left in macro
-ins:A with count and CR
-ins:C-r register linewise mid line
 ins:C-r with tab in register
-ins:C-x C-l line completion
-ins:C-x C-f filename completion
 ins:BS join with autoindent
 
 # Shadow-only: an intermediate state or an unasserted register differs
@@ -39,7 +35,4 @@ ins:C-o $ then type
 ins:A C-o h
 ins:C-o with count
 ins:C-o p
-ins:C-a reinsert
-ins:CR then Esc removes autoindent
 ins:Down Down col memory
-ins:3ix Left y

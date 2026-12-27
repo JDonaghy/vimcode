@@ -5,7 +5,6 @@
 
 # Also listed in quadraui/op.txt: shared-engine gaps already tracked
 # against Neovim there.
-op:cc noautoindent
 op:d;
 op:d,
 op:d'a
@@ -23,7 +22,6 @@ op:Vgq
 op:!Gsort
 op:!!tr
 op:2O
-op:o noai
 op:dvj charwise force
 op:dVw linewise force
 op:dVj linewise force
@@ -49,6 +47,3 @@ op:g~iw
 op:gUap
 op:gUiw then w .
 op:>ip
-op:o x CR esc no trailing ws
-op:3iab
-op:2i with CR

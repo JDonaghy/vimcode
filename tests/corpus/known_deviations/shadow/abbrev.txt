@@ -1,0 +1,7 @@
+# Labels in tests/corpus/abbrev.toml whose keys make the built-in engine and
+# quadraui_vim differ under vim_engine = "shadow" (tests/vim_differential.rs).
+
+# Also listed in quadraui/abbrev.txt: HostHooks::abbrev_lookup receives only
+# the run of same-class characters before the cursor, so an end-id
+# abbreviation ("#i") is looked up as "i" and never matches.
+abbrev:end-id expands on trigger char

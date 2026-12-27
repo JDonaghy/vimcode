@@ -2029,6 +2029,86 @@ mod tests {
         assert_eq!(driver.lines(), vec!["ab".to_string()]);
     }
 
+    /// A closed fold is one line to the shared engine through
+    /// `vim_bridge`'s `fold_query` hook: `j`/`k` step over it, and `dd` on
+    /// its header deletes every line inside it. The fold is made by `zfj`,
+    /// which `vim_bridge::feed_key` hands to vimcode's own fold operator.
+    #[test]
+    fn quadraui_motions_treat_a_closed_fold_as_one_line() {
+        let lines: Vec<String> = ["one", "two", "three", "four", "five"]
+            .iter()
+            .map(|l| l.to_string())
+            .collect();
+        let run = |keys: &str| {
+            Quadraui::run(&Fixture {
+                label: format!("self-test:quadraui-fold {keys}"),
+                lines: lines.clone(),
+                selections: vec![Selection::cursor(Pos::new(1, 0))],
+                keys: keys.to_string(),
+                setup: String::new(),
+                expect: Expect::default(),
+            })
+        };
+
+        // `zfj` folds lines 1-2; `j` from the fold lands on line 3.
+        let down = run("zfjj");
+        assert_eq!(down.selections(), vec![Selection::cursor(Pos::new(3, 0))]);
+
+        // `k` from line 3 lands on the fold's header, not inside it.
+        let up = run("zfjjk");
+        assert_eq!(up.selections(), vec![Selection::cursor(Pos::new(1, 0))]);
+
+        // `k` from above the fold and back down skips it the other way.
+        let over = run("zfjkjj");
+        assert_eq!(over.selections(), vec![Selection::cursor(Pos::new(3, 0))]);
+
+        // `dd` on the closed fold deletes both of its lines.
+        let deleted = run("zfjdd");
+        assert_eq!(deleted.lines(), vec!["one", "four", "five"]);
+
+        // Opened again with `zo`, the same lines are stepped through one by one.
+        let opened = run("zfjzoj");
+        assert_eq!(opened.selections(), vec![Selection::cursor(Pos::new(2, 0))]);
+    }
+
+    /// Insert-mode host hooks through [`Quadraui`]: `<CR>` takes its indent
+    /// from vimcode's `'smartindent'` rules, `:iabbrev` expands, and
+    /// `Ctrl-N` completes a word from the buffer — each repeated by `.`.
+    #[test]
+    fn quadraui_insert_hooks_reach_vimcode_logic() {
+        let run = |lines: &[&str], keys: &str, setup: &str| {
+            Quadraui::run(&Fixture {
+                label: format!("self-test:quadraui-hooks {keys}"),
+                lines: lines.iter().map(|l| l.to_string()).collect(),
+                selections: vec![Selection::cursor(Pos::new(0, 0))],
+                keys: keys.to_string(),
+                setup: setup.to_string(),
+                expect: Expect::default(),
+            })
+        };
+
+        let indent = run(
+            &["if x {"],
+            "A<CR>y<Esc>",
+            "vim.o.smartindent=true\nvim.o.shiftwidth=4\nvim.o.expandtab=true",
+        );
+        assert_eq!(indent.lines(), vec!["if x {", "    y"]);
+
+        let abbrev = run(&[""], ":iabbrev teh the<CR>iteh <Esc>", "");
+        assert_eq!(abbrev.lines(), vec!["the "]);
+
+        let completed = run(&["foobar", "f"], "jA<C-n><Esc>", "");
+        assert_eq!(completed.lines(), vec!["foobar", "foobar"]);
+        assert_eq!(
+            completed.selections(),
+            vec![Selection::cursor(Pos::new(1, 5))]
+        );
+
+        // `.` replays the completion as part of the insert session.
+        let repeated = run(&["foobar", "f", "f"], "jA<C-n><Esc>j.", "");
+        assert_eq!(repeated.lines(), vec!["foobar", "foobar", "foobar"]);
+    }
+
     /// [`char_col_to_byte`]/[`byte_col_to_char`] round-trip every char
     /// column of a line, on the three multi-byte shapes
     /// `tests/corpus/README.md`'s byte→char rule calls out: a 2-byte
