@@ -677,39 +677,31 @@ impl Engine {
     /// trigger an indent increase for the next line.  Language-aware: handles
     /// `{`/`(`/`[` for C-family, `:` for Python, `do`/`then` for Lua/Ruby/Shell.
     fn line_triggers_indent(&self, trimmed: &str) -> bool {
-        if trimmed.ends_with('{') || trimmed.ends_with('(') || trimmed.ends_with('[') {
-            return true;
-        }
-        let lang = self
-            .buffer_manager
+        line_triggers_indent_for(trimmed, self.active_language_id().as_deref())
+    }
+
+    /// The LSP language id of the active buffer's file, if it has one.
+    fn active_language_id(&self) -> Option<String> {
+        self.buffer_manager
             .get(self.active_buffer_id())
             .and_then(|s| s.file_path.as_ref())
-            .and_then(|p| crate::core::lsp::language_id_from_path(p));
-        let lang_str = lang.as_deref().unwrap_or("");
-        let stripped = trimmed.trim();
+            .and_then(|p| crate::core::lsp::language_id_from_path(p))
+    }
 
-        if lang_str == "python" && trimmed.ends_with(':') {
-            return true;
+    /// The rules [`Self::smart_indent_for_newline`] applies, captured from
+    /// the current settings and active buffer so they can be evaluated
+    /// against a line's text alone (the `quadraui_vim` autoindent hook in
+    /// `src/core/vim_bridge.rs`).
+    pub(crate) fn newline_indent_rules(&self) -> NewlineIndentRules {
+        NewlineIndentRules {
+            enabled: self.settings.auto_indent
+                || self.settings.smartindent
+                || self.settings.cindent,
+            cindent: self.settings.cindent,
+            shift_width: self.effective_shift_width(),
+            expand_tab: self.settings.expand_tab,
+            language: self.active_language_id(),
         }
-        if matches!(lang_str, "lua" | "ruby" | "shellscript" | "bash")
-            && (stripped.ends_with(" do")
-                || stripped == "do"
-                || stripped.ends_with(" then")
-                || stripped == "then")
-        {
-            return true;
-        }
-        if lang_str == "ruby"
-            && (stripped.ends_with(" def")
-                || stripped.ends_with(" class")
-                || stripped.ends_with(" module")
-                || stripped.ends_with(" if")
-                || stripped.ends_with(" unless")
-                || stripped.ends_with(" begin"))
-        {
-            return true;
-        }
-        false
     }
 
     pub(crate) fn auto_indent_lines(&mut self, line: usize, count: usize, changed: &mut bool) {
@@ -3770,57 +3762,12 @@ impl Engine {
     /// Compute the indent string for a new line inserted after `line_idx`.
     /// When `auto_indent` is on this copies the previous line's indent *and*
     /// adds an extra indent level when the line ends with an indent-trigger
-    /// (language-aware via `line_triggers_indent`). `'cindent'` (#1207)
-    /// supersedes this entirely when set — see [`Self::cindent_indent_for_newline`
-    /// and `:h 'cindent'`: "'cindent' ... overrules 'smartindent'".
+    /// (language-aware via `line_triggers_indent_for`). `'cindent'`
+    /// supersedes this entirely when set — see [`NewlineIndentRules`] and
+    /// `:h 'cindent'`: "'cindent' ... overrules 'smartindent'".
     pub(crate) fn smart_indent_for_newline(&self, line_idx: usize) -> String {
-        if !(self.settings.auto_indent || self.settings.smartindent || self.settings.cindent) {
-            return String::new();
-        }
-        if self.settings.cindent {
-            return self.cindent_indent_for_newline(line_idx);
-        }
-        let base = self.get_line_indent_str(line_idx);
         let line_text: String = self.buffer().content.line(line_idx).chars().collect();
-        let trimmed = line_text.trim_end_matches(['\n', '\r']);
-
-        if self.line_triggers_indent(trimmed) {
-            let sw = self.effective_shift_width();
-            let extra = if self.settings.expand_tab {
-                " ".repeat(sw)
-            } else {
-                "\t".to_string()
-            };
-            format!("{}{}", base, extra)
-        } else {
-            base
-        }
-    }
-
-    /// `'cindent'`'s counterpart to [`Self::smart_indent_for_newline`]
-    /// — a deliberately simple C-aware subset, not the much richer rule set
-    /// `:h 'cindent'` describes: indent one `'shiftwidth'` further after a
-    /// line ending in `{`, otherwise copy the previous line's indent
-    /// verbatim. Unlike `'smartindent'`, this does **not** consult
-    /// `line_triggers_indent`'s language-aware triggers (Python `:`,
-    /// Lua/Ruby/Shell `do`/`then`, ...) — those are `'smartindent'`'s
-    /// behaviour, and `'cindent'` replaces it rather than layering on top,
-    /// per `:h 'cindent'`.
-    fn cindent_indent_for_newline(&self, line_idx: usize) -> String {
-        let base = self.get_line_indent_str(line_idx);
-        let line_text: String = self.buffer().content.line(line_idx).chars().collect();
-        let trimmed = line_text.trim_end_matches(['\n', '\r']);
-        if trimmed.trim_end().ends_with('{') {
-            let sw = self.effective_shift_width();
-            let extra = if self.settings.expand_tab {
-                " ".repeat(sw)
-            } else {
-                "\t".to_string()
-            };
-            format!("{}{}", base, extra)
-        } else {
-            base
-        }
+        self.newline_indent_rules().indent_after(&line_text)
     }
 
     /// Check whether a closing character (`}`, `)`, `]`) just typed on a
@@ -4001,42 +3948,9 @@ impl Engine {
         let cursor_line = self.view().cursor.line;
         let cursor_col = self.view().cursor.col;
         let cursor_pos = self.buffer().line_to_char(cursor_line) + cursor_col;
-        let total = self.buffer().len_chars().max(1);
-        let mut best_dist: std::collections::HashMap<String, usize> = Default::default();
-        let mut abs = 0usize;
-        for line_idx in 0..self.buffer().len_lines() {
-            let text: String = self.buffer().content.line(line_idx).chars().collect();
-            let chars: Vec<char> = text.chars().collect();
-            let len = chars.len();
-            let mut i = 0usize;
-            while i < len {
-                if self.is_word_char(chars[i]) {
-                    let start = i;
-                    while i < len && self.is_word_char(chars[i]) {
-                        i += 1;
-                    }
-                    let word: String = chars[start..i].iter().collect();
-                    if word.starts_with(prefix) && word != prefix {
-                        let occ_pos = abs + start;
-                        let dist = if occ_pos >= cursor_pos {
-                            occ_pos - cursor_pos
-                        } else {
-                            occ_pos + total - cursor_pos
-                        };
-                        best_dist
-                            .entry(word)
-                            .and_modify(|d| *d = (*d).min(dist))
-                            .or_insert(dist);
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            abs += len;
-        }
-        let mut v: Vec<(String, usize)> = best_dist.into_iter().collect();
-        v.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-        v.into_iter().map(|(w, _)| w).collect()
+        let lines = (0..self.buffer().len_lines())
+            .map(|i| self.buffer().content.line(i).chars().collect::<Vec<char>>());
+        word_completions_in_lines(lines, cursor_pos, prefix, |c| self.is_word_char(c))
     }
 
     /// Delete the previously inserted candidate (or prefix), insert the new
@@ -8290,4 +8204,131 @@ pub(crate) fn addsub_in_line(
     }
     lead.push_str(&digits);
     Some((col, len, lead))
+}
+
+/// Whether a line ending in `trimmed` opens a block that indents the next
+/// line, for a buffer in `language` (an LSP language id): `{`/`(`/`[` for
+/// every language, `:` for Python, `do`/`then` for Lua/Ruby/Shell, and
+/// Ruby's block keywords.
+fn line_triggers_indent_for(trimmed: &str, language: Option<&str>) -> bool {
+    if trimmed.ends_with('{') || trimmed.ends_with('(') || trimmed.ends_with('[') {
+        return true;
+    }
+    let lang_str = language.unwrap_or("");
+    let stripped = trimmed.trim();
+
+    if lang_str == "python" && trimmed.ends_with(':') {
+        return true;
+    }
+    if matches!(lang_str, "lua" | "ruby" | "shellscript" | "bash")
+        && (stripped.ends_with(" do")
+            || stripped == "do"
+            || stripped.ends_with(" then")
+            || stripped == "then")
+    {
+        return true;
+    }
+    lang_str == "ruby"
+        && (stripped.ends_with(" def")
+            || stripped.ends_with(" class")
+            || stripped.ends_with(" module")
+            || stripped.ends_with(" if")
+            || stripped.ends_with(" unless")
+            || stripped.ends_with(" begin"))
+}
+
+/// `'autoindent'`/`'smartindent'`/`'cindent'` as [`Engine::smart_indent_for_newline`]
+/// applies them, detached from the engine: [`Self::indent_after`] computes
+/// a new line's indent from the text of the line it follows.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct NewlineIndentRules {
+    /// Any of `'autoindent'`, `'smartindent'` or `'cindent'` is set.
+    pub enabled: bool,
+    /// `'cindent'`, which overrules `'smartindent'` (`:h 'cindent'`).
+    pub cindent: bool,
+    pub shift_width: usize,
+    pub expand_tab: bool,
+    /// The buffer's LSP language id, for the language-aware triggers.
+    pub language: Option<String>,
+}
+
+impl NewlineIndentRules {
+    /// The indent a line opened after `line_text` starts with.
+    ///
+    /// `'cindent'` is a deliberately simple C-aware subset, not the much
+    /// richer rule set `:h 'cindent'` describes: one `'shiftwidth'` further
+    /// after a line ending in `{`, otherwise the previous line's indent.
+    /// Otherwise the previous line's indent is copied, plus one level when
+    /// the line opens a block ([`line_triggers_indent_for`]).
+    pub fn indent_after(&self, line_text: &str) -> String {
+        if !self.enabled {
+            return String::new();
+        }
+        let base: String = line_text
+            .chars()
+            .take_while(|&c| c == ' ' || c == '\t')
+            .collect();
+        let trimmed = line_text.trim_end_matches(['\n', '\r']);
+        let opens_block = if self.cindent {
+            trimmed.trim_end().ends_with('{')
+        } else {
+            line_triggers_indent_for(trimmed, self.language.as_deref())
+        };
+        if !opens_block {
+            return base;
+        }
+        let extra = if self.expand_tab {
+            " ".repeat(self.shift_width)
+        } else {
+            "\t".to_string()
+        };
+        format!("{base}{extra}")
+    }
+}
+
+/// Every distinct keyword in `lines` (each line's chars, trailing newline
+/// included) that extends `prefix`, nearest-first scanning forward from the
+/// absolute char offset `cursor_pos` and wrapping — Vim's `Ctrl-N` order.
+/// Ties sort alphabetically.
+pub(crate) fn word_completions_in_lines(
+    lines: impl Iterator<Item = Vec<char>>,
+    cursor_pos: usize,
+    prefix: &str,
+    is_word_char: impl Fn(char) -> bool,
+) -> Vec<String> {
+    let lines: Vec<Vec<char>> = lines.collect();
+    let total = lines.iter().map(Vec::len).sum::<usize>().max(1);
+    let mut best_dist: std::collections::HashMap<String, usize> = Default::default();
+    let mut abs = 0usize;
+    for chars in &lines {
+        let len = chars.len();
+        let mut i = 0usize;
+        while i < len {
+            if is_word_char(chars[i]) {
+                let start = i;
+                while i < len && is_word_char(chars[i]) {
+                    i += 1;
+                }
+                let word: String = chars[start..i].iter().collect();
+                if word.starts_with(prefix) && word != prefix {
+                    let occ_pos = abs + start;
+                    let dist = if occ_pos >= cursor_pos {
+                        occ_pos - cursor_pos
+                    } else {
+                        occ_pos + total - cursor_pos
+                    };
+                    best_dist
+                        .entry(word)
+                        .and_modify(|d| *d = (*d).min(dist))
+                        .or_insert(dist);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        abs += len;
+    }
+    let mut v: Vec<(String, usize)> = best_dist.into_iter().collect();
+    v.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    v.into_iter().map(|(w, _)| w).collect()
 }

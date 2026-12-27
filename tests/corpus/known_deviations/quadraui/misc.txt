@@ -6,9 +6,7 @@ misc:. after :g normal
 misc:. after :normal
 misc:3:s
 misc:: with count
-misc:C then .
 misc:R at eol then BS
-misc:cc on last line indent
 misc:count then : then range
 misc:dot after @: 
 misc:g& after range

@@ -5,9 +5,3 @@
 scroll:dM
 scroll:so=5 30G H
 scroll:so=5 C-e
-scroll:zH scrolls a half screenwidth left
-scroll:zL scrolls a half screenwidth right
-scroll:ze scrolls so cursor is at the right edge
-scroll:zh scrolls view left and pulls the cursor into it
-scroll:zl scrolls view right and pulls the cursor into it
-scroll:zs scrolls so cursor is at the left edge
