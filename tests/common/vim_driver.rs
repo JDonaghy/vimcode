@@ -581,7 +581,6 @@ fn quadraui_mode_name(mode: quadraui_vim::Mode) -> &'static str {
 pub struct Quadraui {
     engine: Engine,
     vim: quadraui_vim::VimEngine,
-    ctx: quadraui_vim::HostContext,
     /// Whether an undo group opened by a previous keystroke (an Insert/
     /// Replace session, a `.`/macro replay still in progress) is still
     /// open — see `vim_bridge::feed_key`'s own doc comment.
@@ -609,7 +608,6 @@ impl VimDriver for Quadraui {
         apply_selection(&mut engine, &fixture.selections);
         engine.ensure_cursor_visible();
 
-        let ctx = vimcode_core::core::vim_bridge::host_context(&engine);
         // Read the selection/mode straight back off `engine` rather than
         // re-deriving it from `fixture.selections` a second time, so this
         // driver's starting `VimEngine` state can never drift from what
@@ -632,7 +630,6 @@ impl VimDriver for Quadraui {
         Self {
             engine,
             vim,
-            ctx,
             session_open: false,
         }
     }
@@ -643,7 +640,6 @@ impl VimDriver for Quadraui {
             vimcode_core::core::vim_bridge::feed_key(
                 &mut self.engine,
                 &mut self.vim,
-                &self.ctx,
                 &mut self.session_open,
                 key,
                 mods,

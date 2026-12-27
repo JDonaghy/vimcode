@@ -1,36 +1,3 @@
 # Labels in tests/corpus/fold.toml that Quadraui does not yet match.
-# HostContext::fold_query stays None in this first integration (see
-# src/core/vim_bridge.rs): fold-aware motions have nothing to query, and
-# `zf{motion}` consumes its motion without creating a fold, so a later
-# `j`/`Ctrl-D`/`L` steps over lines a closed fold would hide.
-fold:C-d skips a closed fold in the viewport
-fold:[z moves to start of open fold
-fold:]z moves to end of open fold
-fold:dd on closed fold deletes every line
-fold:ex::fold creates and closes a manual fold
-fold:ex::foldclose! on a nested range closes every level
-fold:ex::folddoclosed only touches lines inside the closed fold
-fold:ex::folddoopen only touches lines outside the closed fold
-fold:indent:default foldnestmax leaves the level-2 fold closed
-fold:indent:foldlevel1 j skips the closed nested fold
-fold:indent:zc recloses the level-1 fold
-fold:marker:custom foldmarker pair
-fold:marker:foldlevel0 j crosses the whole outer fold
-fold:marker:foldlevel1 j skips the closed nested fold
-fold:marker:foldlevel1 j steps to the nested fold header
-fold:marker:set fdm=marker via :set
-fold:marker:zM recloses after zR
-fold:marker:zc recloses the level-1 fold
-fold:yy p on closed fold yanks every line
-fold:zC recloses recursively
-fold:zF folds a count of lines
-fold:zM recloses a defined fold
-fold:za closes an open defined fold
-fold:zf2j hides two lines
-fold:zfap folds paragraph
-fold:zfj hides one line
-fold:zj moves to the defined fold header
-fold:zk moves to the defined fold header
-fold:zo then zc recloses the same fold
-fold:zt then L past a closed fold
-fold:zz then H before a closed fold
+# (None: fold_query reports the window's closed folds, and the fold
+# commands quadraui_vim leaves unhandled run through vimcode's own.)

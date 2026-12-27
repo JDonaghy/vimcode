@@ -7288,6 +7288,7 @@ pub use ext_panel::ExtSidebarKeyResult;
 mod keys;
 mod lsp_ops;
 mod motions;
+pub(crate) use motions::{word_completions_in_lines, NewlineIndentRules};
 mod panels;
 mod picker;
 mod plugins;

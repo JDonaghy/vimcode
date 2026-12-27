@@ -1,33 +1,35 @@
 # Labels in tests/corpus/ins.toml that Quadraui does not yet match.
-# Mostly Insert-mode features quadraui_vim doesn't implement yet
-# (completion Ctrl-n/Ctrl-p/Ctrl-x variants, Ctrl-Left/Ctrl-Right word
-# motions, softtabstop) or that need a ':'-command (see ex.txt).
-ins:A with count and CR
-ins:BS join with autoindent
+# Insert-mode features quadraui_vim 0.1.3 does not implement: none of these
+# goes through a host hook src/core/vim_bridge.rs could supply.
+
+# 'smarttab'/'softtabstop' are not HostContext options: <Tab>/<BS> work in
+# single 'tabstop' columns.
 ins:BS mid indent
 ins:BS over indent (nvim smarttab)
 ins:BS over softtabstop removes a whole soft-tab
+ins:Tab at start (smarttab)
+ins:Tab uses softtabstop not tabstop
+# <BS> over an autoindent at the start of a line joins it to the previous
+# line, keeping the indent (Neovim deletes the indent first).
+ins:BS join with autoindent
+# Ctrl-Left/Ctrl-Right/Shift-Left/Shift-Right word motions in Insert.
 ins:C-Left in macro
 ins:C-Left then dot
 ins:C-Left word back
 ins:C-Left wraps line
 ins:C-Right last word
 ins:C-Right word fwd
-ins:C-e
-ins:C-n completion
-ins:C-o :s
-ins:C-p completion
-ins:C-r with tab in register
-ins:C-t noet
-ins:C-x C-f filename completion
-ins:C-x C-l line completion
-ins:C-y
-ins:CR CR keeps prev line empty
 ins:S-Left word back
 ins:S-Right word fwd
-ins:Tab at start (nosmarttab)
-ins:Tab mid line ts8
-ins:Tab uses softtabstop not tabstop
-ins:typing prefix then CR no completion
-ins:typing prefix then Esc
-ins:typing prefix then Tab
+# Ctrl-E/Ctrl-Y (insert the character below/above).
+ins:C-e
+ins:C-y
+# Ctrl-R inserts a register's tab literally instead of as typed text
+# (expandtab turns it into spaces in Neovim).
+ins:C-r with tab in register
+# Ctrl-X sub-modes: the completion hook implements Ctrl-N/Ctrl-P only.
+ins:C-x C-f filename completion
+ins:C-x C-l line completion
+# Ctrl-O : runs a command line the bridge does not forward (only the
+# abbreviation, fold and :set commands run).
+ins:C-o :s

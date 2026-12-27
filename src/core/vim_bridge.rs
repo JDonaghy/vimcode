@@ -51,7 +51,21 @@ impl<'a> EngineTextBuffer<'a> {
     /// a line or column past the buffer's current content (one-past-the-end
     /// column on an existing line is valid, matching cursor-placement
     /// convention).
+    ///
+    /// The start of the line after a final newline is valid too. The buffer
+    /// does not count that line ([`crate::core::buffer::Buffer::len_lines`]),
+    /// but it is where the shared engine types after inserting a newline at
+    /// the end of the last line (`o`, `A<CR>`), or after emptying the last
+    /// line (a completion replacing the word that was all of it).
     fn pos_to_char(&self, pos: QPos) -> Option<usize> {
+        let content = &self.engine.buffer().content;
+        if pos.line == self.line_count()
+            && pos.col == 0
+            && content.len_chars() > 0
+            && content.char(content.len_chars() - 1) == '\n'
+        {
+            return Some(content.len_chars());
+        }
         if pos.line >= self.line_count() {
             return None;
         }
@@ -162,25 +176,204 @@ impl<'a> RegisterStore for EngineRegisterStore<'a> {
     }
 }
 
-/// The [`HostHooks`] [`host_context`] installs. Every hook keeps
-/// `quadraui_vim`'s default: `'autoindent'` copies the leading whitespace
-/// (`quadraui_vim::default_autoindent`), with no folds, abbreviations,
-/// autopairs or completion engine wired through.
+/// The [`HostHooks`] [`host_context`] installs: vimcode's own folds,
+/// auto-indent, abbreviations and `Ctrl-N`/`Ctrl-P` word completion,
+/// captured from the [`Engine`] when the context is built. [`feed_key`] and
+/// the shadow engine build a fresh context for every key, so a fold `zc`
+/// closes or an `:iabbrev` defines is seen by the very next key.
 #[derive(Debug)]
-struct VimcodeHooks;
+struct VimcodeHooks {
+    /// The active window's closed folds, queried through
+    /// [`View::enclosing_closed_fold`](crate::core::view::View::enclosing_closed_fold).
+    folds: crate::core::view::View,
+    indent: super::engine::NewlineIndentRules,
+    /// Insert-mode abbreviations (`:iabbrev`/`:abbreviate`): `lhs` → `rhs`.
+    abbrevs: Vec<(String, String)>,
+    /// `'iskeyword'` for the ASCII range; any other character is a keyword
+    /// character when it is alphanumeric.
+    ascii_keyword: [bool; 128],
+    /// The completion popup state this key starts from, and what it leaves.
+    completion: std::cell::RefCell<CompletionState>,
+}
 
-impl HostHooks for VimcodeHooks {}
+/// The slice of the engine's completion popup (`completion_candidates`,
+/// `completion_idx`, `completion_start_col`) the completion hook reads and
+/// updates. `ran` records whether the hook was called during the key, so
+/// [`feed_key`] knows to keep the popup open.
+#[derive(Debug, Default, Clone)]
+struct CompletionState {
+    candidates: Vec<String>,
+    idx: Option<usize>,
+    start_col: usize,
+    ran: bool,
+}
+
+impl VimcodeHooks {
+    fn new(engine: &Engine) -> Self {
+        let mut folds = crate::core::view::View::new();
+        folds.folds = engine.view().folds.clone();
+        let mut ascii_keyword = [false; 128];
+        for (i, slot) in ascii_keyword.iter_mut().enumerate() {
+            *slot = engine.settings.is_keyword_char(i as u8 as char);
+        }
+        let abbrevs = engine
+            .user_abbrevs
+            .iter()
+            .filter(|a| matches!(a.mode.as_str(), "i" | "a"))
+            .map(|a| (a.lhs.clone(), a.rhs.clone()))
+            .collect();
+        let completion = CompletionState {
+            candidates: engine
+                .completion_candidates
+                .iter()
+                .map(|c| c.insert_text.clone())
+                .collect(),
+            idx: engine.completion_idx,
+            start_col: engine.completion_start_col,
+            ran: false,
+        };
+        Self {
+            folds,
+            indent: engine.newline_indent_rules(),
+            abbrevs,
+            ascii_keyword,
+            completion: std::cell::RefCell::new(completion),
+        }
+    }
+
+    fn is_word_char(&self, c: char) -> bool {
+        match self.ascii_keyword.get(c as usize) {
+            Some(&kw) => kw,
+            None => c.is_alphanumeric(),
+        }
+    }
+}
+
+impl HostHooks for VimcodeHooks {
+    /// The outermost closed fold containing `pos`. An open fold is not
+    /// reported: the engine treats any range it gets back as one line.
+    fn fold_query(&self, pos: QPos) -> Option<quadraui_text::Range> {
+        let fold = self.folds.enclosing_closed_fold(pos.line)?;
+        Some(quadraui_text::Range::new(
+            QPos::new(fold.start, 0),
+            QPos::new(fold.end, 0),
+        ))
+    }
+
+    fn autoindent(&self, line: &str) -> Option<String> {
+        Some(self.indent.indent_after(line))
+    }
+
+    fn abbrev_lookup(&self, word: &str) -> Option<String> {
+        self.abbrevs
+            .iter()
+            .find(|(lhs, _)| lhs == word)
+            .map(|(_, rhs)| rhs.clone())
+    }
+
+    /// `Ctrl-N`/`Ctrl-P`: the first (last) keyword in the buffer extending
+    /// the word before the cursor, or the next (previous) one when the popup
+    /// is already open — the same candidates and order as the built-in
+    /// engine's own `Ctrl-N`/`Ctrl-P`. Any other trigger (`Ctrl-X{sub}`) is
+    /// declined.
+    fn completion_trigger(
+        &self,
+        buf: &mut dyn TextBuffer,
+        pos: QPos,
+        trigger: &str,
+    ) -> Option<QPos> {
+        let next = match trigger {
+            "completion.next" => true,
+            "completion.prev" => false,
+            _ => return None,
+        };
+        let mut state = self.completion.borrow_mut();
+        state.ran = true;
+        let line: Vec<char> = buf.line(pos.line)?.chars().collect();
+        let col = pos.col.min(line.len());
+        let idx = match state.idx {
+            Some(cur) if !state.candidates.is_empty() => {
+                let len = state.candidates.len();
+                if next {
+                    (cur + 1) % len
+                } else {
+                    (cur + len - 1) % len
+                }
+            }
+            _ => {
+                let mut start = col;
+                while start > 0 && self.is_word_char(line[start - 1]) {
+                    start -= 1;
+                }
+                let prefix: String = line[start..col].iter().collect();
+                let line_count = buf.line_count();
+                let mut cursor_abs = 0;
+                let lines: Vec<Vec<char>> = (0..line_count)
+                    .map(|i| {
+                        let mut chars: Vec<char> =
+                            buf.line(i).unwrap_or_default().chars().collect();
+                        if i + 1 < line_count {
+                            chars.push('\n');
+                        }
+                        if i < pos.line {
+                            cursor_abs += chars.len();
+                        }
+                        chars
+                    })
+                    .collect();
+                cursor_abs += col;
+                let candidates = super::engine::word_completions_in_lines(
+                    lines.into_iter(),
+                    cursor_abs,
+                    &prefix,
+                    |c| self.is_word_char(c),
+                );
+                if candidates.is_empty() {
+                    // Consumed with nothing inserted, as the built-in
+                    // engine's "No completions" does.
+                    return Some(pos);
+                }
+                state.start_col = start;
+                state.candidates = candidates;
+                if next {
+                    0
+                } else {
+                    state.candidates.len() - 1
+                }
+            }
+        };
+        state.idx = Some(idx);
+        let from = QPos::new(pos.line, state.start_col.min(col));
+        if from != QPos::new(pos.line, col) {
+            buf.apply(Edit::delete(quadraui_text::Range::new(
+                from,
+                QPos::new(pos.line, col),
+            )))
+            .ok()?;
+        }
+        let text = state.candidates[idx].clone();
+        buf.apply(Edit::insert(from, text.clone())).ok()?;
+        Some(QPos::new(pos.line, from.col + text.chars().count()))
+    }
+}
 
 /// Builds the [`HostContext`] `quadraui_vim::VimEngine`'s grammar reads from
 /// `engine.settings` — the direct field-for-field mapping, with no
-/// quadraui-side option this crate doesn't already have a setting for.
+/// quadraui-side option this crate doesn't already have a setting for —
+/// plus the [`VimcodeHooks`] over `engine`'s folds, indent rules,
+/// abbreviations and completion popup as they are right now.
 pub fn host_context(engine: &Engine) -> HostContext {
+    host_context_with_hooks(engine).0
+}
+
+fn host_context_with_hooks(engine: &Engine) -> (HostContext, std::rc::Rc<VimcodeHooks>) {
     let settings = &engine.settings;
     // `HostContext` is `#[non_exhaustive]`, so a downstream crate (this one)
     // can't build it with a struct literal at all, even a full one — start
     // from its `Default` (which is `quadraui_vim`'s own, Neovim-matching
     // set of values) and overwrite the fields this crate has a real
     // setting for.
+    let hooks = std::rc::Rc::new(VimcodeHooks::new(engine));
     let mut ctx = HostContext::default();
     ctx.shiftwidth = settings.shift_width as usize;
     ctx.shiftround = settings.shiftround;
@@ -192,32 +385,226 @@ pub fn host_context(engine: &Engine) -> HostContext {
     ctx.joinspaces = settings.joinspaces;
     ctx.viewport_rows = engine.view().viewport_lines;
     ctx.display_width = default_display_width;
-    ctx.hooks = Some(std::rc::Rc::new(VimcodeHooks));
+    ctx.hooks = Some(hooks.clone());
     ctx.nrformats = settings.nrformats.clone();
     ctx.ignorecase = settings.ignorecase;
     ctx.smartcase = settings.smartcase;
     ctx.wrapscan = settings.wrapscan;
-    // `fold_query`/`abbrev_lookup`/`register_lookup` stay at `Default`'s
-    // `None`: folding, `:iabbrev`, and a live `Ctrl-R{reg}` register lookup
-    // in Insert mode all need a host hook `quadraui_vim` can call back
-    // into, which is out of scope for this first, read-only integration —
-    // see `tests/corpus/known_deviations/quadraui/` for the fixtures that
-    // exercise them.
-    ctx
+    (ctx, hooks)
+}
+
+/// Writes the completion popup state the hook left back to `engine`, or
+/// closes the popup when the key was not a completion key.
+fn store_completion(engine: &mut Engine, hooks: &VimcodeHooks) {
+    let state = hooks.completion.borrow();
+    if state.ran && state.idx.is_some() {
+        engine.completion_candidates = state
+            .candidates
+            .iter()
+            .cloned()
+            .map(crate::core::completion::CompletionCandidate::plain)
+            .collect();
+        engine.completion_idx = state.idx;
+        engine.completion_start_col = state.start_col;
+    } else if !state.ran && engine.completion_idx.is_some() {
+        engine.completion_idx = None;
+        engine.completion_candidates.clear();
+    }
+}
+
+/// vimcode's `(key_name, unicode, ctrl)` spelling of a `quadraui_text` key,
+/// as [`Engine::handle_key`] takes it.
+fn engine_key(
+    key: &quadraui_text::Key,
+    mods: quadraui_text::Modifiers,
+) -> Option<(String, Option<char>, bool)> {
+    use quadraui_text::{Key, NamedKey};
+    match key {
+        Key::Char(c) => Some((c.to_string(), Some(*c), mods.ctrl)),
+        Key::Named(named) => {
+            let name = match named {
+                NamedKey::Escape => "Escape",
+                NamedKey::Enter => "Return",
+                NamedKey::Backspace => "BackSpace",
+                NamedKey::Tab => "Tab",
+                NamedKey::Delete => "Delete",
+                NamedKey::Up => "Up",
+                NamedKey::Down => "Down",
+                NamedKey::Left => "Left",
+                NamedKey::Right => "Right",
+                NamedKey::Home => "Home",
+                NamedKey::End => "End",
+                _ => return None,
+            };
+            let name = if mods.shift {
+                format!("Shift_{name}")
+            } else {
+                name.to_string()
+            };
+            Some((name, None, mods.ctrl))
+        }
+        _ => None,
+    }
+}
+
+/// The `:`-commands [`feed_key`] runs through [`Engine::execute_command`]:
+/// the ones defining the abbreviations, folds and options its hooks and
+/// [`host_context`] read back (`:iabbrev`, `:fold`, `:foldclose`, `:set`).
+/// Every other command line is left unrun.
+fn is_host_ex_command(cmd: &str) -> bool {
+    let cmd = cmd.trim_start_matches([' ', ':']);
+    // The command name follows an optional range (`%`, `2,4`, `'<,'>`).
+    let name_start = cmd
+        .find(|c: char| c.is_ascii_alphabetic())
+        .unwrap_or(cmd.len());
+    let name: String = cmd[name_start..]
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .collect();
+    const ABBREV: &[&str] = &[
+        "ab",
+        "abbreviate",
+        "ia",
+        "iabbrev",
+        "ca",
+        "cabbrev",
+        "norea",
+        "noreabbrev",
+        "inorea",
+        "inoreabbrev",
+        "cnorea",
+        "cnoreabbrev",
+        "una",
+        "unabbreviate",
+        "iuna",
+        "iunabbrev",
+        "cuna",
+        "cunabbrev",
+        "abc",
+        "abclear",
+        "iabc",
+        "iabclear",
+        "cabc",
+        "cabclear",
+    ];
+    const FOLD: &[&str] = &[
+        "fo",
+        "fold",
+        "foldc",
+        "foldclose",
+        "foldo",
+        "foldopen",
+        "foldd",
+        "folddoopen",
+        "folddoc",
+        "folddoclosed",
+    ];
+    const OPTION: &[&str] = &["se", "set", "setl", "setlocal"];
+    ABBREV.contains(&name.as_str())
+        || FOLD.contains(&name.as_str())
+        || OPTION.contains(&name.as_str())
+}
+
+/// A chord the shared engine has no binding for that vimcode's own Normal
+/// mode runs instead: the fold commands (`zf`, `zo`, `zc`, `za`, `zR`,
+/// `zM`, `zd`, …) and fold motions (`[z`, `]z`), with any count typed
+/// before them.
+fn is_host_chord(keys: &[(quadraui_text::Key, quadraui_text::Modifiers)]) -> bool {
+    use quadraui_text::Key;
+    // `z<Esc>` is a cancelled chord, not a command.
+    if keys
+        .last()
+        .is_some_and(|(k, _)| *k == Key::Named(quadraui_text::NamedKey::Escape))
+    {
+        return false;
+    }
+    let mut command = keys
+        .iter()
+        .map(|(k, _)| k)
+        .skip_while(|k| matches!(k, Key::Char('0'..='9')));
+    match command.next() {
+        Some(Key::Char('z')) => true,
+        Some(Key::Char('[' | ']')) => command.next() == Some(&Key::Char('z')),
+        _ => false,
+    }
+}
+
+impl Engine {
+    /// True while vimcode's own Normal mode is part-way through a chord
+    /// [`feed_key`] handed it (`zf` waiting for its motion): the following
+    /// keys go to it rather than to the shared engine until it is done.
+    fn bridge_host_chord_pending(&self) -> bool {
+        self.mode == Mode::Normal && !self.shadow_builtin_idle()
+    }
+
+    fn bridge_press(&mut self, key: &quadraui_text::Key, mods: quadraui_text::Modifiers) {
+        if let Some((name, unicode, ctrl)) = engine_key(key, mods) {
+            self.handle_key(&name, unicode, ctrl);
+        }
+    }
+}
+
+/// Moves `vim`'s cursor to `engine`'s, after vimcode's own Normal mode ran a
+/// command that may have moved it.
+fn adopt_engine_cursor(engine: &Engine, vim: &mut quadraui_vim::VimEngine) {
+    let cursor = engine.view().cursor;
+    let pos = QPos::new(cursor.line, cursor.col);
+    vim.set_selections(quadraui_text::Selections::single(
+        quadraui_text::Selection::new(pos, pos),
+    ));
+}
+
+/// Moves `engine`'s cursor to `vim`'s primary cursor, before vimcode's own
+/// Normal mode runs a command from there.
+fn place_engine_cursor(engine: &mut Engine, vim: &quadraui_vim::VimEngine) {
+    let head = vim.selections().primary().head;
+    engine.view_mut().cursor.line = head.line;
+    engine.view_mut().cursor.col = head.col;
+    engine.mode = Mode::Normal;
 }
 
 /// Drives one key through `vim` against `engine`'s own buffer/registers,
 /// keeping `*session_open` in sync with whichever undo group is currently
 /// open — see this module's doc comment for why the group must be opened
 /// *before* dispatch rather than after.
+///
+/// The [`HostContext`] is rebuilt from `engine` for every key, so the hooks
+/// see live fold/abbreviation/completion state. A chord the shared engine
+/// reports [`quadraui_text::KeyOutcome::Unhandled`] that
+/// is a fold command is replayed into vimcode's own Normal mode, which keeps
+/// any following keys (`zf`'s motion) until the command completes; an
+/// [`quadraui_text::Effect::ExCommand`] runs through
+/// [`Engine::execute_command`].
 pub fn feed_key(
     engine: &mut Engine,
     vim: &mut quadraui_vim::VimEngine,
-    ctx: &HostContext,
     session_open: &mut bool,
     key: quadraui_text::Key,
     mods: quadraui_text::Modifiers,
 ) {
+    if !*session_open && engine.bridge_host_chord_pending() {
+        engine.bridge_press(&key, mods);
+        if !engine.bridge_host_chord_pending() {
+            adopt_engine_cursor(engine, vim);
+        }
+        return;
+    }
+    if let Some(chord) = zf_chord(vim, &key, mods) {
+        // `quadraui_vim` parses `zf{motion}` itself, as an operator that
+        // discards its argument, rather than reporting it unhandled: cancel
+        // the pending `z` and hand the chord to vimcode's own `zf`.
+        feed_key(
+            engine,
+            vim,
+            session_open,
+            quadraui_text::Key::Named(quadraui_text::NamedKey::Escape),
+            quadraui_text::Modifiers::default(),
+        );
+        run_host_chord(engine, vim, &chord);
+        return;
+    }
+    let (ctx, hooks) = host_context_with_hooks(engine);
+
     if !*session_open {
         engine.start_undo_group();
     }
@@ -239,35 +626,40 @@ pub fn feed_key(
 
     let effects = {
         let mut buf = EngineTextBuffer::new(engine);
-        vim.handle_key_mod_with_registers(&mut buf, ctx, &mut reg_store, key, mods)
+        vim.handle_key_mod_with_registers(&mut buf, &ctx, &mut reg_store, key, mods)
     };
 
     engine.registers = registers;
     engine.clipboard_read = clipboard_read;
     engine.clipboard_write = clipboard_write;
+    store_completion(engine, &hooks);
 
     let mut saw_begin = false;
     let mut saw_end = false;
-    for effect in &effects {
+    let mut ex_commands = Vec::new();
+    for effect in effects {
         match effect {
             quadraui_text::Effect::UndoGroupBegin => saw_begin = true,
             quadraui_text::Effect::UndoGroupEnd => saw_end = true,
             quadraui_text::Effect::Undo { count } => {
-                for _ in 0..*count {
+                for _ in 0..count {
                     engine.undo();
                 }
             }
             quadraui_text::Effect::Redo { count } => {
-                for _ in 0..*count {
+                for _ in 0..count {
                     engine.redo();
                 }
             }
+            quadraui_text::Effect::ExCommand(cmd) if is_host_ex_command(&cmd) => {
+                ex_commands.push(cmd)
+            }
             // `ClipboardGet`/`ClipboardSet`/`Message`/`ModeChanged`/
-            // `HostCommand`/`Jump`: not yet wired — `+`/`*` already go
-            // through the live clipboard inside `EngineRegisterStore`
-            // above, and nothing in this first integration interprets a
-            // `:`-command or a message/jump. Corpus fixtures that need one
-            // of these land in `tests/corpus/known_deviations/quadraui/`.
+            // `HostCommand`/`Jump`: not wired — `+`/`*` already go through
+            // the live clipboard inside `EngineRegisterStore` above, and
+            // nothing here interprets a message/jump or a bare host
+            // keychord. Corpus fixtures that need one of these land in
+            // `tests/corpus/known_deviations/quadraui/`.
             _ => {}
         }
     }
@@ -281,6 +673,67 @@ pub fn feed_key(
         // — close it now so it can't merge into the *next* keystroke's.
         engine.finish_undo_group();
     }
+
+    if *session_open || vim.mode() != quadraui_vim::Mode::Normal {
+        return;
+    }
+    if !ex_commands.is_empty() {
+        place_engine_cursor(engine, vim);
+        for cmd in ex_commands {
+            engine.execute_command(&cmd);
+        }
+        engine.mode = Mode::Normal;
+        adopt_engine_cursor(engine, vim);
+    }
+    if let quadraui_text::KeyOutcome::Unhandled(chord) = vim.last_key_outcome() {
+        if is_host_chord(&chord) {
+            run_host_chord(engine, vim, &chord);
+        }
+    }
+}
+
+/// Replays `chord` into vimcode's own Normal mode from `vim`'s cursor. A
+/// chord still waiting for more keys (`zf` for its motion) keeps receiving
+/// them through [`feed_key`] until it completes.
+fn run_host_chord(
+    engine: &mut Engine,
+    vim: &mut quadraui_vim::VimEngine,
+    chord: &[(quadraui_text::Key, quadraui_text::Modifiers)],
+) {
+    place_engine_cursor(engine, vim);
+    for (k, m) in chord {
+        engine.bridge_press(k, *m);
+    }
+    if !engine.bridge_host_chord_pending() {
+        adopt_engine_cursor(engine, vim);
+    }
+}
+
+/// The whole `[count]zf` chord when `key` is the `f` completing it in
+/// Normal mode, given the keys `vim` is still holding.
+fn zf_chord(
+    vim: &quadraui_vim::VimEngine,
+    key: &quadraui_text::Key,
+    mods: quadraui_text::Modifiers,
+) -> Option<Vec<(quadraui_text::Key, quadraui_text::Modifiers)>> {
+    if *key != quadraui_text::Key::Char('f')
+        || mods.ctrl
+        || vim.mode() != quadraui_vim::Mode::Normal
+        || !vim.has_pending_normal_input()
+    {
+        return None;
+    }
+    let pending = vim.pending_keys();
+    let (last, count) = pending.split_last()?;
+    let is_count = count
+        .iter()
+        .all(|(k, _)| matches!(k, quadraui_text::Key::Char('0'..='9')));
+    if last.0 != quadraui_text::Key::Char('z') || !is_count {
+        return None;
+    }
+    let mut chord = pending.to_vec();
+    chord.push((key.clone(), mods));
+    Some(chord)
 }
 
 // ── Shadow (differential) mode ──────────────────────────────────────────
@@ -1310,13 +1763,11 @@ mod tests {
     #[test]
     fn feed_key_types_a_character_in_insert_mode_as_one_undo_group() {
         let mut engine = test_engine("");
-        let ctx = host_context(&engine);
         let mut vim = quadraui_vim::VimEngine::new();
         let mut session_open = false;
         feed_key(
             &mut engine,
             &mut vim,
-            &ctx,
             &mut session_open,
             Key::Char('i'),
             Modifiers::default(),
@@ -1325,7 +1776,6 @@ mod tests {
         feed_key(
             &mut engine,
             &mut vim,
-            &ctx,
             &mut session_open,
             Key::Char('h'),
             Modifiers::default(),
@@ -1333,7 +1783,6 @@ mod tests {
         feed_key(
             &mut engine,
             &mut vim,
-            &ctx,
             &mut session_open,
             Key::Char('i'),
             Modifiers::default(),
@@ -1341,7 +1790,6 @@ mod tests {
         feed_key(
             &mut engine,
             &mut vim,
-            &ctx,
             &mut session_open,
             Key::Named(NamedKey::Escape),
             Modifiers::default(),
