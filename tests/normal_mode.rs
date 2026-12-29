@@ -477,6 +477,79 @@ fn test_undo_redo() {
 }
 
 #[test]
+fn test_undo_survives_window_focus_switch_mid_insert() {
+    // Set up two windows (still in Normal mode): A with the original
+    // content, B with a brand new empty buffer, focus back on A.
+    let mut e = engine_with("hello\n");
+    let win_a = e.active_window_id();
+    run_cmd(&mut e, "new");
+    let win_b = e.active_window_id();
+    assert_ne!(win_a, win_b);
+    e.focus_prev_window();
+    assert_eq!(e.active_window_id(), win_a);
+
+    // Enter Insert mode in A but type nothing.
+    press(&mut e, 'i');
+    assert_mode(&e, Mode::Insert);
+
+    // Switch focus to window B by mouse click — mirrors a real click, which
+    // does not itself leave Insert mode.
+    e.mouse_click(win_b, 0, 0);
+    assert_eq!(e.active_window_id(), win_b);
+    assert_mode(&e, Mode::Insert);
+
+    // Type in B, then leave Insert mode.
+    press(&mut e, 'x');
+    press_key(&mut e, "Escape");
+    assert_buf(&e, "x");
+
+    // `u` must undo the 'x' just typed into B, not fail with "nothing to
+    // undo" because the open undo group was left stranded on A.
+    press(&mut e, 'u');
+    assert_buf(&e, "");
+    assert_ne!(e.message, "Already at oldest change");
+
+    // A's empty Insert session must not have left a node in A's undo
+    // history either.
+    e.focus_next_window();
+    assert_eq!(e.active_window_id(), win_a);
+    press(&mut e, 'u');
+    assert_eq!(e.message, "Already at oldest change");
+    assert_buf(&e, "hello\n");
+}
+
+#[test]
+fn test_undo_survives_tab_switch_mid_insert() {
+    // Enter Insert mode in tab A but type nothing.
+    let mut e = engine_with("hello\n");
+    press(&mut e, 'i');
+    assert_mode(&e, Mode::Insert);
+
+    // Switch to a brand new tab with an empty buffer B — still in Insert
+    // mode, exactly like a plugin/command driven tab switch mid-insert.
+    e.new_tab(None);
+    assert_mode(&e, Mode::Insert);
+    assert_buf(&e, "");
+
+    // Type in B, then leave Insert mode.
+    press(&mut e, 'x');
+    press_key(&mut e, "Escape");
+    assert_buf(&e, "x");
+
+    // `u` must undo the 'x' just typed into B.
+    press(&mut e, 'u');
+    assert_buf(&e, "");
+    assert_ne!(e.message, "Already at oldest change");
+
+    // Tab A's empty Insert session must not have left a node in A's undo
+    // history either.
+    e.prev_tab();
+    press(&mut e, 'u');
+    assert_eq!(e.message, "Already at oldest change");
+    assert_buf(&e, "hello\n");
+}
+
+#[test]
 fn test_multi_step_undo() {
     let mut e = engine_with("a\nb\nc\n");
     press(&mut e, 'd');
