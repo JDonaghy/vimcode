@@ -7470,7 +7470,7 @@ fn test_open_file_preview_permanent_file_just_switches() {
 }
 
 // =======================================================================
-// Opening a file always exits Insert mode (#2334)
+// Opening a file always exits Insert mode
 // =======================================================================
 //
 // Insert mode is tracked on `Engine`, not per-window or per-buffer, so it
