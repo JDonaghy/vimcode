@@ -180,6 +180,14 @@ impl Engine {
         file_path: Option<&Path>,
         new_first: bool,
     ) {
+        // Opening a file into a split focuses the new window, so end any
+        // open Insert session on the window being left first — the same
+        // cleanup `Esc` performs — before it stops being active. A
+        // file-less split (duplicating the current buffer) keeps editing
+        // the same buffer, so it's left alone.
+        if file_path.is_some() {
+            self.escape_to_normal();
+        }
         let current_buffer_id = self.active_buffer_id();
 
         let new_buffer_id = if let Some(path) = file_path {
@@ -806,6 +814,15 @@ impl Engine {
 
     /// Create a new tab with an optional file.
     pub fn new_tab(&mut self, file_path: Option<&Path>) {
+        // Opening a file into a new tab moves the active buffer onto it —
+        // end any open Insert session on the tab being left first, the
+        // same cleanup `Esc` performs. A file-less new tab (a fresh scratch
+        // buffer, e.g. `:tabnew` with no argument) isn't "opening a file"
+        // and keeps carrying Insert across the switch, matching plain
+        // window/tab focus changes elsewhere in the engine.
+        if file_path.is_some() {
+            self.escape_to_normal();
+        }
         let current_buffer_id = self.active_buffer_id();
         let buffer_id = if let Some(path) = file_path {
             match self.buffer_manager.open_file(path) {
@@ -2643,6 +2660,13 @@ impl Engine {
     /// Switch to a specific tab (0-indexed).
     pub fn goto_tab(&mut self, index: usize) {
         if index < self.active_group().tabs.len() {
+            if index != self.active_group().active_tab {
+                // Switching tabs (e.g. a tab-bar click) moves the active
+                // buffer out from under any open Insert session — end it
+                // first, the same cleanup `Esc` performs, so the tab this
+                // lands on always starts in Normal mode.
+                self.escape_to_normal();
+            }
             self.active_group_mut().active_tab = index;
             self.line_annotations.clear();
             self.blame_annotations_active = false;
@@ -3162,6 +3186,11 @@ impl Engine {
     /// the list rather than scattering each entry across new tabs the way
     /// the window-agnostic global quickfix list does.
     pub fn open_file_in_window(&mut self, window_id: WindowId, path: &Path) {
+        // End any open Insert session on whichever buffer is active now,
+        // before the window being navigated (possibly the active one)
+        // starts showing a different file — matches `Esc`'s cleanup so the
+        // newly opened file always starts in Normal mode.
+        self.escape_to_normal();
         let buffer_id = match self.buffer_manager.open_file(path) {
             Ok(id) => id,
             Err(e) => {
@@ -3185,6 +3214,12 @@ impl Engine {
     }
 
     pub fn open_file_in_tab(&mut self, path: &Path) {
+        // End any open Insert session on the buffer/window being left —
+        // whether this reuses an existing tab, switches to one already
+        // showing this file, or opens a brand-new tab — before it stops
+        // being the active buffer, so the file this lands on always starts
+        // in Normal mode.
+        self.escape_to_normal();
         // Clear per-buffer virtual text annotations when switching files.
         self.line_annotations.clear();
         self.blame_annotations_active = false;
@@ -3274,6 +3309,9 @@ impl Engine {
     /// single-click. Double-clicking (or editing/saving) promotes it to
     /// permanent.
     pub fn open_file_preview(&mut self, path: &Path) {
+        // End any open Insert session before this single-click preview
+        // takes over the active buffer, the same cleanup `Esc` performs.
+        self.escape_to_normal();
         let buffer_id = match self.buffer_manager.open_file(path) {
             Ok(id) => id,
             Err(e) => {
@@ -3436,6 +3474,11 @@ impl Engine {
         // Save current buffer's cursor/scroll position before switching
         let current_id = self.active_window().buffer_id;
         if current_id != buffer_id {
+            // Leaving this buffer for a different one — end any open Insert
+            // session on it first (commits its undo group, clamps the
+            // cursor the way `Esc` would) so the newly active buffer always
+            // starts in Normal mode instead of inheriting a stale Insert.
+            self.escape_to_normal();
             if let Some(path) = self
                 .buffer_manager
                 .get(current_id)
