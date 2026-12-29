@@ -2425,6 +2425,78 @@ mod tests {
                 driver.screen()
             );
         }
+
+        /// Single-clicking a file in the Explorer while the editor is
+        /// mid-Insert in a different buffer (#2334) must open it in Normal
+        /// mode — not carry Insert over from whatever buffer was active
+        /// before the click. A mouse click doesn't go through Escape, so
+        /// this reproduces the bug's real trigger (switching the active
+        /// buffer out from under an open Insert session) without an
+        /// intervening Escape masking it. Before the fix, `engine.mode`
+        /// stayed `Insert` after the click, so the `j` below was typed as a
+        /// literal character into the newly opened file instead of running
+        /// as a motion.
+        #[test]
+        fn explorer_click_opens_file_exits_insert_mode_via_shell_app() {
+            let dir = std::env::temp_dir().join(format!(
+                "vimcode_tui_explorer_click_exits_insert_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let opened = dir.join("opened.txt");
+            std::fs::write(&opened, "one\ntwo\n").unwrap();
+
+            let mut engine = plain_engine();
+            engine.settings.breadcrumbs = false;
+            engine.cwd = dir.clone();
+            engine.explorer_expanded.insert(dir.clone());
+            engine.explorer_rebuild_rows();
+            engine.app_shell.show_panel(&quadraui::WidgetId::new(
+                crate::core::engine::sidebar::PANEL_EXPLORER,
+            ));
+            engine.session.explorer_visible = true;
+            engine.handle_key("i", Some('i'), false);
+            engine.buffer_mut().insert(0, "ZQXW_PRE");
+            assert_eq!(
+                engine.mode,
+                crate::core::Mode::Insert,
+                "precondition: the editor must be in Insert mode in the \
+                 scratch buffer before the explorer click"
+            );
+            let mut h = harness(engine);
+
+            let driver = &mut h.driver;
+            let (x, y) = driver
+                .find("opened.txt")
+                .expect("the populated explorer row must paint opened.txt's file name");
+            driver.click(x, y);
+            driver.render();
+
+            assert!(
+                driver.screen_has("NORMAL"),
+                "clicking a file in the Explorer must leave the editor in \
+                 Normal mode on the newly opened buffer, not carry Insert \
+                 over from the previous buffer; screen:\n{}",
+                driver.screen()
+            );
+
+            driver.type_char('j');
+            assert!(
+                driver.screen_has("NORMAL"),
+                "'j' after the explorer click must run as a motion, not \
+                 re-enter Insert mode; screen:\n{}",
+                driver.screen()
+            );
+            assert!(
+                !driver.screen_has("onej") && !driver.screen_has("twoj"),
+                "'j' must move the cursor, not be typed into the newly \
+                 opened buffer as literal text; screen:\n{}",
+                driver.screen()
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     // ─────────────────────────────────────────────────────────────────────────
