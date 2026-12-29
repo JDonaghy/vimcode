@@ -3,10 +3,3 @@
 # Shadow mode compares the state after *every* key, including registers the
 # corpus `expect` does not assert, so it lists more than quadraui/ does.
 
-# Also listed in quadraui/search.txt: shared-engine gaps already tracked
-# against Neovim there.
-search:gn selects
-search:cgn .
-search:dgn
-search:gN
-search:gn wraps when wrapscan on
