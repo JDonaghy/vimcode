@@ -2427,15 +2427,14 @@ mod tests {
         }
 
         /// Single-clicking a file in the Explorer while the editor is
-        /// mid-Insert in a different buffer (#2334) must open it in Normal
-        /// mode — not carry Insert over from whatever buffer was active
-        /// before the click. A mouse click doesn't go through Escape, so
-        /// this reproduces the bug's real trigger (switching the active
-        /// buffer out from under an open Insert session) without an
-        /// intervening Escape masking it. Before the fix, `engine.mode`
-        /// stayed `Insert` after the click, so the `j` below was typed as a
-        /// literal character into the newly opened file instead of running
-        /// as a motion.
+        /// mid-Insert in a different buffer must open it in Normal mode —
+        /// not carry Insert over from whatever buffer was active before
+        /// the click. A mouse click doesn't go through Escape, so this
+        /// exercises switching the active buffer out from under an open
+        /// Insert session without an intervening Escape masking it. If
+        /// Insert leaked, the `j` below would be typed as a literal
+        /// character into the newly opened file instead of running as a
+        /// motion.
         #[test]
         fn explorer_click_opens_file_exits_insert_mode_via_shell_app() {
             let dir = std::env::temp_dir().join(format!(
