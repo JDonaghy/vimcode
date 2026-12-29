@@ -6,9 +6,6 @@
 # Also listed in quadraui/mark.txt: shared-engine gaps already tracked
 # against Neovim there.
 mark:`] after yank
-mark:d'a linewise
-mark:c`a
-mark:y'a cursor
 
 # Shadow-only: an intermediate state or an unasserted register differs
 # (e.g. the built-in engine leaves "0 unset after a text-object yank, "1

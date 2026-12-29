@@ -384,6 +384,9 @@ fn host_context_with_hooks(engine: &Engine) -> (HostContext, std::rc::Rc<Vimcode
     ctx.startofline = settings.startofline;
     ctx.joinspaces = settings.joinspaces;
     ctx.viewport_rows = engine.view().viewport_lines;
+    ctx.window_width = engine.view().viewport_cols;
+    ctx.wrap = settings.wrap;
+    ctx.linebreak = settings.linebreak;
     ctx.display_width = default_display_width;
     ctx.hooks = Some(hooks.clone());
     ctx.nrformats = settings.nrformats.clone();
@@ -563,6 +566,33 @@ fn place_engine_cursor(engine: &mut Engine, vim: &quadraui_vim::VimEngine) {
     engine.mode = Mode::Normal;
 }
 
+/// [`quadraui_text::Effect::JumpLinewise`]: a global mark's jump
+/// (`` `A ``/`'A`) crossing into a document other than the one `vim` was
+/// just driving. `vim` has no buffer for that document, so it can resolve
+/// neither the position's clamping nor its first non-blank column itself
+/// — see the effect's own doc comment — leaving that to the host, here.
+///
+/// `file` is one of this bridge's own [`Engine::active_buffer_id`]s (set
+/// every key via [`VimEngine::set_document_id`](quadraui_vim::VimEngine::set_document_id),
+/// since vimcode has no other editor-wide document-id registry); an id
+/// naming a buffer that has since closed, or a string this bridge never
+/// produced, leaves the active buffer unchanged. `pos`'s line is clamped
+/// to the (possibly new) active buffer and moved to first non-blank,
+/// matching Vim's `'{mark}` (`:h linewise`).
+fn bridge_jump_linewise(engine: &mut Engine, file: Option<String>, pos: QPos) {
+    if let Some(id) = file {
+        if let Ok(target) = id.parse::<usize>().map(super::buffer::BufferId) {
+            if engine.buffer_manager.get(target).is_some() {
+                engine.active_window_mut().buffer_id = target;
+            }
+        }
+    }
+    let line = pos.line.min(engine.buffer().len_lines().saturating_sub(1));
+    let col = engine.first_non_blank_col(line);
+    engine.view_mut().cursor.line = line;
+    engine.view_mut().cursor.col = col;
+}
+
 /// Drives one key through `vim` against `engine`'s own buffer/registers,
 /// keeping `*session_open` in sync with whichever undo group is currently
 /// open — see this module's doc comment for why the group must be opened
@@ -603,6 +633,21 @@ pub fn feed_key(
         run_host_chord(engine, vim, &chord);
         return;
     }
+    // `VimEngine::document_id` is how its own mark table and jump list
+    // tell one document from another (`Effect::JumpLinewise` below);
+    // vimcode has no other editor-wide document-id registry, so each
+    // buffer's own `BufferId` stands in for one. Left unset (`None`) as
+    // long as `engine` has only ever opened one buffer — `quadraui_vim`'s
+    // own jump-list startup entry is permanently tagged `None` (it
+    // predates any document identity), so a single-document session
+    // (every corpus fixture; vimcode's own normal editing) must keep
+    // reading `None` back on `Ctrl-O`/`Ctrl-I` rather than a concrete id
+    // that entry can never match. Only once a second buffer actually
+    // exists does every key start tagging the active one by id, so a
+    // mark set before and after that point is told apart correctly.
+    if engine.buffer_manager.iter().count() > 1 {
+        vim.set_document_id(Some(engine.active_buffer_id().0.to_string()));
+    }
     let (ctx, hooks) = host_context_with_hooks(engine);
 
     if !*session_open {
@@ -637,6 +682,7 @@ pub fn feed_key(
     let mut saw_begin = false;
     let mut saw_end = false;
     let mut ex_commands = Vec::new();
+    let mut crossed_document = false;
     for effect in effects {
         match effect {
             quadraui_text::Effect::UndoGroupBegin => saw_begin = true,
@@ -654,10 +700,14 @@ pub fn feed_key(
             quadraui_text::Effect::ExCommand(cmd) if is_host_ex_command(&cmd) => {
                 ex_commands.push(cmd)
             }
+            quadraui_text::Effect::JumpLinewise { file, pos } => {
+                bridge_jump_linewise(engine, file, pos);
+                crossed_document = true;
+            }
             // `ClipboardGet`/`ClipboardSet`/`Message`/`ModeChanged`/
             // `HostCommand`/`Jump`: not wired — `+`/`*` already go through
             // the live clipboard inside `EngineRegisterStore` above, and
-            // nothing here interprets a message/jump or a bare host
+            // nothing here interprets a message/exact jump or a bare host
             // keychord. Corpus fixtures that need one of these land in
             // `tests/corpus/known_deviations/quadraui/`.
             _ => {}
@@ -676,6 +726,13 @@ pub fn feed_key(
 
     if *session_open || vim.mode() != quadraui_vim::Mode::Normal {
         return;
+    }
+    if crossed_document {
+        // `jump_to_mark` left `vim`'s own selection at its pre-jump
+        // position — it has no buffer for the document `engine` just
+        // switched to. Resync it to the position `bridge_jump_linewise`
+        // placed `engine`'s cursor at.
+        adopt_engine_cursor(engine, vim);
     }
     if !ex_commands.is_empty() {
         place_engine_cursor(engine, vim);
@@ -1535,6 +1592,7 @@ impl Engine {
                 quadraui_text::Effect::HostCommand(..)
                     | quadraui_text::Effect::ExCommand(..)
                     | quadraui_text::Effect::Jump { .. }
+                    | quadraui_text::Effect::JumpLinewise { .. }
                     | quadraui_text::Effect::Undo { .. }
                     | quadraui_text::Effect::Redo { .. }
                     | quadraui_text::Effect::ClipboardGet
@@ -1838,5 +1896,117 @@ mod tests {
         assert_eq!(engine.buffer().to_string(), "hi");
         assert!(engine.undo(), "the whole insert session undoes as one step");
         assert_eq!(engine.buffer().to_string(), "");
+    }
+
+    #[test]
+    fn gj_steps_into_a_wrapped_lines_second_screen_segment() {
+        let mut engine = test_engine("0123456789abcdefghij");
+        engine.settings.wrap = true;
+        engine.view_mut().viewport_cols = 10;
+        let mut vim = quadraui_vim::VimEngine::new();
+        let mut session_open = false;
+        feed_key(
+            &mut engine,
+            &mut vim,
+            &mut session_open,
+            Key::Char('g'),
+            Modifiers::default(),
+        );
+        feed_key(
+            &mut engine,
+            &mut vim,
+            &mut session_open,
+            Key::Char('j'),
+            Modifiers::default(),
+        );
+        let head = vim.selections().primary().head;
+        assert_eq!(
+            (head.line, head.col),
+            (0, 10),
+            "gj steps into the line's second 10-column screen segment \
+             instead of leaving a 20-column line that fits in the default \
+             80-column window untouched"
+        );
+    }
+
+    #[test]
+    fn bridge_jump_linewise_switches_buffers_and_lands_on_first_non_blank() {
+        let mut engine = test_engine("one\n   two\nthree");
+        let buf1 = engine.active_buffer_id();
+        let buf2 = engine.buffer_manager.create();
+        engine
+            .buffer_manager
+            .get_mut(buf2)
+            .unwrap()
+            .buffer
+            .insert(0, "x\ny");
+        let mut vim = quadraui_vim::VimEngine::new();
+        let mut session_open = false;
+
+        // Move to line 1 ("   two") and set global mark `A` there, while
+        // `engine.buffer_manager` already has two buffers so `feed_key`
+        // tags every key with its own document id.
+        feed_key(
+            &mut engine,
+            &mut vim,
+            &mut session_open,
+            Key::Char('j'),
+            Modifiers::default(),
+        );
+        feed_key(
+            &mut engine,
+            &mut vim,
+            &mut session_open,
+            Key::Char('m'),
+            Modifiers::default(),
+        );
+        feed_key(
+            &mut engine,
+            &mut vim,
+            &mut session_open,
+            Key::Char('A'),
+            Modifiers::default(),
+        );
+
+        // Switch to the second buffer, as if a window had navigated away
+        // from the document the mark was just set in.
+        engine.active_window_mut().buffer_id = buf2;
+        engine.view_mut().cursor.line = 1;
+        engine.view_mut().cursor.col = 0;
+        adopt_engine_cursor(&engine, &mut vim);
+
+        // `'A`: linewise jump to the global mark — crosses back to `buf1`
+        // since `vim` has no buffer of its own for it.
+        feed_key(
+            &mut engine,
+            &mut vim,
+            &mut session_open,
+            Key::Char('\''),
+            Modifiers::default(),
+        );
+        feed_key(
+            &mut engine,
+            &mut vim,
+            &mut session_open,
+            Key::Char('A'),
+            Modifiers::default(),
+        );
+
+        assert_eq!(
+            engine.active_buffer_id(),
+            buf1,
+            "the jump switches the active window back to the mark's own buffer"
+        );
+        assert_eq!(
+            (engine.view().cursor.line, engine.view().cursor.col),
+            (1, 3),
+            "linewise: lands on the first non-blank of the mark's line, not its exact column"
+        );
+        let head = vim.selections().primary().head;
+        assert_eq!(
+            (head.line, head.col),
+            (1, 3),
+            "vim's own selection is resynced to where the host landed"
+        );
     }
 }

@@ -11,16 +11,6 @@ op:=ip flat
 op:Vgq
 op:[p
 op:]p
-op:d'a
-op:d,
-op:d;
-op:d<C-v>j blockwise force
-op:dVj linewise force
-op:dVw linewise force
-op:d`a
-op:dv$
-op:dve exclusive force
-op:dvj charwise force
 op:gqip tw20
 op:gqj joins short
 op:gqq cursor
