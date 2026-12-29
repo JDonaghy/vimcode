@@ -1,0 +1,11 @@
+# Labels in tests/corpus/abbrev.toml that Quadraui does not yet match.
+
+# HostHooks::abbrev_lookup receives only the run of same-class characters
+# before the cursor, so an end-id abbreviation ("#i") is looked up as "i"
+# and never matches.
+abbrev:end-id expands on trigger char
+# Command-line abbreviations: quadraui_vim collects the ':' line itself and
+# has no abbreviation hook for it, and the bridge does not run the expanded
+# command (only the abbreviation, fold and :set commands run).
+abbrev:2-char :ca prefix defines a cabbrev
+abbrev:cabbrev on the command line runs the expanded command

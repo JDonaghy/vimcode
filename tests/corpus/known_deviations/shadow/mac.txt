@@ -1,0 +1,35 @@
+# Labels in tests/corpus/mac.toml whose keys make the built-in engine and
+# quadraui_vim differ under vim_engine = "shadow" (tests/vim_differential.rs).
+# Shadow mode compares the state after *every* key, including registers the
+# corpus `expect` does not assert, so it lists more than quadraui/ does.
+
+# Also listed in quadraui/mac.txt: shared-engine gaps already tracked
+# against Neovim there.
+mac:macro with :s
+mac:macro with ctrl-a
+
+# Shadow-only: an intermediate state or an unasserted register differs
+# (e.g. the built-in engine leaves "0 unset after a text-object yank, "1
+# unset after a multi-line delete, or a register charwise where Neovim
+# makes it linewise), or the key needs a host hook the shared engine
+# has no equivalent of yet (folds, `<C-o>` mode reporting, macro replay).
+mac:qaxjq @a
+mac:qaA! j q 2@a
+mac:@a @@
+mac:10@a stops at failure
+mac:qA append
+mac:macro with insert
+mac:macro with search
+mac:"ap shows macro
+mac:recursive
+mac:@a then .
+mac:3@a
+mac:count inside
+mac:macro with visual
+mac:macro with dot
+mac:macro with undo
+mac:macro ending in insert
+mac:@@ after 2@a
+mac:macro yank paste
+mac:macro with ci(
+mac:q register letter uppercase Q

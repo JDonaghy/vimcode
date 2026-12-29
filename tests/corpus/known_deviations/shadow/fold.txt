@@ -1,0 +1,4 @@
+# Labels in tests/corpus/fold.toml whose keys make the built-in engine and
+# quadraui_vim differ under vim_engine = "shadow" (tests/vim_differential.rs).
+# (None: fold_query reads the window's closed folds before every key, and a
+# fold chord quadraui_vim leaves unhandled is the built-in engine's own.)

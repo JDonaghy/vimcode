@@ -1,0 +1,18 @@
+# Labels in tests/corpus/word.toml that Quadraui does not yet match.
+# quadraui_vim's motion module implements the section/method *start*
+# motions ([[, ]], [m, ]m) but not their *end* counterparts ([], ][, [M,
+# ]M), the comment/preprocessor paragraph motions ([*, ]*, [/, ]/, [#,
+# ]#), or 'virtualedit'.
+word:[# backward to matching #if/#else
+word:[* comment start
+word:[/ comment start
+word:[]
+word:]# forward to matching #else/#endif
+word:]* comment end
+word:]/ comment end
+word:]M next method end
+word:][
+word:virtualedit=all lets l pass $
+# `[`/`]` swallow their next key as an unimplemented two-key chord, so
+# these no longer run `M` as a fresh command (JDonaghy/quadraui#3777).
+word:[M previous method end

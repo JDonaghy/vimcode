@@ -1,0 +1,4 @@
+# Labels in tests/corpus/search.toml that Quadraui does not yet match.
+search:* then :s//
+search:/ then :s//
+search:gd

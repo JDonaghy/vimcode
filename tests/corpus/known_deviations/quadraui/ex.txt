@@ -1,0 +1,228 @@
+# Labels in tests/corpus/ex.toml that Quadraui does not yet match.
+# quadraui_vim owns no ex-command grammar of its own by design (see its
+# module doc): ':' collects a command line and hands it to the host
+# verbatim as Effect::HostCommand. This first integration does not
+# interpret that effect at all, so every fixture whose expected state
+# depends on a ':'-command actually running fails here — not a
+# quadraui_vim bug, a host-side integration step this issue explicitly
+# leaves for later (see src/core/vim_bridge.rs's module doc).
+ex:$
+ex:$-1d
+ex:%!sort
+ex:%d
+ex:%j
+ex:%normal Ax
+ex:%s then n
+ex:%s/x/y/g with \r cursor
+ex:%y then P
+ex:'<,'>d after v
+ex:*d after visual
+ex:+2
+ex:-1
+ex:.+2
+ex:.,.+1d
+ex:.,/foo/d
+ex:/a/,/b/d
+ex:/foo/
+ex:/foo/+1
+ex:/foo/d
+ex:0
+ex:0put
+ex:1,2co0
+ex:1,2t$
+ex:1,3j
+ex:1co$
+ex:2,+1d
+ex:2,3>
+ex:2,3d
+ex:2,3m$
+ex:2,3m0
+ex:2,3normal I-
+ex:2,3sort
+ex:2,3y p
+ex:2;+1d
+ex:2>3? shift count
+ex:2d
+ex:2ka 'a
+ex:2mark a
+ex:2put
+ex:2t0
+ex:3 goes col firstnonblank
+ex:5
+ex:<
+ex:< 2
+ex:>
+ex:> 2
+ex:>>
+ex:>>> 3 levels
+ex:?a?
+ex:ce 10
+ex:copy$
+ex:cursor after :%normal
+ex:cursor after :2d
+ex:cursor after :>
+ex:cursor after :g/d
+ex:cursor after :j
+ex:cursor after :m0
+ex:cursor after :t$
+ex:d
+ex:d 2
+ex:d _
+ex:d a then "ap
+ex:delete
+ex:earlier 1 undoes one step
+ex:enew abandons a dirty buffer by default ('hidden' is on)
+ex:enew! forces past a dirty buffer
+ex:j
+ex:j 3
+ex:j with range and count
+ex:j!
+ex:join
+ex:le
+ex:le 4
+ex:m$
+ex:m+1
+ex:m-2
+ex:m0
+ex:ma x
+ex:move0
+ex:norm Ax
+ex:normal 2x
+ex:normal Ax
+ex:normal cursor
+ex:normal! Ax
+ex:pu
+ex:pu!
+ex:put a
+ex:put charwise reg
+ex:r !echo
+ex:retab
+ex:retab 2
+ex:retab!
+ex:ri 10
+ex:s cursor col
+ex:s on visual block ranges
+ex:s sets last search for n
+ex:sort
+ex:sort /pat/
+ex:sort /pat/ r
+ex:sort cursor
+ex:sort i
+ex:sort mixed case
+ex:sort n
+ex:sort n non-numbers first
+ex:sort u
+ex:sort!
+ex:startinsert then type
+ex:t with range dest .
+ex:t$
+ex:t.
+ex:t0
+ex:undo
+ex:y A append
+ex:y a
+ex:yank a
+g:!
+g:+1d
+g:.,+1j
+g:^$ d
+g:copy to end reversed order
+g:cursor after
+g:d
+g:d with count
+g:delimiter
+g:j
+g:m0 reverse
+g:normal
+g:normal @a
+g:normal dd
+g:normal with count
+g:range
+g:s
+g:s// reuse pattern
+g:t$
+g:v
+sub:# delimiter
+sub:$ anchor
+sub:$ anchor g
+sub:%
+sub:%g cursor
+sub:%s cursor at end
+sub:& cmd
+sub:& flag
+sub:& in replacement
+sub:& literal via \&
+sub:& with \n in pattern
+sub:&&
+sub:'<,'> auto
+sub:'<,'> explicit
+sub:'a,'b
+sub:.*
+sub:.,$
+sub:.,+1
+sub:2,3
+sub:I flag with ic
+sub:[] class
+sub:\/ in replacement
+sub:\0
+sub:\< \>
+sub:\= escaped slash
+sub:\@= lookahead
+sub:\L
+sub:\U&
+sub:\U..\E
+sub:\_s spans lines
+sub:\n multiline
+sub:\r in middle then cursor
+sub:\r newline
+sub:\t
+sub:\u&
+sub:\u\1 swap words
+sub:\v groups
+sub:\w\+
+sub:\ze
+sub:\zs
+sub:\{-}
+sub:\{2}
+sub:^ anchor
+sub:alternation
+sub:backrefs
+sub:bar chain
+sub:basic
+sub:c 'a' fills remaining
+sub:c 'l' replaces then quits
+sub:c Esc quits after partial replace (g)
+sub:c Esc quits before any replace, cursor at match (g)
+sub:c a accepts this and all remaining (g)
+sub:c decline all
+sub:c l replaces then quits (g)
+sub:c n skips each prompted match (g)
+sub:c n then y across lines (no g)
+sub:c plain :s unaffected by confirm gate (regression guard)
+sub:c q quits after partial replace (g)
+sub:c q quits before any replace, cursor at match (g)
+sub:c quit early
+sub:c skip counted correctly across buffer (g)
+sub:c y accepts each prompted match (g)
+sub:c y accepts first match per line (no g)
+sub:c y n y y
+sub:count
+sub:cursor after
+sub:empty pattern last search
+sub:empty replacement
+sub:g
+sub:gdefault g flag toggles back to first-only
+sub:gdefault makes plain sub global
+sub:i flag
+sub:ic applies
+sub:literal dot
+sub:no replacement
+sub:no trailing slash
+sub:pattern backref
+sub:range + count
+sub:s on empty match ^
+sub:trailing ws
+sub:whole line
+sub:x* g on empty
+sub:~ literal via \~
+sub:~ prev replacement

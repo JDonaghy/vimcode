@@ -119,7 +119,17 @@ impl Engine {
         unicode: Option<char>,
         ctrl: bool,
     ) -> EngineAction {
+        let shadowed = self.settings.vim_engine == crate::core::settings::VimEngineKind::Shadow
+            && self.vim_shadow_before_key(key_name, unicode, ctrl);
+        let vscode_shadowed =
+            self.vscode_shadow.is_some() && self.vscode_shadow_before_key(key_name, unicode, ctrl);
         let action = self.handle_key_dispatch(key_name, unicode, ctrl);
+        if shadowed {
+            self.vim_shadow_after_key();
+        }
+        if vscode_shadowed {
+            self.vscode_shadow_after_key();
+        }
         self.refresh_diff_if_pair_changed();
         action
     }
@@ -130,6 +140,14 @@ impl Engine {
         unicode: Option<char>,
         ctrl: bool,
     ) -> EngineAction {
+        // Migrate a still-open undo group onto whichever buffer is active
+        // now, if focus moved to a different buffer since the group was
+        // opened (window focus, editor-group focus, tab switch, a file
+        // opening in the current window — by mouse or by command). Must run
+        // before anything below extends the group onto this keystroke's
+        // buffer.
+        self.reconcile_undo_group_for_focus_change();
+
         // Decide whether this keystroke should drop the remembered
         // `curswant` (Normal-mode vertical-motion desired column) before any
         // of the pending-state fields it inspects get consumed below.

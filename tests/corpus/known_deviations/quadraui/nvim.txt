@@ -1,0 +1,7 @@
+# Labels in tests/corpus/nvim.toml that Quadraui does not yet match.
+# All four need a ':'-command this first integration does not
+# interpret (see ex.txt).
+nvim:da_backtick
+nvim:ex_put_address_zero
+nvim:ex_put_bang_before_current_line
+nvim:ex_put_with_line_address

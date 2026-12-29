@@ -36,7 +36,11 @@ pub mod tool_acquire;
 pub mod tool_client;
 pub mod undofile;
 pub mod view;
+/// `quadraui_vim::VimEngine` ↔ `Engine` glue — see that module's own doc.
+pub mod vim_bridge;
 pub mod vim_regex;
+/// `quadraui_edit::EditEngine` ↔ `Engine` glue — see that module's own doc.
+pub mod vscode_bridge;
 pub mod window;
 
 pub use cursor::Cursor;

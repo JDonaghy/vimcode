@@ -2989,6 +2989,14 @@ impl Engine {
             return self.ex_digraphs(args);
         }
 
+        // `:VimShadowReport`: summarises `settings.vim_engine = "shadow"`'s
+        // comparison counts (`src/core/vim_bridge.rs`) — a no-op unless
+        // shadow mode is active.
+        if cmd == "VimShadowReport" {
+            self.ex_vim_shadow_report();
+            return EngineAction::None;
+        }
+
         // Handle `:registers`/`:display` (`:h :registers`): with no arguments,
         // lists every non-empty register in Neovim's canonical order; with a
         // `{register-name}...` argument, restricts the listing to just those

@@ -1,0 +1,15 @@
+# Labels in tests/corpus/ex.toml whose keys make the built-in engine and
+# quadraui_vim differ under vim_engine = "shadow" (tests/vim_differential.rs).
+# Shadow mode compares the state after *every* key, including registers the
+# corpus `expect` does not assert, so it lists more than quadraui/ does.
+
+# Also listed in quadraui/ex.txt: shared-engine gaps already tracked
+# against Neovim there.
+sub:'<,'> auto
+g:normal @a
+ex:2ka 'a
+ex:2mark a
+ex:s sets last search for n
+ex:ma x
+ex:s on visual block ranges
+ex:startinsert then type

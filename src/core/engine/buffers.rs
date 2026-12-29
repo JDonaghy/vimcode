@@ -154,6 +154,7 @@ impl Engine {
         // Save line state before modification (for U command)
         self.save_line_for_undo();
         self.active_buffer_state_mut().start_undo_group(cursor);
+        self.undo_group_buffer = Some(self.active_buffer_id());
     }
 
     /// Finish the current undo group for the active buffer, committing it
@@ -163,6 +164,7 @@ impl Engine {
     pub fn finish_undo_group(&mut self) {
         let cursor = self.view().cursor;
         let committed = self.active_buffer_state_mut().finish_undo_group(cursor);
+        self.undo_group_buffer = None;
         // `:undojoin`: fold the group that just committed back into
         // whatever undo step preceded it. Consumed unconditionally — even a
         // no-op `finish_undo_group` call means "the change `:undojoin` was
@@ -172,6 +174,43 @@ impl Engine {
             if committed {
                 self.active_buffer_state_mut().merge_undo_since(mark);
             }
+        }
+    }
+
+    /// Reconcile a stale undo group against a buffer focus change that
+    /// happened by any route (window focus, editor-group focus, tab switch,
+    /// a different file opening in the current window) since the group was
+    /// opened. Call this before handling anything that could extend an open
+    /// group onto the wrong buffer — currently the top of every keystroke.
+    ///
+    /// If `undo_group_buffer` names a buffer other than the one that's
+    /// active now, that group is stale: close it on the buffer it actually
+    /// belongs to (a no-op if nothing was typed into it, matching
+    /// `finish_undo_group`'s own no-op behavior) using that buffer's own
+    /// window's cursor, not the now-active window's. If Insert/Replace mode
+    /// is still active, open a fresh group on the buffer that's active now,
+    /// so typing right after the focus change becomes its own undoable
+    /// change instead of silently landing with no open group at all.
+    pub(crate) fn reconcile_undo_group_for_focus_change(&mut self) {
+        let Some(stale_buffer) = self.undo_group_buffer else {
+            return;
+        };
+        let active_buffer = self.active_buffer_id();
+        if stale_buffer == active_buffer {
+            return;
+        }
+        let cursor = self
+            .windows
+            .values()
+            .find(|w| w.buffer_id == stale_buffer)
+            .map(|w| w.view.cursor)
+            .unwrap_or_default();
+        if let Some(state) = self.buffer_manager.get_mut(stale_buffer) {
+            state.finish_undo_group(cursor);
+        }
+        self.undo_group_buffer = None;
+        if matches!(self.mode, Mode::Insert | Mode::Replace) {
+            self.start_undo_group();
         }
     }
 
@@ -3753,6 +3792,14 @@ impl Engine {
         mode: OpenMode,
         record_jump: bool,
     ) -> Result<(), String> {
+        // End any open Insert session before this file becomes active — the
+        // same cleanup `Esc` performs. Needed even when the reuse-pristine
+        // branch below ends up keeping the same `BufferId` (renaming the
+        // still-pristine startup scratch buffer in place):
+        // `switch_window_buffer`'s own `current_id != buffer_id` guard
+        // wouldn't see that case as a change at all, since the id never
+        // changes.
+        self.escape_to_normal();
         // Check which buffers exist before opening (to detect reuse vs creation)
         let existing_ids: Vec<_> = self.buffer_manager.list();
         let current = self.active_buffer_id();

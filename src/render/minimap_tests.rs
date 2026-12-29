@@ -242,11 +242,15 @@ fn nominimap_widens_the_editor_by_exactly_the_reserved_width() {
         1,
         "the minimap must be present when the setting is on"
     );
-    // `render_engine` is TUI-shaped (`scrollbar_reserve == 0.0`,
-    // `char_width == 1.0`), so the strip now also claims the one-column
-    // gutter that keeps its own boundary clear of the pane's outermost
-    // (scroll) column — see `scroll_gutter_width`'s doc comment. Turning
-    // the minimap off reclaims that sliver along with the strip itself.
+    // This fixture's 200-line buffer overflows the 30-row viewport either
+    // way, so quadraui's inline vertical scrollbar column is reserved from
+    // the text width on *both* sides of the `:set nominimap` toggle — with
+    // the strip, folded into its own reserved width (see
+    // `build_screen_layout`'s `minimap_widths`/`windows` map); without it,
+    // reserved independently so the scrollbar doesn't overdraw the last
+    // text column (`window_builder`'s `inline_scrollbar_w`). That shared
+    // reservation cancels out of the *difference* between the two renders,
+    // leaving just the strip's own raw width.
     //
     // `.ceil()`, not a bare `as usize` truncation: a
     // 120-wide pane's `minimap_reserved_width` happens to be exactly
@@ -258,9 +262,8 @@ fn nominimap_widens_the_editor_by_exactly_the_reserved_width() {
     // isn't already a whole number, not `floor(minimap_w)`. See the
     // split-pane test below, whose 79-column pane is the first fixture
     // in this file to actually exercise a fractional `minimap_w`.
-    let expected_cols = (minimap_reserved_width(&e, 120.0, 1.0, TUI_MINIMAP_SIZING, 0.0)
-        + scroll_gutter_width(0.0, 1.0))
-    .ceil() as usize;
+    let expected_cols =
+        minimap_reserved_width(&e, 120.0, 1.0, TUI_MINIMAP_SIZING, 0.0).ceil() as usize;
 
     e.settings.minimap = false;
     let without = render_engine(&e, 120.0, 30.0);
@@ -274,7 +277,7 @@ fn nominimap_widens_the_editor_by_exactly_the_reserved_width() {
         cols_without - cols_with,
         expected_cols,
         "turning the minimap off must hand the editor back exactly the \
-             reserved width, strip plus its scroll gutter (with={cols_with}, \
+             strip's own reserved width (with={cols_with}, \
              without={cols_without}, expected={expected_cols})"
     );
 }
@@ -313,15 +316,19 @@ fn nominimap_widens_every_pane_in_a_split_by_exactly_its_reserved_width() {
             .find(|w| w.window_id == w_with.window_id)
             .expect("window set must be identical with/without the minimap");
         // The pane's own width remains unchanged; the strip narrows
-        // only the text-column count. The expected reclaim adds
-        // `scroll_gutter_width`'s one-column TUI gutter to the strip's
-        // own raw width. An odd pane width (e.g. 79) gives
-        // `minimap_reserved_width` a fractional result; ceiling ensures
-        // consistency with `build_screen_layout`'s real width.
+        // only the text-column count. Both sides of the toggle already
+        // reserve the inline vertical-scrollbar column independently (this
+        // fixture's 200-line buffer overflows a 30-row viewport either
+        // way — see the comment in
+        // `nominimap_widens_the_editor_by_exactly_the_reserved_width`), so
+        // that reservation cancels out of the difference and the expected
+        // reclaim is just the strip's own raw width. An odd pane width
+        // (e.g. 79) gives `minimap_reserved_width` a fractional result;
+        // ceiling ensures consistency with `build_screen_layout`'s real
+        // width.
         let expected_cols =
-            (minimap_reserved_width(&e, w_without.rect.width, 1.0, TUI_MINIMAP_SIZING, 0.0)
-                + scroll_gutter_width(0.0, 1.0))
-            .ceil() as usize;
+            minimap_reserved_width(&e, w_without.rect.width, 1.0, TUI_MINIMAP_SIZING, 0.0).ceil()
+                as usize;
         assert_eq!(
             w_without.text_viewport_cols - w_with.text_viewport_cols,
             expected_cols,

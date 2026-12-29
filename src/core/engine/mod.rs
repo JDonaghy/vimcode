@@ -2771,7 +2771,7 @@ q  Escape           Close popup
 
 /// Encode a keypress into the canonical string used for keymap matching.
 /// Must produce the same format as `parse_key_sequence` output.
-fn encode_keypress(key_name: &str, unicode: Option<char>, ctrl: bool) -> String {
+pub(crate) fn encode_keypress(key_name: &str, unicode: Option<char>, ctrl: bool) -> String {
     if ctrl {
         // Ctrl combinations: <C-x>
         let base = if let Some(ch) = unicode {
@@ -3820,6 +3820,13 @@ pub struct Engine {
     /// Returns Err(error_message) on failure.
     #[allow(clippy::type_complexity)]
     pub clipboard_write: Option<Box<dyn Fn(&str) -> Result<(), String>>>,
+    /// `settings.vim_engine = "shadow"` state (see
+    /// `crate::core::vim_bridge`), created on the first shadowed key.
+    pub vim_shadow: Option<Box<crate::core::vim_bridge::VimShadow>>,
+    /// VS Code-mode shadow state (see `crate::core::vscode_bridge`),
+    /// installed only by a test (`Engine::vscode_shadow_install`) — unlike
+    /// `vim_shadow` above, there is no `:set` option that creates this one.
+    pub vscode_shadow: Option<Box<crate::core::vscode_bridge::VscodeShadow>>,
     /// Read a decoded RGBA image off the system clipboard, for
     /// `Engine::acp_attach_clipboard_image`. Set by the GTK backend at
     /// startup the same way `clipboard_read`/`clipboard_write` above are —
@@ -4368,6 +4375,19 @@ pub struct Engine {
     /// by the next `Engine::finish_undo_group` call, whether or not it
     /// actually commits anything.
     pub pending_undojoin: Option<usize>,
+
+    /// Which buffer currently has an undo group open (`Some` between a
+    /// `start_undo_group*` call and the matching `finish_undo_group`),
+    /// tracked independently of whichever buffer happens to be active right
+    /// now. Entering Insert/Replace mode opens a group and leaves it open
+    /// across keystrokes until Escape; if the active buffer changes in the
+    /// meantime (window focus, editor-group focus, tab switch, a different
+    /// file opening in the current window — by mouse or by command),
+    /// this is how `handle_key_dispatch`'s reconciliation at the top of
+    /// every keystroke notices the mismatch and migrates the open group to
+    /// the buffer that's now active, rather than silently recording the
+    /// next keystrokes against a buffer the group was never meant for.
+    pub undo_group_buffer: Option<BufferId>,
 
     // --- Last substitute (&) ---
     /// Last substitute (pattern, replacement, flags) for & repeat.
@@ -5547,6 +5567,8 @@ impl Engine {
             diff_peek: None,
             clipboard_read: None,
             clipboard_write: None,
+            vim_shadow: None,
+            vscode_shadow: None,
             clipboard_read_image: None,
             mouse_drag_active: false,
             mouse_drag_origin_window: None,
@@ -5700,6 +5722,7 @@ impl Engine {
             last_inserted_text: String::new(),
             last_ex_command: None,
             pending_undojoin: None,
+            undo_group_buffer: None,
             last_substitute: None,
             last_sub_replacement: String::new(),
             yank_highlight: None,
@@ -7279,6 +7302,7 @@ pub use ext_panel::ExtSidebarKeyResult;
 mod keys;
 mod lsp_ops;
 mod motions;
+pub(crate) use motions::{word_completions_in_lines, NewlineIndentRules};
 mod panels;
 mod picker;
 mod plugins;

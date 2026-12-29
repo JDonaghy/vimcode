@@ -1,0 +1,6 @@
+# Labels in tests/corpus/opt.toml that Quadraui does not yet match.
+# 'backspace'/'whichwrap' fine-grained Insert-mode Backspace behaviour
+# isn't fully ported yet.
+opt:backspace without eol keeps lines separate
+opt:backspace without start blocks BS after cursor moves off the typed line
+opt:whichwrap Visual-mode <BS> wraps like Normal-mode h

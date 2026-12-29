@@ -3,10 +3,19 @@ use common::*;
 use vimcode_core::{Cursor, Mode};
 
 /// Switch engine to VSCode mode.
+///
+/// Installs the `quadraui_edit::EditEngine` shadow so every key this test
+/// sends through `Engine::handle_key` also runs, on a snapshot, through the
+/// shared VS Code-mode engine — comparing without applying its effects
+/// (`vimcode_core::core::vscode_bridge`). Every recorded difference prints
+/// to stderr as each test's own `Engine` drops (`VscodeShadow::drop`); run
+/// `cargo test --test vscode_mode -- --test-threads=1 --nocapture` to see
+/// them.
 fn vscode_mode(e: &mut vimcode_core::Engine) {
     e.settings.editor_mode = vimcode_core::core::settings::EditorMode::Vscode;
     e.mode = Mode::Insert;
     e.visual_anchor = None;
+    e.vscode_shadow_install();
 }
 
 /// Send a key in VSCode mode (delegates to handle_key which dispatches to handle_vscode_key).

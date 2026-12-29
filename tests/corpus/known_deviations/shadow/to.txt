@@ -1,0 +1,43 @@
+# Labels in tests/corpus/to.toml whose keys make the built-in engine and
+# quadraui_vim differ under vim_engine = "shadow" (tests/vim_differential.rs).
+# Shadow mode compares the state after *every* key, including registers the
+# corpus `expect` does not assert, so it lists more than quadraui/ does.
+
+# Shadow-only: an intermediate state or an unasserted register differs
+# (e.g. the built-in engine leaves "0 unset after a text-object yank, "1
+# unset after a multi-line delete, or a register charwise where Neovim
+# makes it linewise), or the key needs a host hook the shared engine
+# has no equivalent of yet (folds, `<C-o>` mode reporting, macro replay).
+to:dip
+to:dap
+to:dap trailing no blank
+to:dip on blank lines
+to:dap on blank
+to:d2ap
+to:yap cursor
+to:yip cursor
+to:dip at last para
+to:dap only para
+to:di{ multiline
+to:da{ multiline
+to:ci{ multiline
+to:di{ on line with brace and text
+to:yi{ cursor multiline
+to:yi" cursor
+to:dit multiline
+to:cip
+to:di( across lines
+to:yi( cursor
+to:ya( cursor
+to:di( with newline after open
+to:dis multi-line sentence
+to:das multi-line
+to:dip with indented lines
+to:vipJ
+to:>ap
+to:gUip
+to:yi" then P
+to:dip cursor after
+to:dap cursor after
+to:di}
+to:da}

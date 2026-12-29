@@ -1,0 +1,3 @@
+# Labels in tests/corpus/fold.toml that Quadraui does not yet match.
+# (None: fold_query reports the window's closed folds, and the fold
+# commands quadraui_vim leaves unhandled run through vimcode's own.)

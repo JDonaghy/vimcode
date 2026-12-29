@@ -1158,6 +1158,46 @@ mod tests {
             );
         }
 
+        /// `:set vim_engine=shadow` plus `:VimShadowReport` must paint a
+        /// comparison summary on the command line through the real `App`
+        /// dispatch path, not just mutate `Engine` state directly the way
+        /// `tests/vim_differential.rs` checks it (`vim_shadow_report()`,
+        /// `engine.message`). Fails on unfixed `develop`, where neither
+        /// `vim_engine` nor `VimShadowReport` exists yet: `:set
+        /// vim_engine=shadow` would paint an "Unknown option" error and
+        /// `:VimShadowReport` an "Unknown command" one, so the screen never
+        /// contains "compared".
+        #[test]
+        fn render_content_paints_vim_shadow_report_via_shell_app() {
+            let mut h = harness_no_sidebar(plain_engine());
+            let driver = &mut h.driver;
+
+            driver.type_char(':');
+            for c in "set vim_engine=shadow".chars() {
+                driver.type_char(c);
+            }
+            driver.press_named(quadraui::NamedKey::Enter);
+
+            driver.type_char('i');
+            for c in "hello".chars() {
+                driver.type_char(c);
+            }
+            driver.press_named(quadraui::NamedKey::Escape);
+
+            driver.type_char(':');
+            for c in "VimShadowReport".chars() {
+                driver.type_char(c);
+            }
+            driver.press_named(quadraui::NamedKey::Enter);
+
+            let screen = driver.screen();
+            assert!(
+                screen.contains("compared"),
+                ":VimShadowReport should paint a comparison summary on the \
+                 command line; screen:\n{screen}"
+            );
+        }
+
         /// Editing the changed line of a diff pane to equal the other side
         /// must repaint with no diff highlight left: the diff is recomputed
         /// from the edited text, not kept from `:diffsplit` time.
@@ -2384,6 +2424,77 @@ mod tests {
                  left Insert mode); screen:\n{}",
                 driver.screen()
             );
+        }
+
+        /// Single-clicking a file in the Explorer while the editor is
+        /// mid-Insert in a different buffer must open it in Normal mode —
+        /// not carry Insert over from whatever buffer was active before
+        /// the click. A mouse click doesn't go through Escape, so this
+        /// exercises switching the active buffer out from under an open
+        /// Insert session without an intervening Escape masking it. If
+        /// Insert leaked, the `j` below would be typed as a literal
+        /// character into the newly opened file instead of running as a
+        /// motion.
+        #[test]
+        fn explorer_click_opens_file_exits_insert_mode_via_shell_app() {
+            let dir = std::env::temp_dir().join(format!(
+                "vimcode_tui_explorer_click_exits_insert_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let opened = dir.join("opened.txt");
+            std::fs::write(&opened, "one\ntwo\n").unwrap();
+
+            let mut engine = plain_engine();
+            engine.settings.breadcrumbs = false;
+            engine.cwd = dir.clone();
+            engine.explorer_expanded.insert(dir.clone());
+            engine.explorer_rebuild_rows();
+            engine.app_shell.show_panel(&quadraui::WidgetId::new(
+                crate::core::engine::sidebar::PANEL_EXPLORER,
+            ));
+            engine.session.explorer_visible = true;
+            engine.handle_key("i", Some('i'), false);
+            engine.buffer_mut().insert(0, "ZQXW_PRE");
+            assert_eq!(
+                engine.mode,
+                crate::core::Mode::Insert,
+                "precondition: the editor must be in Insert mode in the \
+                 scratch buffer before the explorer click"
+            );
+            let mut h = harness(engine);
+
+            let driver = &mut h.driver;
+            let (x, y) = driver
+                .find("opened.txt")
+                .expect("the populated explorer row must paint opened.txt's file name");
+            driver.click(x, y);
+            driver.render();
+
+            assert!(
+                driver.screen_has("NORMAL"),
+                "clicking a file in the Explorer must leave the editor in \
+                 Normal mode on the newly opened buffer, not carry Insert \
+                 over from the previous buffer; screen:\n{}",
+                driver.screen()
+            );
+
+            driver.type_char('j');
+            assert!(
+                driver.screen_has("NORMAL"),
+                "'j' after the explorer click must run as a motion, not \
+                 re-enter Insert mode; screen:\n{}",
+                driver.screen()
+            );
+            assert!(
+                !driver.screen_has("onej") && !driver.screen_has("twoj"),
+                "'j' must move the cursor, not be typed into the newly \
+                 opened buffer as literal text; screen:\n{}",
+                driver.screen()
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
@@ -15634,6 +15745,91 @@ mod tests {
                 "'G' with 'wrap' and 'linebreak' on must scroll the last \
                  line into view; screen:\n{screen}"
             );
+        }
+
+        /// With `'wrap'` on, `'minimap'` off, and a buffer tall enough to
+        /// overflow the window (so quadraui paints its inline vertical
+        /// scrollbar at the pane's true right edge), the wrap width used to
+        /// split a long line must agree with the column count quadraui's
+        /// own paint actually gives the text. `render_viewport_cols` (the
+        /// value recorded as [`painted_wrap_cols`]) must exclude the
+        /// scrollbar's own column even when the minimap strip is off;
+        /// counting it would make the wrap one column too wide, landing the
+        /// last character of each wrapped row on the column the scrollbar
+        /// paints over, where it is never shown anywhere.
+        ///
+        /// Probes `vp` from a short filler buffer first (same two-step
+        /// shape as [`linebreak_scroll_to_last_line_shows_it`]), then builds
+        /// a marker line of `3 * vp` `'Z'`s — exactly three full wrapped
+        /// rows, no short remainder row to complicate the check — and
+        /// confirms column `vp - 1` of the text area, on every wrapped row
+        /// but the last, still paints `'Z'` rather than the scrollbar's
+        /// `'█'`/`'░'` glyph.
+        ///
+        /// RED verified against unfixed `develop`: reverting
+        /// `window_builder.rs`'s `inline_scrollbar_w` subtraction makes this
+        /// fail — column `vp - 1` reads a scrollbar glyph instead of `'Z'`.
+        #[test]
+        fn wrap_without_minimap_paints_up_to_the_scrollbar_column_not_past_it() {
+            let _settings_guard = crate::core::settings::TestSettingsPathGuard::install(
+                std::env::temp_dir().join(format!(
+                    "vimcode_test_2318_no_settings_{}_{:?}.json",
+                    std::process::id(),
+                    std::thread::current().id()
+                )),
+            );
+            let mut engine = plain_engine();
+            engine.settings.minimap = false;
+            engine.settings.wrap = true;
+            // Enough filler lines to overflow the window vertically, so
+            // quadraui paints an inline vertical scrollbar at all.
+            let mut probe_text = String::new();
+            for _ in 0..60 {
+                probe_text.push_str("x\n");
+            }
+            engine.buffer_mut().insert(0, &probe_text);
+            let mut h = harness_no_sidebar(engine);
+            h.driver.render();
+            h.driver.tick();
+            let vp = painted_wrap_cols(&h);
+
+            // Three full wrapped rows of 'Z' (no spaces, so word-wrap falls
+            // back to a hard character wrap at exactly `vp` per row), then
+            // the same filler lines to keep the window overflowing.
+            let marker_len = vp * 3;
+            let text = format!("{}\n{}", "Z".repeat(marker_len), "x\n".repeat(60));
+            let cur_len = h.engine.borrow().buffer().len_chars();
+            h.engine.borrow_mut().buffer_mut().delete_range(0, cur_len);
+            h.engine.borrow_mut().buffer_mut().insert(0, &text);
+            h.driver.render();
+
+            let screen = h.driver.screen();
+            let rows: Vec<&str> = screen.lines().collect();
+            let marker_rows: Vec<&&str> = rows.iter().filter(|r| r.contains('Z')).collect();
+            assert!(
+                marker_rows.len() >= 2,
+                "fixture must wrap the marker line across at least two \
+                 rows; screen:\n{screen}"
+            );
+
+            // Skip the last marker row: with word-boundary wrapping a
+            // trailing row isn't guaranteed to be a full `vp` columns wide,
+            // so column `vp - 1` there isn't a meaningful check.
+            for row in &marker_rows[..marker_rows.len() - 1] {
+                let row_chars: Vec<char> = row.chars().collect();
+                let text_start = row_chars
+                    .iter()
+                    .position(|&c| c == 'Z')
+                    .expect("row filtered for containing 'Z' must have one");
+                let last_text_col = text_start + vp - 1;
+                assert_eq!(
+                    row_chars.get(last_text_col).copied(),
+                    Some('Z'),
+                    "the wrapped row's last text column (vp={vp}) must \
+                     still paint the marker character, not be overdrawn by \
+                     the scrollbar column; row: {row:?}, screen:\n{screen}"
+                );
+            }
         }
     }
 
