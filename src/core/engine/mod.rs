@@ -4376,6 +4376,19 @@ pub struct Engine {
     /// actually commits anything.
     pub pending_undojoin: Option<usize>,
 
+    /// Which buffer currently has an undo group open (`Some` between a
+    /// `start_undo_group*` call and the matching `finish_undo_group`),
+    /// tracked independently of whichever buffer happens to be active right
+    /// now. Entering Insert/Replace mode opens a group and leaves it open
+    /// across keystrokes until Escape; if the active buffer changes in the
+    /// meantime (window focus, editor-group focus, tab switch, a different
+    /// file opening in the current window — by mouse or by command),
+    /// this is how `handle_key_dispatch`'s reconciliation at the top of
+    /// every keystroke notices the mismatch and migrates the open group to
+    /// the buffer that's now active, rather than silently recording the
+    /// next keystrokes against a buffer the group was never meant for.
+    pub undo_group_buffer: Option<BufferId>,
+
     // --- Last substitute (&) ---
     /// Last substitute (pattern, replacement, flags) for & repeat.
     pub last_substitute: Option<(String, String, String)>,
@@ -5709,6 +5722,7 @@ impl Engine {
             last_inserted_text: String::new(),
             last_ex_command: None,
             pending_undojoin: None,
+            undo_group_buffer: None,
             last_substitute: None,
             last_sub_replacement: String::new(),
             yank_highlight: None,

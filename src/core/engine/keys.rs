@@ -140,6 +140,14 @@ impl Engine {
         unicode: Option<char>,
         ctrl: bool,
     ) -> EngineAction {
+        // Migrate a still-open undo group onto whichever buffer is active
+        // now, if focus moved to a different buffer since the group was
+        // opened (window focus, editor-group focus, tab switch, a file
+        // opening in the current window — by mouse or by command). Must run
+        // before anything below extends the group onto this keystroke's
+        // buffer.
+        self.reconcile_undo_group_for_focus_change();
+
         // Decide whether this keystroke should drop the remembered
         // `curswant` (Normal-mode vertical-motion desired column) before any
         // of the pending-state fields it inspects get consumed below.
