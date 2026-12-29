@@ -3792,6 +3792,14 @@ impl Engine {
         mode: OpenMode,
         record_jump: bool,
     ) -> Result<(), String> {
+        // End any open Insert session before this file becomes active — the
+        // same cleanup `Esc` performs. Needed even when the reuse-pristine
+        // branch below ends up keeping the same `BufferId` (renaming the
+        // still-pristine startup scratch buffer in place):
+        // `switch_window_buffer`'s own `current_id != buffer_id` guard
+        // wouldn't see that case as a change at all, since the id never
+        // changes.
+        self.escape_to_normal();
         // Check which buffers exist before opening (to detect reuse vs creation)
         let existing_ids: Vec<_> = self.buffer_manager.list();
         let current = self.active_buffer_id();
