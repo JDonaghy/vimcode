@@ -7470,6 +7470,218 @@ fn test_open_file_preview_permanent_file_just_switches() {
 }
 
 // =======================================================================
+// Opening a file always exits Insert mode (#2334)
+// =======================================================================
+//
+// Insert mode is tracked on `Engine`, not per-window or per-buffer, so it
+// silently carries over to whatever buffer becomes active next unless the
+// route that activates it explicitly ends it first (`Engine::escape_to_normal`).
+// Each test below starts an Insert session with nothing typed yet, exercises
+// one such route, and checks both that the mode is `Normal` on the newly
+// active buffer and that a subsequent `j` moves the cursor instead of being
+// inserted as text.
+
+#[test]
+fn test_switch_window_buffer_exits_insert_mode() {
+    // `:e` on a path that isn't open yet routes through
+    // `open_file_with_mode_impl` -> `switch_window_buffer`.
+    let path = test_temp_path("vimcode_test_insert_exit_switch_buffer.txt");
+    std::fs::write(&path, "one\ntwo\n").unwrap();
+
+    let mut engine = Engine::new();
+    press_char(&mut engine, 'i');
+    assert_eq!(engine.mode, Mode::Insert);
+
+    engine
+        .open_file_with_mode(&path, OpenMode::Permanent)
+        .unwrap();
+    assert_eq!(
+        engine.mode,
+        Mode::Normal,
+        "opening a file must leave the editor in Normal mode"
+    );
+
+    press_char(&mut engine, 'j');
+    assert_eq!(
+        engine.view().cursor.line,
+        1,
+        "'j' must move the cursor, not be typed into the new buffer"
+    );
+    let text: String = engine.buffer().content.to_string();
+    assert_eq!(text, "one\ntwo\n", "no stray 'j' was inserted");
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn test_next_buffer_exits_insert_mode() {
+    // `:bn` (and `:bp`/alternate-buffer/`:b N`) all go through
+    // `switch_window_buffer` too, switching between buffers that are
+    // already open rather than opening a new one.
+    let path_a = test_temp_path("vimcode_test_insert_exit_next_buffer_a.txt");
+    let path_b = test_temp_path("vimcode_test_insert_exit_next_buffer_b.txt");
+    std::fs::write(&path_a, "aaa\n").unwrap();
+    std::fs::write(&path_b, "bbb\nccc\n").unwrap();
+
+    let mut engine = Engine::new();
+    engine
+        .open_file_with_mode(&path_a, OpenMode::Permanent)
+        .unwrap();
+    engine
+        .open_file_with_mode(&path_b, OpenMode::Permanent)
+        .unwrap();
+    // Back on A, enter Insert, then switch to the next buffer (B).
+    engine.goto_buffer(1);
+    press_char(&mut engine, 'i');
+    assert_eq!(engine.mode, Mode::Insert);
+
+    engine.next_buffer();
+    assert_eq!(engine.mode, Mode::Normal);
+
+    press_char(&mut engine, 'j');
+    assert_eq!(engine.view().cursor.line, 1);
+    let text: String = engine.buffer().content.to_string();
+    assert_eq!(text, "bbb\nccc\n");
+
+    let _ = std::fs::remove_file(&path_a);
+    let _ = std::fs::remove_file(&path_b);
+}
+
+#[test]
+fn test_open_file_in_tab_exits_insert_mode() {
+    // Explorer/quick-open opening a file that isn't shown in any tab yet.
+    let path = test_temp_path("vimcode_test_insert_exit_open_in_tab.txt");
+    std::fs::write(&path, "one\ntwo\n").unwrap();
+
+    let mut engine = Engine::new();
+    press_char(&mut engine, 'i');
+    assert_eq!(engine.mode, Mode::Insert);
+
+    engine.open_file_in_tab(&path);
+    assert_eq!(engine.mode, Mode::Normal);
+
+    press_char(&mut engine, 'j');
+    assert_eq!(engine.view().cursor.line, 1);
+    let text: String = engine.buffer().content.to_string();
+    assert_eq!(text, "one\ntwo\n");
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn test_open_file_preview_exits_insert_mode() {
+    // Explorer single-click preview.
+    let path = test_temp_path("vimcode_test_insert_exit_preview.txt");
+    std::fs::write(&path, "one\ntwo\n").unwrap();
+
+    let mut engine = Engine::new();
+    press_char(&mut engine, 'i');
+    assert_eq!(engine.mode, Mode::Insert);
+
+    engine.open_file_preview(&path);
+    assert_eq!(engine.mode, Mode::Normal);
+
+    press_char(&mut engine, 'j');
+    assert_eq!(engine.view().cursor.line, 1);
+    let text: String = engine.buffer().content.to_string();
+    assert_eq!(text, "one\ntwo\n");
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn test_open_file_in_window_exits_insert_mode() {
+    // Location-list / search / diagnostic jumps that stay in a specific
+    // window (`qf_jump`'s bound-list path) rather than opening a new tab.
+    let path = test_temp_path("vimcode_test_insert_exit_open_in_window.txt");
+    std::fs::write(&path, "one\ntwo\n").unwrap();
+
+    let mut engine = Engine::new();
+    let win = engine.active_window_id();
+    press_char(&mut engine, 'i');
+    assert_eq!(engine.mode, Mode::Insert);
+
+    engine.open_file_in_window(win, &path);
+    assert_eq!(engine.mode, Mode::Normal);
+
+    press_char(&mut engine, 'j');
+    assert_eq!(engine.view().cursor.line, 1);
+    let text: String = engine.buffer().content.to_string();
+    assert_eq!(text, "one\ntwo\n");
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn test_goto_tab_exits_insert_mode() {
+    // Clicking a different, already-open tab in the tab bar
+    // (`handle_tab_bar_click` -> `goto_tab`).
+    let path_b = test_temp_path("vimcode_test_insert_exit_goto_tab.txt");
+    std::fs::write(&path_b, "bbb\nccc\n").unwrap();
+
+    let mut engine = Engine::new();
+    engine.new_tab(Some(&path_b));
+    // Back to tab 0, enter Insert, then click tab 1 in the bar.
+    engine.goto_tab(0);
+    press_char(&mut engine, 'i');
+    assert_eq!(engine.mode, Mode::Insert);
+
+    engine.goto_tab(1);
+    assert_eq!(engine.mode, Mode::Normal);
+
+    press_char(&mut engine, 'j');
+    assert_eq!(engine.view().cursor.line, 1);
+    let text: String = engine.buffer().content.to_string();
+    assert_eq!(text, "bbb\nccc\n");
+
+    let _ = std::fs::remove_file(&path_b);
+}
+
+#[test]
+fn test_new_tab_with_file_exits_insert_mode() {
+    // `:tabe <file>` / "Open in New Tab" opens a file into a brand-new tab
+    // and focuses it.
+    let path = test_temp_path("vimcode_test_insert_exit_new_tab_file.txt");
+    std::fs::write(&path, "one\ntwo\n").unwrap();
+
+    let mut engine = Engine::new();
+    press_char(&mut engine, 'i');
+    assert_eq!(engine.mode, Mode::Insert);
+
+    engine.new_tab(Some(&path));
+    assert_eq!(engine.mode, Mode::Normal);
+
+    press_char(&mut engine, 'j');
+    assert_eq!(engine.view().cursor.line, 1);
+    let text: String = engine.buffer().content.to_string();
+    assert_eq!(text, "one\ntwo\n");
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn test_split_window_with_file_exits_insert_mode() {
+    // "Open to the Side" / `:vsplit <file>` opens a file into a new split
+    // and focuses it.
+    let path = test_temp_path("vimcode_test_insert_exit_split_file.txt");
+    std::fs::write(&path, "one\ntwo\n").unwrap();
+
+    let mut engine = Engine::new();
+    press_char(&mut engine, 'i');
+    assert_eq!(engine.mode, Mode::Insert);
+
+    engine.split_window(SplitDirection::Vertical, Some(&path));
+    assert_eq!(engine.mode, Mode::Normal);
+
+    press_char(&mut engine, 'j');
+    assert_eq!(engine.view().cursor.line, 1);
+    let text: String = engine.buffer().content.to_string();
+    assert_eq!(text, "one\ntwo\n");
+
+    let _ = std::fs::remove_file(&path);
+}
+
+// =======================================================================
 // Visual Block Mode Tests
 // =======================================================================
 
