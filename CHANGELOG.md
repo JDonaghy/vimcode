@@ -15,6 +15,27 @@ no matching section fails the release job before anything is published (see
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-29
+### Added
+- Experimental: `:set vim_engine=shadow` checks quadraui's shared Vim engine
+  against vimcode's own as you type. vimcode's engine still makes every edit;
+  the shared one runs on a snapshot and its result is thrown away.
+  `:VimShadowReport` shows how often the two differed, by key. The default is
+  still `builtin`. Differences are logged to `vim_shadow/differences.jsonl` in
+  vimcode's data directory. **That log contains text from the files you edit.**
+  vimcode never uploads it, and you can delete it at any time.
+
+### Changed
+- quadraui and quadraui-lua bumped from 0.20 to 0.26.
+
+### Fixed
+- Opening a file always leaves the editor in Normal mode. Insert mode could
+  carry over from the previous file, so motion keys were typed as text.
+- Text typed after moving to another file while in Insert mode can be undone.
+  `u` used to say "Already at oldest change".
+- With `wrap` on and the minimap off, the scrollbar no longer hides the last
+  character of each wrapped row.
+
 ## [0.17.1] - 2026-12-22
 ### Fixed
 - Starting a `/` search no longer crashes after a file open in another tab shrank
