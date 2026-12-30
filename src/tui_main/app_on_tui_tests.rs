@@ -1198,6 +1198,62 @@ mod tests {
             );
         }
 
+        /// `:set vscode_engine=shadow` plus `:VscodeShadowReport` must paint
+        /// a comparison summary on the command line through the real `App`
+        /// dispatch path, not just mutate `Engine` state directly the way
+        /// `src/core/vscode_bridge.rs`'s own `#[cfg(test)]` module checks it
+        /// (`vscode_shadow_report()`, `engine.message`). Fails on unfixed
+        /// `develop`, where neither `vscode_engine` nor `VscodeShadowReport`
+        /// exists yet: `:set vscode_engine=shadow` would paint an "Unknown
+        /// option" error and `:VscodeShadowReport` an "Unknown command"
+        /// one, so the screen never contains "compared". Ctrl+G
+        /// (`vscode_goto_line`) opens the command bar — VS Code mode's own
+        /// way in, since a literal `:` there just types a `:` character.
+        #[test]
+        fn render_content_paints_vscode_shadow_report_via_shell_app() {
+            let mut engine = plain_engine();
+            engine.settings.editor_mode = crate::core::settings::EditorMode::Vscode;
+            engine.mode = crate::core::Mode::Insert;
+            engine.buffer_mut().insert(0, "{}");
+            engine.view_mut().cursor = crate::core::Cursor { line: 0, col: 1 };
+            let mut h = harness_no_sidebar(engine);
+            let driver = &mut h.driver;
+
+            let ctrl_g = quadraui::UiEvent::KeyPressed {
+                key: quadraui::Key::Char('g'),
+                modifiers: quadraui::Modifiers {
+                    ctrl: true,
+                    ..quadraui::Modifiers::default()
+                },
+                repeat: false,
+            };
+
+            driver.dispatch(ctrl_g.clone());
+            for c in "set vscode_engine=shadow".chars() {
+                driver.type_char(c);
+            }
+            driver.press_named(quadraui::NamedKey::Enter);
+
+            // Back in VS Code mode's own Insert state: `<CR>` inside an
+            // empty `{}` pair is the known builtin/`EditEngine` divergence
+            // (`shadow_records_a_real_difference`,
+            // `src/core/vscode_bridge.rs`).
+            driver.press_named(quadraui::NamedKey::Enter);
+
+            driver.dispatch(ctrl_g);
+            for c in "VscodeShadowReport".chars() {
+                driver.type_char(c);
+            }
+            driver.press_named(quadraui::NamedKey::Enter);
+
+            let screen = driver.screen();
+            assert!(
+                screen.contains("compared"),
+                ":VscodeShadowReport should paint a comparison summary on \
+                 the command line; screen:\n{screen}"
+            );
+        }
+
         /// Editing the changed line of a diff pane to equal the other side
         /// must repaint with no diff highlight left: the diff is recomputed
         /// from the edited text, not kept from `:diffsplit` time.

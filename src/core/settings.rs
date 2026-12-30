@@ -113,6 +113,48 @@ impl VimEngineKind {
     }
 }
 
+/// Which engine drives keystrokes in `editor_mode = "vscode"` — the
+/// [`VimEngineKind`] sibling for VS Code mode.
+///
+/// **Experimental.** `builtin` is vimcode's own VS Code-mode dispatch
+/// (`handle_vscode_key`, `src/core/engine/vscode.rs`) and the only one that
+/// ever edits text. `shadow` keeps `builtin` authoritative but also runs
+/// every eligible key through `quadraui_edit::EditEngine` on a snapshot of
+/// the buffer and selection, discarding its effects, and records any
+/// difference between the two (see `crate::core::vscode_bridge`).
+///
+/// Shadow-mode difference logs are JSON lines that contain **buffer text**:
+/// they are written only to the local data dir
+/// (`<data dir>/vscode_shadow/differences.jsonl`), never uploaded anywhere,
+/// and can be deleted at any time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum VscodeEngineKind {
+    /// vimcode's own VS Code-mode dispatch only (default).
+    #[default]
+    Builtin,
+    /// The built-in dispatch, with `quadraui_edit::EditEngine` run alongside
+    /// it on a snapshot and every difference logged locally.
+    Shadow,
+}
+
+impl VscodeEngineKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            VscodeEngineKind::Builtin => "builtin",
+            VscodeEngineKind::Shadow => "shadow",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "builtin" => Ok(VscodeEngineKind::Builtin),
+            "shadow" => Ok(VscodeEngineKind::Shadow),
+            _ => Err(format!("Unknown vscode_engine '{value}' (builtin|shadow)")),
+        }
+    }
+}
+
 /// How right-click context menus are presented — platform look-and-feel,
 /// **not** a keybinding paradigm (that's [`EditorMode`]; the two are
 /// orthogonal and must not be folded together).
@@ -390,6 +432,13 @@ pub struct Settings {
     /// [`VimEngineKind`].
     #[serde(default)]
     pub vim_engine: VimEngineKind,
+
+    /// Experimental: `builtin` (default) or `shadow`, which also runs
+    /// `quadraui_edit::EditEngine` on a snapshot of every eligible key in
+    /// `editor_mode = "vscode"` and logs the differences — buffer text
+    /// included — to a local file. See [`VscodeEngineKind`].
+    #[serde(default)]
+    pub vscode_engine: VscodeEngineKind,
 
     /// How right-click context menus are presented (native OS popup vs.
     /// the in-window rasteriser). See [`MenuStyle`] — orthogonal to
@@ -1860,6 +1909,7 @@ impl Default for Settings {
             completion_keys: CompletionKeys::default(),
             editor_mode: EditorMode::Vim,
             vim_engine: VimEngineKind::Builtin,
+            vscode_engine: VscodeEngineKind::Builtin,
             menu_style: MenuStyle::Auto,
             leader: default_leader(),
             wrap: false,
@@ -3055,6 +3105,7 @@ impl Settings {
                 _ => return Err(format!("Unknown mode '{}' (vim|vscode)", value)),
             },
             "vim_engine" => self.vim_engine = VimEngineKind::parse(value)?,
+            "vscode_engine" => self.vscode_engine = VscodeEngineKind::parse(value)?,
             "scrolloff" | "so" => {
                 let n: usize = value
                     .parse()
@@ -3447,6 +3498,7 @@ impl Settings {
                 }
             )),
             "vim_engine" => Ok(format!("vim_engine={}", self.vim_engine.as_str())),
+            "vscode_engine" => Ok(format!("vscode_engine={}", self.vscode_engine.as_str())),
             "wrap" => Ok(if self.wrap {
                 "wrap".to_string()
             } else {
@@ -3936,6 +3988,7 @@ impl Settings {
                 EditorMode::Vscode => "vscode".to_string(),
             },
             "vim_engine" => self.vim_engine.as_str().to_string(),
+            "vscode_engine" => self.vscode_engine.as_str().to_string(),
             "menu_style" => match self.menu_style {
                 MenuStyle::Auto => "auto".to_string(),
                 MenuStyle::Native => "native".to_string(),
@@ -4108,6 +4161,7 @@ impl Settings {
                 };
             }
             "vim_engine" => self.vim_engine = VimEngineKind::parse(value)?,
+            "vscode_engine" => self.vscode_engine = VscodeEngineKind::parse(value)?,
             "menu_style" => {
                 self.menu_style = match value {
                     "auto" | "inherit" => MenuStyle::Auto,
