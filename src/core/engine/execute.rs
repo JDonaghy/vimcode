@@ -2997,6 +2997,14 @@ impl Engine {
             return EngineAction::None;
         }
 
+        // `:VscodeShadowReport`: summarises `settings.vscode_engine =
+        // "shadow"`'s comparison counts (`src/core/vscode_bridge.rs`) — a
+        // no-op unless shadow mode is active.
+        if cmd == "VscodeShadowReport" {
+            self.ex_vscode_shadow_report();
+            return EngineAction::None;
+        }
+
         // Handle `:registers`/`:display` (`:h :registers`): with no arguments,
         // lists every non-empty register in Neovim's canonical order; with a
         // `{register-name}...` argument, restricts the listing to just those

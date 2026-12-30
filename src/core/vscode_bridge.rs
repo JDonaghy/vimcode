@@ -2,11 +2,16 @@
 //! VS Code-mode dispatch (`handle_vscode_key`, `src/core/engine/vscode.rs`)
 //! on a snapshot of the buffer/selection, recording every difference —
 //! never applying the shared engine's own edits. The VS Code-mode sibling
-//! of [`crate::core::vim_bridge`]'s Vim shadow mode, but test-only: nothing
-//! installs [`VscodeShadow`] except [`Engine::vscode_shadow_install`],
-//! which only `tests/vscode_mode.rs` and `tests/vscode_keybinding_parity.rs`
-//! call (from their shared `vscode_mode()` test helper), so every existing
-//! test in both suites now also drives this comparison, unmodified.
+//! of [`crate::core::vim_bridge`]'s Vim shadow mode.
+//!
+//! Two installers: [`Engine::vscode_shadow_install`], which
+//! `tests/vscode_mode.rs` and `tests/vscode_keybinding_parity.rs` call (from
+//! their shared `vscode_mode()` test helper) so every existing test in both
+//! suites also drives this comparison, unmodified; and
+//! `settings.vscode_engine = "shadow"` (`src/core/engine/keys.rs`), which
+//! lazily installs the same default [`VscodeShadow`] the first time a key is
+//! eligible, the same way `settings.vim_engine = "shadow"` does for
+//! [`crate::core::vim_bridge::VimShadow`].
 //!
 //! ## Why only a slice of each key is compared
 //!
@@ -44,6 +49,10 @@
 //! and letting it see a `Ctrl+K` this bridge never resolves would leave
 //! that bit set for every call after, silently skewing every later
 //! comparison in the same test.
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use quadraui_text::{Pos as QPos, Selection, Selections};
 
@@ -321,10 +330,26 @@ fn vscode_shadow_skip_reason(
 /// [`Engine::vscode_shadow_after_key`].
 struct Inflight {
     label: String,
+    /// The built-in engine's text/cursor/anchor just before dispatch — the
+    /// log entry's `"before"` field if this key ends up a difference.
+    before_text: ropey::Rope,
+    before_cursor: super::Cursor,
+    before_anchor: super::Cursor,
     /// `Ok`: the shared engine's own resulting text + primary selection.
     /// `Err`: why comparison must be skipped, discovered only once the
     /// shared engine's own call returned (a host effect it can't act on).
     outcome: Result<(ropey::Rope, Selection), &'static str>,
+}
+
+/// One side's text + cursor + anchor, as logged.
+fn state_json(text: &ropey::Rope, cursor: QPos, anchor: QPos) -> serde_json::Value {
+    let text = text.to_string();
+    let lines: Vec<&str> = text.split('\n').collect();
+    serde_json::json!({
+        "lines": lines,
+        "cursor": { "line": cursor.line, "col": cursor.col },
+        "anchor": { "line": anchor.line, "col": anchor.col },
+    })
 }
 
 /// Per-key counts, same shape as `vim_bridge::ShadowKeyCounts`.
@@ -335,25 +360,141 @@ pub struct VscodeShadowKeyCounts {
     pub skipped: usize,
 }
 
-/// What a test reads back after driving keys through a
-/// [`VscodeShadow`]-installed [`Engine`].
+/// What `:VscodeShadowReport` summarises, and what a test reads back after
+/// driving keys through a [`VscodeShadow`]-installed [`Engine`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VscodeShadowReport {
     pub compared: usize,
     pub differences: usize,
     pub skipped: usize,
+    /// JSON-line entries actually written (or held, with no log file).
+    pub logged: usize,
+    /// Differences not logged because of the rate limit.
+    pub rate_limited: usize,
     pub by_key: std::collections::BTreeMap<String, VscodeShadowKeyCounts>,
     pub skip_reasons: std::collections::BTreeMap<String, usize>,
     /// One human-readable line per recorded difference, in order.
     pub diffs: Vec<String>,
 }
 
-/// Shadow-mode state owned by an [`Engine`] once a test installs it via
-/// [`Engine::vscode_shadow_install`].
+impl VscodeShadowReport {
+    /// The `:VscodeShadowReport` text: totals, then one row per key with a
+    /// difference or skip, most differences first. Mirrors
+    /// `vim_bridge::ShadowReport::render`.
+    pub fn render(&self) -> String {
+        let mut lines = vec![format!(
+            "vscode shadow: {} compared, {} differences ({} logged, {} rate-limited), {} skipped",
+            self.compared, self.differences, self.logged, self.rate_limited, self.skipped
+        )];
+        let mut rows: Vec<(&String, &VscodeShadowKeyCounts)> = self
+            .by_key
+            .iter()
+            .filter(|(_, c)| c.differences > 0 || c.skipped > 0)
+            .collect();
+        rows.sort_by(|a, b| b.1.differences.cmp(&a.1.differences).then(a.0.cmp(b.0)));
+        if !rows.is_empty() {
+            lines.push(format!(
+                "{:<10} {:>9} {:>11} {:>8}",
+                "key", "compared", "differences", "skipped"
+            ));
+            for (key, c) in rows {
+                lines.push(format!(
+                    "{:<10} {:>9} {:>11} {:>8}",
+                    key, c.compared, c.differences, c.skipped
+                ));
+            }
+        }
+        if !self.skip_reasons.is_empty() {
+            let reasons: Vec<String> = self
+                .skip_reasons
+                .iter()
+                .map(|(r, n)| format!("{r}={n}"))
+                .collect();
+            lines.push(format!("skips: {}", reasons.join(" ")));
+        }
+        lines.join("\n")
+    }
+}
+
+/// Most entries written to the log in any one [`LOG_WINDOW`]. Same budget
+/// as `vim_bridge::LOG_BURST`.
+const LOG_BURST: usize = 10;
+const LOG_WINDOW: Duration = Duration::from_secs(60);
+/// Most entries written in one editor session.
+const LOG_SESSION_CAP: usize = 500;
+
+/// Shadow-mode state owned by an [`Engine`] while `vscode_engine = "shadow"`
+/// (or a test installed it directly via [`Engine::vscode_shadow_install`]).
 pub struct VscodeShadow {
     engine: quadraui_edit::EditEngine,
     report: VscodeShadowReport,
     inflight: Option<Inflight>,
+    log_path: Option<PathBuf>,
+    log_window: VecDeque<Instant>,
+    /// Entries kept in memory (the same JSON written to `log_path`), capped
+    /// like the file — what a test without a log file reads back.
+    entries: Vec<serde_json::Value>,
+}
+
+impl VscodeShadow {
+    fn new() -> Self {
+        // Integration tests suppress disk saves; they never write the log
+        // unless they point it at a directory themselves.
+        let log_path = (!crate::core::session::saves_suppressed()).then(|| {
+            crate::core::paths::vimcode_data_dir()
+                .join("vscode_shadow")
+                .join("differences.jsonl")
+        });
+        Self {
+            engine: quadraui_edit::EditEngine::new(),
+            report: VscodeShadowReport::default(),
+            inflight: None,
+            log_path,
+            log_window: VecDeque::new(),
+            entries: Vec::new(),
+        }
+    }
+
+    /// Logs one difference (subject to the rate limit) and resynchronises
+    /// the shared engine so the same root cause cannot be logged again on
+    /// every following key: a fresh [`quadraui_edit::EditEngine`] carries
+    /// none of the small internal state (`pending_ctrl_k`, the per-selection
+    /// vertical-motion goal column) the diverged one just left behind, and
+    /// every key already rebuilds its buffer/selection input fresh from the
+    /// built-in engine (see [`Engine::vscode_shadow_prepare`]), so nothing
+    /// else needs resetting.
+    fn record_difference(&mut self, entry: serde_json::Value) {
+        self.report.differences += 1;
+        let now = Instant::now();
+        while self
+            .log_window
+            .front()
+            .is_some_and(|t| now.duration_since(*t) > LOG_WINDOW)
+        {
+            self.log_window.pop_front();
+        }
+        if self.log_window.len() >= LOG_BURST || self.report.logged >= LOG_SESSION_CAP {
+            self.report.rate_limited += 1;
+        } else {
+            self.log_window.push_back(now);
+            self.report.logged += 1;
+            if let Some(path) = &self.log_path {
+                use std::io::Write;
+                if let Some(dir) = path.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                if let Ok(mut file) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                {
+                    let _ = writeln!(file, "{entry}");
+                }
+            }
+            self.entries.push(entry);
+        }
+        self.engine = quadraui_edit::EditEngine::new();
+    }
 }
 
 impl Drop for VscodeShadow {
@@ -409,26 +550,59 @@ fn effect_is_comparable(effect: &quadraui_text::Effect) -> bool {
 }
 
 impl Engine {
-    /// Installs a fresh [`VscodeShadow`] — the only way one is ever
-    /// created; called only by `tests/vscode_mode.rs`'s and
-    /// `tests/vscode_keybinding_parity.rs`'s shared `vscode_mode()` test
-    /// helper, never by production code.
+    /// Installs a fresh [`VscodeShadow`], unconditionally — how a test forces
+    /// shadowing on regardless of `settings.vscode_engine`. Called by
+    /// `tests/vscode_mode.rs`'s and `tests/vscode_keybinding_parity.rs`'s
+    /// shared `vscode_mode()` test helper; production code instead relies on
+    /// [`Engine::vscode_shadow_before_key`]'s own lazy install once
+    /// `settings.vscode_engine = "shadow"`.
     pub fn vscode_shadow_install(&mut self) {
-        self.vscode_shadow = Some(Box::new(VscodeShadow {
-            engine: quadraui_edit::EditEngine::new(),
-            report: VscodeShadowReport::default(),
-            inflight: None,
-        }));
+        self.vscode_shadow = Some(Box::new(VscodeShadow::new()));
     }
 
-    /// Shadow-mode counters, `None` before [`Engine::vscode_shadow_install`].
+    /// Points the difference log at `path` (`None`: keep entries in memory
+    /// only).
+    pub fn vscode_shadow_set_log_path(&mut self, path: Option<PathBuf>) {
+        let shadow = self
+            .vscode_shadow
+            .get_or_insert_with(|| Box::new(VscodeShadow::new()));
+        shadow.log_path = path;
+    }
+
+    /// Shadow-mode counters, `None` before the first shadowed key.
     pub fn vscode_shadow_report(&self) -> Option<VscodeShadowReport> {
         self.vscode_shadow.as_ref().map(|s| s.report.clone())
     }
 
-    /// Shadow-mode hook run before [`Engine::handle_key`] dispatches a key,
-    /// gated by the caller on `self.vscode_shadow.is_some()`. Returns
-    /// whether [`Engine::vscode_shadow_after_key`] must run after it.
+    /// The logged difference entries (subject to the rate limit), as JSON.
+    pub fn vscode_shadow_entries(&self) -> &[serde_json::Value] {
+        self.vscode_shadow
+            .as_ref()
+            .map(|s| s.entries.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// `:VscodeShadowReport`.
+    pub(crate) fn ex_vscode_shadow_report(&mut self) {
+        self.message = match self.vscode_shadow_report() {
+            Some(report) => report.render(),
+            None if self.settings.vscode_engine
+                == crate::core::settings::VscodeEngineKind::Shadow =>
+            {
+                "vscode shadow: no keys shadowed yet".to_string()
+            }
+            None => "vscode shadow: off (:set vscode_engine=shadow)".to_string(),
+        };
+    }
+
+    /// Shadow-mode hook run before [`Engine::handle_key`] dispatches a key.
+    /// Returns whether [`Engine::vscode_shadow_after_key`] must run after
+    /// it. Lazily installs a default [`VscodeShadow`] the first time this is
+    /// reached with none installed yet — the caller
+    /// (`src/core/engine/keys.rs`) only calls this once `self.vscode_shadow`
+    /// is already `Some` (a test's explicit install) or
+    /// `settings.vscode_engine == Shadow`, mirroring
+    /// `Engine::vim_shadow_before_key`.
     pub(crate) fn vscode_shadow_before_key(
         &mut self,
         key_name: &str,
@@ -440,7 +614,7 @@ impl Engine {
         }
         let mut shadow = match self.vscode_shadow.take() {
             Some(shadow) => shadow,
-            None => return false,
+            None => Box::new(VscodeShadow::new()),
         };
         let run = self.vscode_shadow_prepare(&mut shadow, key_name, unicode, ctrl);
         self.vscode_shadow = Some(shadow);
@@ -464,9 +638,10 @@ impl Engine {
         };
         let cursor = *self.cursor();
         let anchor = self.visual_anchor.unwrap_or(cursor);
+        let before_text = (*self.buffer().content).clone();
         let mut selections = Selections::single(Selection::new(to_qpos(anchor), to_qpos(cursor)));
         let ctx = host_context(self);
-        let mut buf = RopeTextBuffer::new((*self.buffer().content).clone());
+        let mut buf = RopeTextBuffer::new(before_text.clone());
         let effects = shadow
             .engine
             .handle_key(key, mods, &mut buf, &mut selections, &ctx);
@@ -475,7 +650,13 @@ impl Engine {
         } else {
             Err("host_effect")
         };
-        shadow.inflight = Some(Inflight { label, outcome });
+        shadow.inflight = Some(Inflight {
+            label,
+            before_text,
+            before_cursor: cursor,
+            before_anchor: anchor,
+            outcome,
+        });
         true
     }
 
@@ -531,7 +712,6 @@ impl Engine {
         if text_matches && sel_matches {
             return;
         }
-        shadow.report.differences += 1;
         shadow
             .report
             .by_key
@@ -543,6 +723,17 @@ impl Engine {
              | edit_engine head={:?} anchor={:?} text={edit_text:?}",
             edit_sel.head, edit_sel.anchor,
         ));
+        let entry = serde_json::json!({
+            "key": label,
+            "before": state_json(
+                &inflight.before_text,
+                to_qpos(inflight.before_cursor),
+                to_qpos(inflight.before_anchor),
+            ),
+            "builtin_after": state_json(&builtin_text, to_qpos(builtin_cursor), to_qpos(builtin_anchor)),
+            "edit_after": state_json(&edit_text, edit_sel.head, edit_sel.anchor),
+        });
+        shadow.record_difference(entry);
     }
 }
 
@@ -689,5 +880,97 @@ mod tests {
         let report = engine.vscode_shadow_report().unwrap();
         assert_eq!(report.skipped, 1);
         assert_eq!(*report.skip_reasons.get("multicursor").unwrap(), 1);
+    }
+
+    #[test]
+    fn vscode_engine_is_a_set_option() {
+        let mut engine = test_engine("");
+        engine.execute_command("set vscode_engine=shadow");
+        assert_eq!(
+            engine.settings.vscode_engine,
+            crate::core::settings::VscodeEngineKind::Shadow
+        );
+        engine.execute_command("set vscode_engine=builtin");
+        assert_eq!(
+            engine.settings.vscode_engine,
+            crate::core::settings::VscodeEngineKind::Builtin
+        );
+    }
+
+    #[test]
+    fn default_builtin_engine_runs_no_vscode_shadow() {
+        let mut engine = test_engine("hello");
+        assert_eq!(
+            engine.settings.vscode_engine,
+            crate::core::settings::VscodeEngineKind::Builtin
+        );
+        engine.handle_key("Right", None, false);
+        assert!(engine.vscode_shadow_report().is_none());
+        engine.execute_command("VscodeShadowReport");
+        assert!(engine.message.contains("off"), "{}", engine.message);
+    }
+
+    /// `vscode_engine = "shadow"` lazily installs a shadow the first time a
+    /// key is eligible — no explicit `vscode_shadow_install()` call needed —
+    /// and a real divergence (`EditEngine` splits an empty `{}` pair across
+    /// three lines on `<CR>`; vimcode's own VS Code mode breaks the line
+    /// once) produces exactly one log entry with the documented fields.
+    #[test]
+    fn stub_difference_logs_exactly_one_entry() {
+        let dir =
+            std::env::temp_dir().join(format!("vimcode-vscode-shadow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let log = dir.join("differences.jsonl");
+
+        let mut engine = test_engine("{}");
+        engine.settings.vscode_engine = crate::core::settings::VscodeEngineKind::Shadow;
+        engine.vscode_shadow_set_log_path(Some(log.clone()));
+        engine.view_mut().cursor = crate::core::Cursor { line: 0, col: 1 };
+        engine.handle_key("Return", None, false);
+        assert_eq!(engine.buffer().content.to_string(), "{\n}");
+
+        let report = engine.vscode_shadow_report().expect("shadow report");
+        assert_eq!(report.compared, 1, "{report:?}");
+        assert_eq!(report.differences, 1, "{report:?}");
+
+        let text = std::fs::read_to_string(&log).expect("log written");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1, "exactly one entry: {text}");
+        let entry: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(entry["key"], "Return");
+        assert_eq!(entry["before"]["lines"][0], "{}");
+        assert_eq!(entry["builtin_after"]["lines"][0], "{");
+        assert_eq!(entry["builtin_after"]["lines"][1], "}");
+        assert_eq!(entry["edit_after"]["lines"][0], "{");
+        assert_eq!(engine.vscode_shadow_entries().len(), 1);
+
+        // Running another, unrelated key afterwards still compares cleanly —
+        // the difference above didn't leave the shadow engine's own
+        // internal state (reset in `VscodeShadow::record_difference`)
+        // pointed at a divergence that would re-log on every further key.
+        engine.handle_key("Right", None, false);
+        let report = engine.vscode_shadow_report().unwrap();
+        assert_eq!(report.differences, 1, "{report:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vscode_shadow_report_summarises_counts_by_key() {
+        let mut engine = test_engine("{}");
+        engine.vscode_shadow_install();
+        engine.view_mut().cursor = crate::core::Cursor { line: 0, col: 1 };
+        engine.handle_key("Return", None, false);
+        engine.execute_command("VscodeShadowReport");
+        let msg = engine.message.clone();
+        assert!(
+            msg.contains("1 compared, 1 differences"),
+            "report message: {msg}"
+        );
+        assert!(
+            msg.lines()
+                .any(|l| l.split_whitespace().collect::<Vec<_>>() == ["Return", "1", "1", "0"]),
+            "per-key row for `Return`: {msg}"
+        );
     }
 }

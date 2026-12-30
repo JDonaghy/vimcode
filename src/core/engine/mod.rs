@@ -3823,9 +3823,10 @@ pub struct Engine {
     /// `settings.vim_engine = "shadow"` state (see
     /// `crate::core::vim_bridge`), created on the first shadowed key.
     pub vim_shadow: Option<Box<crate::core::vim_bridge::VimShadow>>,
-    /// VS Code-mode shadow state (see `crate::core::vscode_bridge`),
-    /// installed only by a test (`Engine::vscode_shadow_install`) — unlike
-    /// `vim_shadow` above, there is no `:set` option that creates this one.
+    /// `settings.vscode_engine = "shadow"` state (see
+    /// `crate::core::vscode_bridge`), created on the first shadowed key —
+    /// or installed directly by a test (`Engine::vscode_shadow_install`),
+    /// regardless of `settings.vscode_engine`.
     pub vscode_shadow: Option<Box<crate::core::vscode_bridge::VscodeShadow>>,
     /// Read a decoded RGBA image off the system clipboard, for
     /// `Engine::acp_attach_clipboard_image`. Set by the GTK backend at
