@@ -7,11 +7,15 @@
 //! Two installers: [`Engine::vscode_shadow_install`], which
 //! `tests/vscode_mode.rs` and `tests/vscode_keybinding_parity.rs` call (from
 //! their shared `vscode_mode()` test helper) so every existing test in both
-//! suites also drives this comparison, unmodified; and
-//! `settings.vscode_engine = "shadow"` (`src/core/engine/keys.rs`), which
-//! lazily installs the same default [`VscodeShadow`] the first time a key is
+//! suites also drives this comparison, unmodified, and marks the installed
+//! [`VscodeShadow`] `forced` so it keeps comparing regardless of the
+//! setting; and `settings.vscode_engine = "shadow"`
+//! (`src/core/engine/keys.rs`, gated through
+//! [`Engine::vscode_shadow_active`]), which lazily installs the same
+//! default [`VscodeShadow`] (`forced = false`) the first time a key is
 //! eligible, the same way `settings.vim_engine = "shadow"` does for
-//! [`crate::core::vim_bridge::VimShadow`].
+//! [`crate::core::vim_bridge::VimShadow`] — and stops comparing and logging
+//! the moment the setting is set back to `builtin`.
 //!
 //! ## Why only a slice of each key is compared
 //!
@@ -434,6 +438,13 @@ pub struct VscodeShadow {
     /// Entries kept in memory (the same JSON written to `log_path`), capped
     /// like the file — what a test without a log file reads back.
     entries: Vec<serde_json::Value>,
+    /// Set only by [`Engine::vscode_shadow_install`] — keeps this instance
+    /// shadowing regardless of `settings.vscode_engine`, the override a test
+    /// relies on. A lazily installed instance (`settings.vscode_engine =
+    /// "shadow"`) leaves this `false`, so switching the setting back to
+    /// `builtin` stops comparisons and logging immediately instead of this
+    /// instance outliving the setting that created it.
+    forced: bool,
 }
 
 impl VscodeShadow {
@@ -452,6 +463,7 @@ impl VscodeShadow {
             log_path,
             log_window: VecDeque::new(),
             entries: Vec::new(),
+            forced: false,
         }
     }
 
@@ -550,14 +562,30 @@ fn effect_is_comparable(effect: &quadraui_text::Effect) -> bool {
 }
 
 impl Engine {
-    /// Installs a fresh [`VscodeShadow`], unconditionally — how a test forces
-    /// shadowing on regardless of `settings.vscode_engine`. Called by
-    /// `tests/vscode_mode.rs`'s and `tests/vscode_keybinding_parity.rs`'s
-    /// shared `vscode_mode()` test helper; production code instead relies on
+    /// Installs a fresh [`VscodeShadow`], unconditionally and with
+    /// [`VscodeShadow::forced`] set — how a test forces shadowing on
+    /// regardless of `settings.vscode_engine`, and keeps it on even if the
+    /// test later toggles the setting. Called by `tests/vscode_mode.rs`'s
+    /// and `tests/vscode_keybinding_parity.rs`'s shared `vscode_mode()` test
+    /// helper; production code instead relies on
     /// [`Engine::vscode_shadow_before_key`]'s own lazy install once
-    /// `settings.vscode_engine = "shadow"`.
+    /// `settings.vscode_engine = "shadow"`, which leaves `forced` `false` so
+    /// setting it back to `builtin` turns shadowing off again.
     pub fn vscode_shadow_install(&mut self) {
-        self.vscode_shadow = Some(Box::new(VscodeShadow::new()));
+        let mut shadow = VscodeShadow::new();
+        shadow.forced = true;
+        self.vscode_shadow = Some(Box::new(shadow));
+    }
+
+    /// Whether [`Engine::handle_key`] must run the shadow hooks this key:
+    /// either a test forced shadowing on ([`VscodeShadow::forced`]), or
+    /// `settings.vscode_engine = "shadow"`. Checked instead of
+    /// `self.vscode_shadow.is_some()` alone, so that flipping the setting
+    /// back to `builtin` actually stops a lazily installed shadow from
+    /// comparing and logging every further key.
+    pub(crate) fn vscode_shadow_active(&self) -> bool {
+        self.vscode_shadow.as_deref().is_some_and(|s| s.forced)
+            || self.settings.vscode_engine == crate::core::settings::VscodeEngineKind::Shadow
     }
 
     /// Points the difference log at `path` (`None`: keep entries in memory
@@ -582,16 +610,20 @@ impl Engine {
             .unwrap_or(&[])
     }
 
-    /// `:VscodeShadowReport`.
+    /// `:VscodeShadowReport`. Reports "off" once shadowing is inactive
+    /// ([`Engine::vscode_shadow_active`] is false) even if a now-dormant
+    /// [`VscodeShadow`] from an earlier `settings.vscode_engine = "shadow"`
+    /// is still sitting in `self.vscode_shadow` — it stopped comparing and
+    /// logging the moment the setting flipped back to `builtin`, so its
+    /// stale counts must not be printed as if still live.
     pub(crate) fn ex_vscode_shadow_report(&mut self) {
-        self.message = match self.vscode_shadow_report() {
-            Some(report) => report.render(),
-            None if self.settings.vscode_engine
-                == crate::core::settings::VscodeEngineKind::Shadow =>
-            {
-                "vscode shadow: no keys shadowed yet".to_string()
+        self.message = if !self.vscode_shadow_active() {
+            "vscode shadow: off (:set vscode_engine=shadow)".to_string()
+        } else {
+            match self.vscode_shadow_report() {
+                Some(report) => report.render(),
+                None => "vscode shadow: no keys shadowed yet".to_string(),
             }
-            None => "vscode shadow: off (:set vscode_engine=shadow)".to_string(),
         };
     }
 
@@ -599,9 +631,9 @@ impl Engine {
     /// Returns whether [`Engine::vscode_shadow_after_key`] must run after
     /// it. Lazily installs a default [`VscodeShadow`] the first time this is
     /// reached with none installed yet — the caller
-    /// (`src/core/engine/keys.rs`) only calls this once `self.vscode_shadow`
-    /// is already `Some` (a test's explicit install) or
-    /// `settings.vscode_engine == Shadow`, mirroring
+    /// (`src/core/engine/keys.rs`) only calls this once
+    /// [`Engine::vscode_shadow_active`] is true (a test's forced install, or
+    /// `settings.vscode_engine == Shadow`), mirroring
     /// `Engine::vim_shadow_before_key`.
     pub(crate) fn vscode_shadow_before_key(
         &mut self,
@@ -951,6 +983,61 @@ mod tests {
         engine.handle_key("Right", None, false);
         let report = engine.vscode_shadow_report().unwrap();
         assert_eq!(report.differences, 1, "{report:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Switching `vscode_engine` from `"shadow"` back to `"builtin"` must
+    /// stop comparisons and logging immediately, even though the
+    /// `VscodeShadow` the first key lazily installed is still sitting in
+    /// `engine.vscode_shadow` (it is only dropped, not reinstalled, on a
+    /// setting change) — the bug this regression test pins down.
+    #[test]
+    fn switching_back_to_builtin_stops_shadow_logging() {
+        let dir =
+            std::env::temp_dir().join(format!("vimcode-vscode-shadow-off-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let log = dir.join("differences.jsonl");
+
+        let mut engine = test_engine("{}\n{}");
+        engine.settings.vscode_engine = crate::core::settings::VscodeEngineKind::Shadow;
+        engine.vscode_shadow_set_log_path(Some(log.clone()));
+        engine.view_mut().cursor = crate::core::Cursor { line: 0, col: 1 };
+        engine.handle_key("Return", None, false);
+
+        let report = engine.vscode_shadow_report().expect("shadow report");
+        assert_eq!(report.compared, 1, "{report:?}");
+        assert_eq!(report.differences, 1, "{report:?}");
+        assert_eq!(engine.vscode_shadow_entries().len(), 1);
+
+        engine.execute_command("set vscode_engine=builtin");
+        assert_eq!(
+            engine.settings.vscode_engine,
+            crate::core::settings::VscodeEngineKind::Builtin
+        );
+
+        // The untouched second `{}` pair, now on line 2 after the first
+        // `Return` split line 0 in two — pressing `Return` inside it would
+        // diverge exactly the same way the first key did, if this key were
+        // still being compared at all.
+        assert_eq!(engine.buffer().content.to_string(), "{\n}\n{}");
+        engine.view_mut().cursor = crate::core::Cursor { line: 2, col: 1 };
+        engine.handle_key("Return", None, false);
+
+        let report = engine.vscode_shadow_report().expect("shadow report");
+        assert_eq!(report.compared, 1, "no new comparison: {report:?}");
+        assert_eq!(report.differences, 1, "no new difference: {report:?}");
+        assert_eq!(
+            engine.vscode_shadow_entries().len(),
+            1,
+            "no new entry in memory"
+        );
+
+        let text = std::fs::read_to_string(&log).expect("log written");
+        assert_eq!(text.lines().count(), 1, "no new entry logged: {text}");
+
+        engine.execute_command("VscodeShadowReport");
+        assert!(engine.message.contains("off"), "{}", engine.message);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

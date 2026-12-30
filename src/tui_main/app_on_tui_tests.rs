@@ -1211,6 +1211,12 @@ mod tests {
         /// way in, since a literal `:` there just types a `:` character.
         #[test]
         fn render_content_paints_vscode_shadow_report_via_shell_app() {
+            // `VscodeShadow::new` only skips the real `differences.jsonl`
+            // under the developer's own data dir when disk saves are
+            // suppressed — explicit here rather than relying on some
+            // earlier test in the same binary having already flipped the
+            // global flag.
+            crate::core::session::suppress_disk_saves();
             let mut engine = plain_engine();
             engine.settings.editor_mode = crate::core::settings::EditorMode::Vscode;
             engine.mode = crate::core::Mode::Insert;
