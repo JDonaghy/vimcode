@@ -922,7 +922,7 @@ Runtime changes are written through to `~/.config/vimcode/settings.json` immedia
 | `undoreload=N` | `ur` | 10000 | Save a disk reload (autoread, `:e!`, Source Control discard) as one undoable step only when the buffer has at most N lines; 0 disables it, negative always saves |
 | `undofile` / `noundofile` | `udf` | off | Persist each buffer's undo tree to disk so it survives closing and reopening the file |
 | `undodir=PATH` | `udir` | `~/.config/vimcode/undo/` | Directory undofiles are written to when `undofile` is on |
-| `localhistory` / `nolocalhistory` | `lh` | on | Keep timestamped copies of a file after each save and before it is reloaded from disk (see **Local History** below) |
+| `localhistory` / `nolocalhistory` | — | on | Keep timestamped copies of a file after each save and before it is reloaded from disk (see **Local History** below) |
 | `localhistorymaxentries=N` | `lhme` | 50 | Local-history copies kept per file; the oldest is dropped first |
 | `localhistorymaxfilesize=N` | `lhmfs` | 256 | Files larger than N KB are not copied to local history |
 | `explorersortcaseinsensitive` / `noexplorersortcaseinsensitive` | `esci` | on | Case-insensitive sorting in the file explorer |

@@ -3055,7 +3055,7 @@ impl Settings {
             "explorersortcaseinsensitive" | "esci" => self.explorer_sort_case_insensitive = enable,
             "explorerautoreveal" | "ear" => self.explorer_auto_reveal = enable,
             "swapfile" => self.swap_file = enable,
-            "localhistory" | "lh" => self.localhistory = enable,
+            "localhistory" => self.localhistory = enable,
             "undofile" | "udf" => {
                 self.undofile = enable;
                 crate::core::undofile::set_enabled(enable);
@@ -3766,7 +3766,7 @@ impl Settings {
             }
             "undolevels" | "ul" => Ok(format!("undolevels={}", self.undolevels)),
             "undoreload" | "ur" => Ok(format!("undoreload={}", self.undoreload)),
-            "localhistory" | "lh" => Ok(if self.localhistory {
+            "localhistory" => Ok(if self.localhistory {
                 "localhistory".to_string()
             } else {
                 "nolocalhistory".to_string()
@@ -4117,7 +4117,7 @@ impl Settings {
             "updatetime" | "ut" => self.updatetime.to_string(),
             "undolevels" | "ul" => self.undolevels.to_string(),
             "undoreload" | "ur" => self.undoreload.to_string(),
-            "localhistory" | "lh" => self.localhistory.to_string(),
+            "localhistory" => self.localhistory.to_string(),
             "localhistorymaxentries" | "lhme" => self.localhistorymaxentries.to_string(),
             "localhistorymaxfilesize" | "lhmfs" => self.localhistorymaxfilesize.to_string(),
             "undofile" | "udf" => self.undofile.to_string(),
@@ -4325,7 +4325,7 @@ impl Settings {
                     .parse()
                     .map_err(|_| format!("Invalid undoreload: {value}"))?;
             }
-            "localhistory" | "lh" => self.localhistory = value == "true",
+            "localhistory" => self.localhistory = value == "true",
             "localhistorymaxentries" | "lhme" => {
                 self.localhistorymaxentries = value
                     .parse()
