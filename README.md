@@ -922,6 +922,9 @@ Runtime changes are written through to `~/.config/vimcode/settings.json` immedia
 | `undoreload=N` | `ur` | 10000 | Save a disk reload (autoread, `:e!`, Source Control discard) as one undoable step only when the buffer has at most N lines; 0 disables it, negative always saves |
 | `undofile` / `noundofile` | `udf` | off | Persist each buffer's undo tree to disk so it survives closing and reopening the file |
 | `undodir=PATH` | `udir` | `~/.config/vimcode/undo/` | Directory undofiles are written to when `undofile` is on |
+| `localhistory` / `nolocalhistory` | `lh` | on | Keep timestamped copies of a file after each save and before it is reloaded from disk (see **Local History** below) |
+| `localhistorymaxentries=N` | `lhme` | 50 | Local-history copies kept per file; the oldest is dropped first |
+| `localhistorymaxfilesize=N` | `lhmfs` | 256 | Files larger than N KB are not copied to local history |
 | `explorersortcaseinsensitive` / `noexplorersortcaseinsensitive` | `esci` | on | Case-insensitive sorting in the file explorer |
 | `mode=vim` / `mode=vscode` | | vim | Editor mode (see **VSCode Mode** below) |
 
@@ -993,6 +996,18 @@ VSCode mode supports the same `:map` remapping system as Vim mode — see the **
 ### Session Persistence
 
 All state lives in `~/.config/vimcode/`. Open files, cursor positions, command/search history, window geometry, and explorer state are restored on startup. Per-project sessions are stored separately when using workspaces. See the **[Settings Reference](https://github.com/JDonaghy/vimcode/wiki/Settings-Reference)** wiki page for details.
+
+### Local History
+
+vimcode keeps timestamped copies of a file's contents, so an earlier saved version stays reachable after its buffer is closed or vimcode restarts — even if it never reached git:
+
+- a copy is taken after every successful save, and of the outgoing buffer text just before it is replaced from disk (autoread, `:e!`, project-wide replace, Source Control discard/revert);
+- a copy identical to the file's newest one is skipped; files over `localhistorymaxfilesize` KB, and buffers without a file path, are never copied;
+- a failure to write a copy never blocks or fails the save or reload.
+
+`:LocalHistory` (also **File: Local History…** in the command palette) lists the current file's versions newest first, with when and why each was taken (`saved`, `before reload`); the preview shows a diff from the current buffer text to the selected version. `Enter` replaces the buffer text with that version as one undoable, **unsaved** change — `u` takes it back, and nothing is written to disk until you save. `:LocalHistory {path}` does the same for a file that is not open, including one that no longer exists on disk.
+
+Copies live in `~/.config/vimcode/local_history/` (`%APPDATA%\vimcode\local_history\` on Windows), one directory per file. Since they may contain secrets, they are readable by your user only where the OS supports it. Each file keeps at most `localhistorymaxentries` copies, and copies older than 30 days are removed in the background at startup. Turn the feature off with `:set nolocalhistory`.
 
 ---
 
@@ -1225,6 +1240,7 @@ All ex commands support Vim-style abbreviations (e.g., `:j` for `:join`, `:y` fo
 | `:q` / `:q!` / `:qa` / `:qa!` | Quit / force / all / force-all |
 | `:e <file>` | Open file |
 | `:e!` | Reload current file from disk (discard changes) |
+| `:LocalHistory [path]` | Browse stored versions of the current file (or `path`, even if deleted) and restore one as an undoable, unsaved change (see **Local History**) |
 | `:split` / `:vsplit` | Horizontal / vertical split |
 | `:tabnew` / `:tabclose` | New tab / close tab |
 | `:tabs` / `:TabSwitcher` | Open MRU tab switcher popup |

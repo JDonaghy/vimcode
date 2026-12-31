@@ -134,12 +134,12 @@ pub struct Entry {
 pub fn default_dir() -> Option<PathBuf> {
     if cfg!(test) {
         crate::core::paths::test_home_override()?;
-    } else if cfg!(feature = "test-build-guard")
-        && std::env::var_os("VIMCODE_TEST_HOME_ISOLATED").is_none()
-    {
-        return None;
-    } else if crate::core::session::saves_suppressed() {
-        return None;
+    } else {
+        let unisolated_test_build = cfg!(feature = "test-build-guard")
+            && std::env::var_os("VIMCODE_TEST_HOME_ISOLATED").is_none();
+        if unisolated_test_build || crate::core::session::saves_suppressed() {
+            return None;
+        }
     }
     Some(crate::core::paths::vimcode_config_dir().join("local_history"))
 }
@@ -264,7 +264,7 @@ fn list_in(dir: &Path, canonical: &Path) -> Vec<Entry> {
         .filter_map(|e| read_header(&e.path()))
         .filter(|e| e.original_path == canonical)
         .collect();
-    entries.sort_by(|a, b| (b.timestamp_ms, b.pid, b.seq).cmp(&(a.timestamp_ms, a.pid, a.seq)));
+    entries.sort_by_key(|e| std::cmp::Reverse((e.timestamp_ms, e.pid, e.seq)));
     entries
 }
 
