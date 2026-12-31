@@ -17436,6 +17436,156 @@ mod move_replace_conflict_2359 {
     }
 }
 
+/// Folder rename/move relocates every open buffer beneath it, the GTK
+/// twin of `app_on_tui_tests.rs`'s `folder_rename_relocates_open_buffers_2360`
+/// module: same scenario shape, same engine fixture pattern, driven over
+/// `GtkDriver` instead of `TuiDriver`.
+#[cfg(test)]
+mod folder_rename_relocates_open_buffers_2360 {
+    use super::conformance_harness;
+    use crate::core::Engine;
+    use quadraui::testing::ConformanceDriver;
+
+    fn plain_engine() -> Engine {
+        let mut engine = Engine::new_for_test();
+        engine.settings.use_nerd_fonts = Some(false);
+        engine
+    }
+
+    /// A scratch directory containing `old2360gtk/clean2360gtk.txt` and
+    /// `old2360gtk/dirty2360gtk.txt`, both opened in their own tabs
+    /// (`dirty2360gtk.txt` last, so it starts out active).
+    fn engine_with_folder_and_two_open_buffers(tag: &str) -> (Engine, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "vimcode_test_2360_gtk_{tag}_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("old2360gtk")).unwrap();
+        std::fs::write(
+            dir.join("old2360gtk").join("clean2360gtk.txt"),
+            "clean content\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("old2360gtk").join("dirty2360gtk.txt"),
+            "dirty content\n",
+        )
+        .unwrap();
+
+        let mut engine = plain_engine();
+        engine.cwd = dir.clone();
+        engine.open_file_in_tab(&dir.join("old2360gtk").join("clean2360gtk.txt"));
+        engine.open_file_in_tab(&dir.join("old2360gtk").join("dirty2360gtk.txt"));
+        (engine, dir)
+    }
+
+    /// Renaming the folder both buffers live under, with one of them dirty
+    /// (unsaved edit) at the time of the rename, must leave both buffers
+    /// writable at the new location: `:w` on each lands inside the renamed
+    /// folder and the old folder is never recreated.
+    #[test]
+    fn folder_rename_relocates_both_buffers_so_w_writes_to_the_new_path_via_gtk_driver() {
+        let (engine, dir) = engine_with_folder_and_two_open_buffers("w");
+        let old_folder = dir.join("old2360gtk");
+        let new_folder = dir.join("renamed2360gtk");
+
+        let mut h = conformance_harness(engine, 1200, 800);
+        h.driver.render();
+        assert!(
+            h.driver.screen_has("dirty2360gtk.txt"),
+            "precondition: dirty2360gtk.txt (opened last) must be the \
+             active tab; painted: {:?}",
+            h.driver.painted_texts()
+        );
+
+        // Leave an unsaved edit on the active buffer before the rename.
+        h.driver.type_char('A');
+        for c in " EDITED".chars() {
+            h.driver.type_char(c);
+        }
+        h.driver.press_named(quadraui::NamedKey::Escape);
+        h.driver.render();
+
+        // The rename itself: `Engine::rename_file` is the method under
+        // test here (the explorer-UI commit path that calls it is covered
+        // by the sibling rename-conflict slices).
+        h.engine
+            .borrow_mut()
+            .rename_file(&old_folder, "renamed2360gtk")
+            .expect("renaming a folder with no destination conflict must succeed");
+        h.driver.render();
+
+        for c in ":w".chars() {
+            h.driver.type_char(c);
+        }
+        h.driver.press_named(quadraui::NamedKey::Enter);
+        h.driver.render();
+
+        assert!(
+            !h.driver.screen_has("Error writing"),
+            "`:w` on the dirty buffer after the folder rename must \
+             succeed rather than error against the stale pre-rename \
+             path; painted: {:?}",
+            h.driver.painted_texts()
+        );
+        let dirty_at_new = std::fs::read_to_string(new_folder.join("dirty2360gtk.txt"))
+            .expect("the edit must land at the renamed folder's dirty2360gtk.txt");
+        assert!(
+            dirty_at_new.contains("EDITED"),
+            "the unsaved edit made before the rename must be written to \
+             the new location; got {dirty_at_new:?}"
+        );
+        assert!(
+            !old_folder.exists(),
+            "`:w` must not recreate the old folder at its pre-rename path"
+        );
+
+        // Cycle to the other (clean) tab — bounded by the tab count so a
+        // wiring regression fails loudly instead of looping forever — and
+        // write it too: its `file_path` must have followed the rename
+        // exactly like the dirty buffer's did.
+        let tabs_len = h.engine.borrow().active_group().tabs.len();
+        for _ in 0..tabs_len {
+            if h.driver.screen_has("clean2360gtk.txt") {
+                break;
+            }
+            h.engine.borrow_mut().prev_tab();
+            h.driver.render();
+        }
+        assert!(
+            h.driver.screen_has("clean2360gtk.txt"),
+            "clean2360gtk.txt's tab must still be reachable after the \
+             rename; painted: {:?}",
+            h.driver.painted_texts()
+        );
+
+        for c in ":w".chars() {
+            h.driver.type_char(c);
+        }
+        h.driver.press_named(quadraui::NamedKey::Enter);
+        h.driver.render();
+
+        assert!(
+            !h.driver.screen_has("Error writing"),
+            "`:w` on the clean buffer after the folder rename must also \
+             succeed; painted: {:?}",
+            h.driver.painted_texts()
+        );
+        assert!(
+            new_folder.join("clean2360gtk.txt").exists(),
+            "clean2360gtk.txt must exist at the renamed folder"
+        );
+        assert!(
+            !old_folder.exists(),
+            "writing the clean buffer must not recreate the old folder"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 #[cfg(test)]
 mod scrollbar_paint {
     //! Acceptance: a vertical scrollbar affordance is painted along the right
