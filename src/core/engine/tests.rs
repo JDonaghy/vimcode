@@ -11471,6 +11471,40 @@ fn test_edit_bang_reload_is_undoable() {
 }
 
 #[test]
+fn test_edit_bang_on_text_matching_disk_clears_modified_flag() {
+    // `x` then `P` (delete a char, retype it) flags the buffer modified
+    // even though the text is back to what's on disk. `:e!` must still
+    // clear that stale `[+]` flag — the old `Unchanged` early return in
+    // `replace_content_as_reload` skipped `dirty = false` entirely.
+    let _lock = crate::core::buffer_manager::UNDO_RELOAD_LEVEL_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let path = test_temp_path("vimcode_undoreload_editbang_noop.txt");
+    std::fs::write(&path, "saved\n").unwrap();
+    let mut engine = Engine::new();
+    // See the matching comment in `test_autoread_reload_is_one_undo_step_with_restore_hint`.
+    let _guard = crate::core::buffer_manager::UndoReloadLevelGuard::set(10_000);
+    engine.new_tab(Some(&path));
+
+    press_char(&mut engine, 'x');
+    press_char(&mut engine, 'P');
+    assert_eq!(buffer_text(&engine), "saved\n");
+    assert!(
+        engine.dirty(),
+        "x then P flags the buffer modified even though the text round-tripped"
+    );
+
+    engine.execute_command("edit!");
+    assert_eq!(buffer_text(&engine), "saved\n");
+    assert!(
+        !engine.dirty(),
+        ":e! on text matching disk must clear the modified flag"
+    );
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn test_project_replace_reload_is_undoable() {
     let _lock = crate::core::buffer_manager::UNDO_RELOAD_LEVEL_TEST_LOCK
         .lock()

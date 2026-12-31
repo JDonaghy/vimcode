@@ -1579,10 +1579,13 @@ impl BufferState {
     /// out so its doc can focus on the undo-tree mechanics rather than the
     /// disk read.
     ///
-    /// A no-op beyond nothing (the caller still refreshes `file_mtime`
-    /// etc. itself) when `new_text` already matches the buffer — e.g. a
-    /// bare `touch` with no content change: no undo step, no history
-    /// loss, [`ReloadOutcome::Unchanged`].
+    /// When `new_text` already matches the buffer — e.g. a bare `touch` with
+    /// no content change — this is a no-op beyond [`ReloadOutcome::Unchanged`]:
+    /// no undo step, no history loss. The disk text now matches the buffer
+    /// exactly, so this still clears `dirty` and re-anchors
+    /// `saved_undo_seq` to the current position — `:e!` on a buffer flagged
+    /// modified by edits that happen to cancel out (e.g. `x` then `P`) must
+    /// leave the buffer unmodified, matching Vim.
     ///
     /// Otherwise, saves the replacement as one undo step — cursor pinned
     /// to `(0, 0)` for both `cursor_before`/`cursor_after`, since a reload
@@ -1592,12 +1595,20 @@ impl BufferState {
     /// lines than the cap allows, or the cap is `0`), in which case history
     /// is reset instead ([`ReloadOutcome::ReplacedNoUndo`]).
     fn replace_content_as_reload(&mut self, new_text: &str) -> ReloadOutcome {
+        let cursor = Cursor::default();
+        // Commit any in-progress undo group (e.g. mid-Insert-mode edits) as its
+        // own node first, so `old_text` below reflects the buffer's true
+        // pre-reload state and the reload step attaches below it in the undo
+        // tree — otherwise `u` after a reload would skip past the group's
+        // uncommitted edits straight to whatever node preceded it.
+        self.finish_undo_group(cursor);
         let old_text = self.buffer.to_string();
         if old_text == new_text {
+            self.saved_undo_seq = Some(self.undo_tree.current_seq());
+            self.dirty = false;
             return ReloadOutcome::Unchanged;
         }
         let save_step = reload_step_fits_undoreload(self.buffer.len_lines());
-        let cursor = Cursor::default();
 
         let char_len = self.buffer.len_chars();
         self.buffer.delete_range(0, char_len);
