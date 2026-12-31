@@ -2156,7 +2156,7 @@ impl Engine {
         // blocks the revert here — there is no confirmation dialog on
         // this path to redirect to.
         if self.local_history_active() {
-            let _ = self.capture_before_discard(std::slice::from_ref(&path));
+            let _ = self.capture_before_discard(std::slice::from_ref(&path), true);
         }
         match git::revert_hunk(&dir, &peek.file_header, &peek.hunk) {
             Ok(()) => {
