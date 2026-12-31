@@ -1,0 +1,647 @@
+//! Local history: timestamped copies of a file's contents, kept outside the
+//! file itself so an earlier version stays reachable after its buffer is
+//! closed or vimcode restarts (VS Code's "Local History").
+//!
+//! Copies are taken after each successful save and just before a buffer's
+//! text is replaced from disk (autoread, `:e!`, project replace, Source
+//! Control discard/revert), and browsed with `:LocalHistory`.
+//!
+//! # Layout
+//!
+//! Everything lives under [`default_dir`] (`vimcode_config_dir()/local_history/`):
+//!
+//! ```text
+//! local_history/
+//!   <fnv1a-64 of canonical path>/        one directory per file
+//!     <unix-ms>-<pid>-<seq>.hist         one file per entry
+//! ```
+//!
+//! Each entry carries a small header (original path, reason, timestamp)
+//! followed by the raw text. The header's path is what entries are matched
+//! on, so two paths whose hashes collide never see each other's history.
+//! Entry file names embed the writing process's PID and a per-process
+//! sequence number, so two vimcode processes recording history for the same
+//! file at the same millisecond never overwrite each other. Every entry is
+//! written to a temporary file and renamed into place, so a reader never
+//! sees a half-written entry. On Unix the directories are created `0700`
+//! and the entries `0600`: a copy may contain secrets.
+//!
+//! Recording is best-effort: every error is returned to the caller, which
+//! ignores it — a failure to write history never fails a save or reload.
+
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// First line of every entry file.
+const MAGIC: &str = "VIMCODE_LOCAL_HISTORY_V1";
+
+/// File extension of a finished entry.
+const ENTRY_EXT: &str = "hist";
+
+/// Entries older than this are removed by [`cleanup_older_than`].
+pub const MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// Per-process sequence number, part of every entry's file name.
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Why an entry was recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reason {
+    /// The buffer was just written to disk.
+    Saved,
+    /// The buffer's text was about to be replaced by the file's on-disk
+    /// text; the entry holds the outgoing buffer text.
+    BeforeReload,
+}
+
+impl Reason {
+    /// Token stored in the entry header.
+    fn as_token(self) -> &'static str {
+        match self {
+            Reason::Saved => "saved",
+            Reason::BeforeReload => "before-reload",
+        }
+    }
+
+    fn from_token(s: &str) -> Option<Self> {
+        match s {
+            "saved" => Some(Reason::Saved),
+            "before-reload" => Some(Reason::BeforeReload),
+            _ => None,
+        }
+    }
+
+    /// Human-readable label shown in the `:LocalHistory` picker.
+    pub fn label(self) -> &'static str {
+        match self {
+            Reason::Saved => "saved",
+            Reason::BeforeReload => "before reload",
+        }
+    }
+}
+
+/// What [`record`] needs to know, built from the `localhistory*` settings
+/// by the engine and passed per call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalHistoryConfig {
+    /// `'localhistory'`.
+    pub enabled: bool,
+    /// `'localhistorymaxentries'`: entries kept per file, oldest dropped
+    /// first. `0` keeps none.
+    pub max_entries: usize,
+    /// `'localhistorymaxfilesize'` in bytes: larger contents are skipped.
+    pub max_file_size: u64,
+    /// Storage root, or `None` when no history may be written (see
+    /// [`default_dir`]).
+    pub dir: Option<PathBuf>,
+}
+
+impl LocalHistoryConfig {
+    /// A config that never records anything.
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            max_entries: 0,
+            max_file_size: 0,
+            dir: None,
+        }
+    }
+}
+
+/// One stored version of a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    /// The entry file on disk.
+    pub file: PathBuf,
+    /// The canonical path of the file this is a version of.
+    pub original_path: PathBuf,
+    pub reason: Reason,
+    /// Milliseconds since the Unix epoch.
+    pub timestamp_ms: u64,
+    pid: u32,
+    seq: u64,
+}
+
+/// The storage root under the vimcode config directory, or `None` when
+/// writing there is not allowed: in `--lib` test builds unless the test
+/// isolated its home with `paths::set_test_home`, and in integration-test
+/// builds unless the process runs under an isolated `HOME`
+/// (`VIMCODE_TEST_HOME_ISOLATED`). History never lands in a developer's
+/// real config directory from a test.
+pub fn default_dir() -> Option<PathBuf> {
+    if cfg!(test) {
+        crate::core::paths::test_home_override()?;
+    } else if cfg!(feature = "test-build-guard")
+        && std::env::var_os("VIMCODE_TEST_HOME_ISOLATED").is_none()
+    {
+        return None;
+    } else if crate::core::session::saves_suppressed() {
+        return None;
+    }
+    Some(crate::core::paths::vimcode_config_dir().join("local_history"))
+}
+
+/// The canonical form of `path` used as an entry key. Falls back to the
+/// canonical parent joined with the file name when the file itself does
+/// not exist (a deleted file, or one not yet saved), and to the absolute
+/// path when even the parent cannot be resolved — so the same file gets
+/// the same key whether or not it is currently on disk.
+pub fn canonical_key(path: &Path) -> PathBuf {
+    if let Ok(c) = path.canonicalize() {
+        return c;
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|d| d.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name()) {
+        if let Ok(p) = parent.canonicalize() {
+            return p.join(name);
+        }
+    }
+    abs
+}
+
+/// Directory holding the entries for `canonical` under `root`. Uses the
+/// FNV-1a 64-bit hash `swap::swap_path_for` uses.
+fn dir_for(root: &Path, canonical: &Path) -> PathBuf {
+    let path_str = canonical.to_string_lossy();
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in path_str.bytes() {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x00000100000001b3);
+    }
+    root.join(format!("{:016x}", hash))
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Record `content` as a new version of `path`.
+///
+/// Returns `Ok(true)` when an entry was written and `Ok(false)` when it was
+/// skipped: history disabled or without a storage root, `content` larger
+/// than the size limit, or `content` identical to the newest entry for
+/// this file. After writing, entries beyond `max_entries` are deleted
+/// oldest first.
+pub fn record(
+    cfg: &LocalHistoryConfig,
+    path: &Path,
+    content: &str,
+    reason: Reason,
+) -> io::Result<bool> {
+    let Some(root) = cfg.dir.as_deref() else {
+        return Ok(false);
+    };
+    if !cfg.enabled || cfg.max_entries == 0 || content.len() as u64 > cfg.max_file_size {
+        return Ok(false);
+    }
+    let canonical = canonical_key(path);
+    let dir = dir_for(root, &canonical);
+    let existing = list_in(&dir, &canonical);
+    if let Some(newest) = existing.first() {
+        if read_content(&newest.file).as_deref() == Some(content) {
+            return Ok(false);
+        }
+    }
+    create_private_dir(root)?;
+    create_private_dir(&dir)?;
+
+    let ts = now_ms();
+    let pid = std::process::id();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = format!("{ts:013}-{pid}-{seq}");
+    let final_path = dir.join(format!("{name}.{ENTRY_EXT}"));
+    let tmp_path = dir.join(format!("{name}.tmp"));
+    let write = (|| -> io::Result<()> {
+        let mut f = create_private_file(&tmp_path)?;
+        writeln!(f, "{MAGIC}")?;
+        writeln!(f, "path: {}", canonical.display())?;
+        writeln!(f, "reason: {}", reason.as_token())?;
+        writeln!(f, "time: {ts}")?;
+        writeln!(f, "---")?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp_path, &final_path)
+    })();
+    if let Err(e) = write {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    // Enforce the cap over everything now present, including entries a
+    // concurrent process may have added.
+    let all = list_in(&dir, &canonical);
+    for old in all.iter().skip(cfg.max_entries) {
+        let _ = fs::remove_file(&old.file);
+    }
+    Ok(true)
+}
+
+/// Every stored version of `path` under `root`, newest first.
+pub fn list(root: &Path, path: &Path) -> Vec<Entry> {
+    let canonical = canonical_key(path);
+    list_in(&dir_for(root, &canonical), &canonical)
+}
+
+fn list_in(dir: &Path, canonical: &Path) -> Vec<Entry> {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<Entry> = rd
+        .flatten()
+        .filter_map(|e| read_header(&e.path()))
+        .filter(|e| e.original_path == canonical)
+        .collect();
+    entries.sort_by(|a, b| {
+        (b.timestamp_ms, b.pid, b.seq).cmp(&(a.timestamp_ms, a.pid, a.seq))
+    });
+    entries
+}
+
+/// Parse `<ms>-<pid>-<seq>` out of an entry file name.
+fn parse_name(file: &Path) -> Option<(u64, u32, u64)> {
+    if file.extension()?.to_str()? != ENTRY_EXT {
+        return None;
+    }
+    let stem = file.file_stem()?.to_str()?;
+    let mut parts = stem.splitn(3, '-');
+    let ts = parts.next()?.parse().ok()?;
+    let pid = parts.next()?.parse().ok()?;
+    let seq = parts.next()?.parse().ok()?;
+    Some((ts, pid, seq))
+}
+
+fn read_header(file: &Path) -> Option<Entry> {
+    let (_, pid, seq) = parse_name(file)?;
+    let data = fs::read_to_string(file).ok()?;
+    let (header, _) = data.split_once("\n---\n")?;
+    let mut lines = header.lines();
+    if lines.next()? != MAGIC {
+        return None;
+    }
+    let mut original_path = None;
+    let mut reason = None;
+    let mut timestamp_ms = None;
+    for line in lines {
+        if let Some(v) = line.strip_prefix("path: ") {
+            original_path = Some(PathBuf::from(v));
+        } else if let Some(v) = line.strip_prefix("reason: ") {
+            reason = Reason::from_token(v);
+        } else if let Some(v) = line.strip_prefix("time: ") {
+            timestamp_ms = v.parse().ok();
+        }
+    }
+    Some(Entry {
+        file: file.to_path_buf(),
+        original_path: original_path?,
+        reason: reason?,
+        timestamp_ms: timestamp_ms?,
+        pid,
+        seq,
+    })
+}
+
+/// The stored text of an entry, or `None` if it can't be read.
+pub fn read_content(entry_file: &Path) -> Option<String> {
+    let data = fs::read_to_string(entry_file).ok()?;
+    let (header, body) = data.split_once("\n---\n")?;
+    header.starts_with(MAGIC).then(|| body.to_string())
+}
+
+/// Delete every entry under `root` whose timestamp is older than `max_age`
+/// relative to `now`, along with leftover temporary files of the same age
+/// and directories left empty. Returns the number of entries removed.
+pub fn cleanup_older_than(root: &Path, max_age: Duration, now: SystemTime) -> usize {
+    let Ok(dirs) = fs::read_dir(root) else {
+        return 0;
+    };
+    let now_ms = now
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let cutoff = now_ms.saturating_sub(max_age.as_millis() as u64);
+    let mut removed = 0;
+    for dir in dirs.flatten().map(|e| e.path()).filter(|p| p.is_dir()) {
+        let Ok(files) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for file in files.flatten().map(|e| e.path()) {
+            let old = match parse_name(&file) {
+                Some((ts, _, _)) => ts < cutoff,
+                None => {
+                    file.extension().and_then(|e| e.to_str()) == Some("tmp")
+                        && fs::metadata(&file)
+                            .and_then(|m| m.modified())
+                            .ok()
+                            .and_then(|m| now.duration_since(m).ok())
+                            .is_some_and(|age| age > max_age)
+                }
+            };
+            if old && fs::remove_file(&file).is_ok() && parse_name(&file).is_some() {
+                removed += 1;
+            }
+        }
+        // Only succeeds when the directory is now empty.
+        let _ = fs::remove_dir(&dir);
+    }
+    removed
+}
+
+/// Run [`cleanup_older_than`] with [`MAX_AGE`] on a background thread, so
+/// startup never waits on it.
+pub fn spawn_cleanup(root: PathBuf) {
+    let _ = std::thread::Builder::new()
+        .name("local-history-cleanup".to_string())
+        .spawn(move || {
+            cleanup_older_than(&root, MAX_AGE, SystemTime::now());
+        });
+}
+
+fn create_private_dir(dir: &Path) -> io::Result<()> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
+fn create_private_file(path: &Path) -> io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(root: &Path) -> LocalHistoryConfig {
+        LocalHistoryConfig {
+            enabled: true,
+            max_entries: 50,
+            max_file_size: 256 * 1024,
+            dir: Some(root.to_path_buf()),
+        }
+    }
+
+    /// A fresh directory under the OS temp dir, removed on drop.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "vimcode-lh-{tag}-{}-{}-{n}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir.canonicalize().unwrap())
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn setup() -> (TempDir, PathBuf, PathBuf) {
+        let tmp = TempDir::new("unit");
+        let root = tmp.path().join("history");
+        let file = tmp.path().join("notes.txt");
+        fs::write(&file, "x").unwrap();
+        (tmp, root, file)
+    }
+
+    fn texts(root: &Path, file: &Path) -> Vec<String> {
+        list(root, file)
+            .iter()
+            .map(|e| read_content(&e.file).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn record_and_list_newest_first_with_reason() {
+        let (_t, root, file) = setup();
+        assert!(record(&cfg(&root), &file, "one\n", Reason::Saved).unwrap());
+        assert!(record(&cfg(&root), &file, "two\n", Reason::BeforeReload).unwrap());
+        let entries = list(&root, &file);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(read_content(&entries[0].file).unwrap(), "two\n");
+        assert_eq!(entries[0].reason, Reason::BeforeReload);
+        assert_eq!(entries[1].reason, Reason::Saved);
+        assert_eq!(entries[0].original_path, canonical_key(&file));
+    }
+
+    #[test]
+    fn identical_content_to_newest_is_deduplicated() {
+        let (_t, root, file) = setup();
+        assert!(record(&cfg(&root), &file, "same", Reason::Saved).unwrap());
+        assert!(!record(&cfg(&root), &file, "same", Reason::Saved).unwrap());
+        assert!(record(&cfg(&root), &file, "other", Reason::Saved).unwrap());
+        // Equal to an older entry but not the newest: still recorded.
+        assert!(record(&cfg(&root), &file, "same", Reason::Saved).unwrap());
+        assert_eq!(texts(&root, &file), vec!["same", "other", "same"]);
+    }
+
+    #[test]
+    fn entry_cap_drops_oldest_first() {
+        let (_t, root, file) = setup();
+        let mut c = cfg(&root);
+        c.max_entries = 3;
+        for i in 0..5 {
+            record(&c, &file, &format!("v{i}"), Reason::Saved).unwrap();
+        }
+        assert_eq!(texts(&root, &file), vec!["v4", "v3", "v2"]);
+    }
+
+    #[test]
+    fn content_over_size_limit_is_skipped() {
+        let (_t, root, file) = setup();
+        let mut c = cfg(&root);
+        c.max_file_size = 4;
+        assert!(record(&c, &file, "1234", Reason::Saved).unwrap());
+        assert!(!record(&c, &file, "12345", Reason::Saved).unwrap());
+        assert_eq!(texts(&root, &file), vec!["1234"]);
+    }
+
+    #[test]
+    fn disabled_or_rootless_config_records_nothing() {
+        let (_t, root, file) = setup();
+        let mut c = cfg(&root);
+        c.enabled = false;
+        assert!(!record(&c, &file, "a", Reason::Saved).unwrap());
+        assert!(!record(&LocalHistoryConfig::disabled(), &file, "a", Reason::Saved).unwrap());
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn age_cleanup_removes_only_old_entries() {
+        let (_t, root, file) = setup();
+        record(&cfg(&root), &file, "old", Reason::Saved).unwrap();
+        let other = file.with_file_name("other.txt");
+        record(&cfg(&root), &other, "old other", Reason::Saved).unwrap();
+        // Pretend 31 days have passed: every entry so far is old.
+        let later = SystemTime::now() + Duration::from_secs(31 * 24 * 60 * 60);
+        assert_eq!(cleanup_older_than(&root, MAX_AGE, later), 2);
+        assert!(list(&root, &file).is_empty());
+        // Emptied per-file directories are removed too.
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+
+        record(&cfg(&root), &file, "fresh", Reason::Saved).unwrap();
+        assert_eq!(cleanup_older_than(&root, MAX_AGE, SystemTime::now()), 0);
+        assert_eq!(texts(&root, &file), vec!["fresh"]);
+    }
+
+    #[test]
+    fn cleanup_of_missing_root_is_a_no_op() {
+        let tmp = TempDir::new("missing");
+        assert_eq!(
+            cleanup_older_than(&tmp.path().join("nope"), MAX_AGE, SystemTime::now()),
+            0
+        );
+    }
+
+    #[test]
+    fn unwritable_directory_returns_an_error_without_panicking() {
+        let (tmp, _root, file) = setup();
+        // A regular file where the storage root should be: no directory
+        // can be created under it, on every platform.
+        let blocker = tmp.path().join("blocker");
+        fs::write(&blocker, "").unwrap();
+        let c = cfg(&blocker.join("history"));
+        assert!(record(&c, &file, "text", Reason::Saved).is_err());
+        assert!(list(&blocker.join("history"), &file).is_empty());
+    }
+
+    #[test]
+    fn concurrent_writers_for_the_same_file_keep_every_entry() {
+        let (_t, root, file) = setup();
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let c = cfg(&root);
+                let file = file.clone();
+                std::thread::spawn(move || {
+                    for j in 0..5 {
+                        record(&c, &file, &format!("w{i}-{j}"), Reason::Saved).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let mut got = texts(&root, &file);
+        got.sort();
+        let mut want: Vec<String> = (0..8)
+            .flat_map(|i| (0..5).map(move |j| format!("w{i}-{j}")))
+            .collect();
+        want.sort();
+        assert_eq!(got, want);
+        // No temporary files are left behind.
+        let dir = dir_for(&root, &canonical_key(&file));
+        assert!(fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .all(|e| e.path().extension().and_then(|x| x.to_str()) == Some(ENTRY_EXT)));
+    }
+
+    #[test]
+    fn entries_written_by_another_process_are_listed_in_time_order() {
+        let (_t, root, file) = setup();
+        record(&cfg(&root), &file, "mine", Reason::Saved).unwrap();
+        // Hand-write an entry the way a second process (different PID)
+        // would, stamped one second in the future.
+        let canonical = canonical_key(&file);
+        let dir = dir_for(&root, &canonical);
+        let ts = now_ms() + 1000;
+        fs::write(
+            dir.join(format!("{ts:013}-4000000000-0.{ENTRY_EXT}")),
+            format!(
+                "{MAGIC}\npath: {}\nreason: saved\ntime: {ts}\n---\ntheirs",
+                canonical.display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(texts(&root, &file), vec!["theirs", "mine"]);
+    }
+
+    #[test]
+    fn hash_collision_entries_for_another_path_are_ignored() {
+        let (_t, root, file) = setup();
+        let canonical = canonical_key(&file);
+        let dir = dir_for(&root, &canonical);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(format!("0000000000001-1-0.{ENTRY_EXT}")),
+            format!("{MAGIC}\npath: /somewhere/else\nreason: saved\ntime: 1\n---\nforeign"),
+        )
+        .unwrap();
+        assert!(list(&root, &file).is_empty());
+        record(&cfg(&root), &file, "own", Reason::Saved).unwrap();
+        assert_eq!(texts(&root, &file), vec!["own"]);
+    }
+
+    #[test]
+    fn deleted_file_keeps_its_key_and_history() {
+        let (_t, root, file) = setup();
+        record(&cfg(&root), &file, "kept", Reason::Saved).unwrap();
+        fs::remove_file(&file).unwrap();
+        assert_eq!(texts(&root, &file), vec!["kept"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn entries_are_readable_by_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_t, root, file) = setup();
+        record(&cfg(&root), &file, "secret", Reason::Saved).unwrap();
+        let entry = &list(&root, &file)[0];
+        let mode = fs::metadata(&entry.file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let dir_mode = fs::metadata(entry.file.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(dir_mode & 0o777, 0o700);
+    }
+
+    #[test]
+    fn default_dir_is_none_without_test_home_isolation() {
+        assert!(default_dir().is_none());
+        let tmp = TempDir::new("home");
+        let _g = crate::core::paths::set_test_home(tmp.path());
+        assert!(default_dir().unwrap().starts_with(tmp.path()));
+    }
+}
