@@ -15801,6 +15801,82 @@ fn test_rename_file_empty_name() {
     assert!(result.unwrap_err().contains("empty"));
 }
 
+/// Renaming a symlink onto its own target must be refused, not treated as
+/// a case-only rename of "the same file". `old_path.canonicalize()` and
+/// `new_path.canonicalize()` both resolve a symlink to the file it points
+/// at, so comparing canonicalized paths alone cannot tell the symlink
+/// entry apart from the real file it targets — `fs::rename` would then
+/// replace the real file's directory entry with the symlink, destroying
+/// its contents. Unix-only: symlinks on Windows need `SeCreateSymbolicLinkPrivilege`,
+/// which isn't available in CI.
+#[cfg(unix)]
+#[test]
+fn test_rename_symlink_onto_its_own_target_is_refused() {
+    let dir = test_temp_path("vimcode_rename_symlink_onto_target");
+    std::fs::create_dir_all(&dir).unwrap();
+    let real = dir.join("real2358");
+    std::fs::write(&real, "real-contents").unwrap();
+    let link = dir.join("link2358");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+
+    let mut engine = Engine::new();
+    let result = engine.rename_file(&link, "real2358");
+
+    assert!(
+        result.is_err(),
+        "renaming a symlink onto the file it points at must be refused"
+    );
+    assert!(
+        result.unwrap_err().contains("already exists"),
+        "the error must name the conflict"
+    );
+    assert!(
+        link.symlink_metadata().is_ok(),
+        "the symlink must still be in place after a refused rename"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&real).unwrap(),
+        "real-contents",
+        "the real file's contents must survive the refused rename"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A broken symlink at the destination must still count as "occupied":
+/// `Path::exists` follows symlinks and reports `false` for a broken one,
+/// so the check must use `symlink_metadata` instead or it would silently
+/// let `fs::rename` replace the dangling link.
+#[cfg(unix)]
+#[test]
+fn test_rename_onto_broken_symlink_is_refused() {
+    let dir = test_temp_path("vimcode_rename_onto_broken_symlink");
+    std::fs::create_dir_all(&dir).unwrap();
+    let old = dir.join("old2358");
+    std::fs::write(&old, "old-contents").unwrap();
+    let broken_link = dir.join("broken2358");
+    std::os::unix::fs::symlink(dir.join("does_not_exist2358"), &broken_link).unwrap();
+
+    let mut engine = Engine::new();
+    let result = engine.rename_file(&old, "broken2358");
+
+    assert!(
+        result.is_err(),
+        "renaming onto a broken symlink must be refused rather than \
+         silently replacing it"
+    );
+    assert!(
+        old.exists(),
+        "the source file must still exist after a refused rename"
+    );
+    assert!(
+        broken_link.symlink_metadata().is_ok(),
+        "the broken symlink must still be in place"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn test_move_file_basic() {
     let base = test_temp_path("vimcode_move_basic");

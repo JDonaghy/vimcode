@@ -2636,21 +2636,70 @@ impl Engine {
     }
 
     /// Whether `new_path` is occupied by a filesystem entry distinct from
-    /// `old_path`.  Compares canonicalized paths rather than raw equality so
-    /// a case-only rename on a case-insensitive filesystem (where `old_path`
-    /// and `new_path` both resolve to the same file) is not reported as a
-    /// conflict.
+    /// `old_path`.
+    ///
+    /// Compares the *entries* at each path (via `symlink_metadata`, which
+    /// does not follow symlinks) rather than the files they resolve to.
+    /// Canonicalizing both sides would conflate a symlink with the file it
+    /// points at: renaming a symlink onto its own target would then look
+    /// like a case-only rename of "the same file", and `fs::rename` would
+    /// silently replace the target's contents with the symlink. Comparing
+    /// entry identity still lets a case-only rename through on a
+    /// case-insensitive filesystem, because looking up `new_path` there
+    /// resolves to the very same directory entry as `old_path`.
+    ///
+    /// Uses `symlink_metadata` rather than `Path::exists` so a broken
+    /// symlink at `new_path` is treated as occupied instead of "not there".
+    ///
+    /// This check runs immediately before the `fs::rename` call, but the two
+    /// are not atomic: a check-then-rename race is possible if something
+    /// else creates or removes `new_path` in between. Closing that race
+    /// would need a platform no-replace rename primitive (e.g. Linux's
+    /// `renameat2(RENAME_NOREPLACE)` or Windows' `MoveFileExW` without
+    /// `MOVEFILE_REPLACE_EXISTING`), which this function does not use.
     fn rename_destination_occupied(old_path: &Path, new_path: &Path) -> bool {
-        if !new_path.exists() {
-            return false;
+        let new_meta = match new_path.symlink_metadata() {
+            Ok(meta) => meta,
+            // No entry at all at `new_path` (not even a broken symlink).
+            Err(_) => return false,
+        };
+        match old_path.symlink_metadata() {
+            Ok(old_meta) => !Self::same_filesystem_entry(&old_meta, &new_meta),
+            // `old_path` vanished underneath us; treat the destination as
+            // occupied rather than risk replacing it.
+            Err(_) => true,
         }
-        match (old_path.canonicalize(), new_path.canonicalize()) {
-            (Ok(old_canon), Ok(new_canon)) => old_canon != new_canon,
-            // `new_path` exists but one side failed to canonicalize (e.g. a
-            // broken symlink): treat it as occupied rather than risk
-            // replacing it.
-            _ => true,
-        }
+    }
+
+    /// Whether `a` and `b` are metadata for the same filesystem entry
+    /// (same device/volume and same file id), as opposed to two distinct
+    /// entries that merely point at or contain equal data.
+    #[cfg(unix)]
+    fn same_filesystem_entry(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        a.dev() == b.dev() && a.ino() == b.ino()
+    }
+
+    /// Windows counterpart of the unix `(dev, ino)` identity check above,
+    /// using the volume serial number and file index instead.
+    #[cfg(windows)]
+    fn same_filesystem_entry(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+        use std::os::windows::fs::MetadataExt;
+        matches!(
+            (
+                a.volume_serial_number(),
+                a.file_index(),
+                b.volume_serial_number(),
+                b.file_index(),
+            ),
+            (Some(a_vol), Some(a_idx), Some(b_vol), Some(b_idx))
+                if a_vol == b_vol && a_idx == b_idx
+        )
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn same_filesystem_entry(_a: &std::fs::Metadata, _b: &std::fs::Metadata) -> bool {
+        false
     }
 
     /// Rename or move a single file / directory within the filesystem.

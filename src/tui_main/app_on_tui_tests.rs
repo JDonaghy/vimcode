@@ -12667,6 +12667,18 @@ mod tests {
                 "the message must name the conflict; got {:?}",
                 h.engine.borrow().message
             );
+            assert!(
+                h.driver.screen_contains("already exists"),
+                "the status line must render the conflict message where the \
+                 user can see it, not just set `engine.message`; screen:\n{}",
+                h.driver.screen()
+            );
+            assert!(
+                h.driver.screen_contains("bb2358"),
+                "the reopened rename box must still show the name the user \
+                 typed; screen:\n{}",
+                h.driver.screen()
+            );
 
             let bb_contents = std::fs::read(dir.join("bb2358")).unwrap();
             assert_eq!(
@@ -12708,6 +12720,12 @@ mod tests {
                  screen:\n{}",
                 h.driver.screen()
             );
+            assert!(
+                !h.driver.screen_contains("already exists"),
+                "a case-only rename must not be reported as a conflict; \
+                 screen:\n{}",
+                h.driver.screen()
+            );
             let entries: Vec<_> = std::fs::read_dir(&dir)
                 .unwrap()
                 .filter_map(|e| e.ok())
@@ -12717,6 +12735,12 @@ mod tests {
                 entries.iter().any(|n| n.eq_ignore_ascii_case("Foo2358")),
                 "the file must still exist under its (possibly re-cased) \
                  name; dir contains {entries:?}"
+            );
+            assert!(
+                h.driver.screen_contains("Foo2358"),
+                "the tree row must render the file under its new name; \
+                 screen:\n{}",
+                h.driver.screen()
             );
 
             let _ = std::fs::remove_dir_all(&dir);
