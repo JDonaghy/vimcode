@@ -11698,6 +11698,60 @@ fn test_sc_discard_oversized_file_shows_second_confirm_and_cancel_leaves_disk_un
         "fn main() {\n    println!(\"hello\");\n}\n",
         "confirming the second dialog must actually discard"
     );
+    assert_eq!(
+        engine.message, "Discarded hello.rs",
+        "a file whose copy could not be saved must not get a :LocalHistory restore hint"
+    );
+}
+
+#[test]
+#[cfg(not(target_os = "windows"))]
+fn test_sc_discard_all_forced_omits_restore_hint_only_for_uncaptured_file() {
+    let (dir, hello) = setup_git_diff_split_repo("discard_all_mixed");
+    let _home = crate::core::paths::set_test_home(&dir.join("home"));
+
+    // A second tracked file whose working-tree content is not UTF-8, so
+    // local history cannot hold it.
+    let second = dir.join("second.rs");
+    std::fs::write(&second, "fn second() {}\n").unwrap();
+    for args in [
+        &["add", "second.rs"][..],
+        &["commit", "-m", "add second"][..],
+    ] {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+    }
+    std::fs::write(&second, [0xff, 0xfe, 0x00, 0x80]).unwrap();
+
+    let mut engine = Engine::new();
+    engine.cwd = dir.clone();
+    engine.sc_refresh();
+
+    engine.sc_confirm_discard_all();
+    engine.dialog_click_button(1); // "Discard All"
+    let dialog = engine
+        .dialog
+        .as_ref()
+        .expect("second confirmation expected for the non-UTF-8 file");
+    assert_eq!(dialog.tag, "confirm_sc_discard_uncapturable");
+    assert!(dialog.body[0].contains("second.rs"), "{:?}", dialog.body);
+    assert!(!dialog.body[0].contains("hello.rs"), "{:?}", dialog.body);
+    engine.dialog_click_button(1); // "Discard Anyway"
+
+    assert_eq!(
+        std::fs::read_to_string(&second).unwrap(),
+        "fn second() {}\n"
+    );
+    assert_eq!(
+        engine.message,
+        "Discarded 2 files (restore each with :LocalHistory {path}; no copy kept of: second.rs)"
+    );
+    let cfg_dir = crate::core::local_history::default_dir().unwrap();
+    assert!(!crate::core::local_history::list(&cfg_dir, &hello).is_empty());
+    assert!(crate::core::local_history::list(&cfg_dir, &second).is_empty());
 }
 
 #[test]
