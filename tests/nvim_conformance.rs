@@ -13336,9 +13336,9 @@ fn oracle_available_for_unit_test() -> Option<()> {
 //
 // The measurement, as of this slice:
 //
-//     ✅ Implemented       45
+//     ✅ Implemented       46
 //     🟡 Partial           12
-//     ❌ Not implemented  182
+//     ❌ Not implemented  181
 //     ⏭️  Intentionally skipped  182
 //                        ────
 //                         421
@@ -14266,8 +14266,8 @@ const OPTION_AUDIT: &[OptionAudit] = &[
     o("undolevels", "ul", Partial, Full, Some(OptSetup("vim.o.undolevels=")),
       "caps live undo-tree states globally; no `ul=-1` (undo disabled) and no \
        buffer-local `:setlocal ul`"),
-    o("undoreload", "ur", NotImplemented, Absent, None,
-      "max nr of lines to save for undo on a buffer reload — nice to have"),
+    o("undoreload", "ur", Implemented, Full, Some(OptSetup("vim.o.undoreload=")),
+      "max nr of lines to save for undo on a buffer reload"),
     o("updatecount", "uc", NotImplemented, Absent, None,
       "after this many characters flush swap file — nice to have"),
     o("updatetime", "ut", Implemented, Full, Some(OptSetup("vim.o.updatetime=")),
@@ -14393,12 +14393,13 @@ const OPTION_COVERAGE_EXEMPT: &[&str] = &[
     // spell case at all — the same hole COVERAGE_EXEMPT records for z=/zg/zw.
     "spell",
     "spelllang",
-    // Undo persistence — the three are reachable in principle but not in
+    // Undo persistence and reload — reachable in principle but not in
     // practice with this harness's case shape (one buffer, one keystroke
-    // sequence, compare text and cursor; never reopens a file).
+    // sequence, compare text and cursor; never reopens or reloads a file).
     "undodir",
     "undofile",
     "undolevels",
+    "undoreload",
 ];
 
 /// Options whose **abbreviation** does not have the same surface as their full
