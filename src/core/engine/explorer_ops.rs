@@ -284,11 +284,34 @@ impl Engine {
             if idx < self.explorer_rows.len() {
                 let old_path = self.explorer_rows[idx].path.clone();
                 match self.rename_file(&old_path, new_text) {
-                    Ok(()) => self.message = format!("Renamed to '{}'", new_text),
-                    Err(e) => self.message = e,
+                    Ok(()) => {
+                        self.message = format!("Renamed to '{}'", new_text);
+                        self.explorer_rebuild_rows();
+                    }
+                    Err(e) if e == Self::rename_conflict_message(new_text) => {
+                        self.message = e;
+                        self.explorer_rebuild_rows();
+                        // Keep the rename box open with what the user typed
+                        // instead of closing the edit session, so they can
+                        // pick a different name without restarting rename.
+                        let cursor = new_text.chars().count();
+                        self.explorer_tree.borrow_mut().start_editing(
+                            path.to_vec(),
+                            new_text.to_string(),
+                            cursor,
+                            None,
+                            None,
+                        );
+                        self.explorer_has_focus = true;
+                    }
+                    Err(e) => {
+                        self.message = e;
+                        self.explorer_rebuild_rows();
+                    }
                 }
+            } else {
+                self.explorer_rebuild_rows();
             }
-            self.explorer_rebuild_rows();
         }
     }
 

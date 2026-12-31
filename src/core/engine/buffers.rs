@@ -2628,10 +2628,39 @@ impl Engine {
     // File rename / move
     // =======================================================================
 
+    /// The error `rename_file` returns, and `handle_explorer_edit_confirmed`
+    /// recognises, when `new_name` is already taken by a different
+    /// filesystem entry than the one being renamed.
+    pub(crate) fn rename_conflict_message(new_name: &str) -> String {
+        format!("'{}' already exists", new_name)
+    }
+
+    /// Whether `new_path` is occupied by a filesystem entry distinct from
+    /// `old_path`.  Compares canonicalized paths rather than raw equality so
+    /// a case-only rename on a case-insensitive filesystem (where `old_path`
+    /// and `new_path` both resolve to the same file) is not reported as a
+    /// conflict.
+    fn rename_destination_occupied(old_path: &Path, new_path: &Path) -> bool {
+        if !new_path.exists() {
+            return false;
+        }
+        match (old_path.canonicalize(), new_path.canonicalize()) {
+            (Ok(old_canon), Ok(new_canon)) => old_canon != new_canon,
+            // `new_path` exists but one side failed to canonicalize (e.g. a
+            // broken symlink): treat it as occupied rather than risk
+            // replacing it.
+            _ => true,
+        }
+    }
+
     /// Rename or move a single file / directory within the filesystem.
     ///
     /// `new_name` is the bare name (no path separators).  The new location is
     /// built as `old_path.parent() / new_name`.
+    ///
+    /// Refuses when `new_name` is already taken by a different filesystem
+    /// entry rather than silently replacing it (see
+    /// `rename_destination_occupied`).
     ///
     /// Any open buffer whose `file_path` matches `old_path` is updated in
     /// place so the editor does not show a stale path.
@@ -2646,6 +2675,9 @@ impl Engine {
             .parent()
             .ok_or_else(|| "Cannot rename root".to_string())?;
         let new_path = parent.join(new_name);
+        if Self::rename_destination_occupied(old_path, &new_path) {
+            return Err(Self::rename_conflict_message(new_name));
+        }
         std::fs::rename(old_path, &new_path).map_err(|e| format!("Rename failed: {}", e))?;
 
         // Update any open buffer that was showing the old path.
