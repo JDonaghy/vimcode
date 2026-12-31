@@ -11105,6 +11105,7 @@ mod tests {
             let driver = &mut h.driver;
 
             let before = driver.backend().frame_requests();
+            let before_tick = std::time::Instant::now();
             driver.tick();
             let after = driver.backend().frame_requests();
 
@@ -11123,24 +11124,32 @@ mod tests {
             // `pending_frame_delay` reports *time remaining* until the
             // deadline, not the raw requested duration — it is derived from
             // `Instant::now()` at read time (`FrameScheduler::pending_delay`),
-            // so it is always a hair under the requested 100ms by however
-            // long this test itself took to reach this line. A tight
-            // tolerance (80ms..=100ms) still clearly distinguishes this from
-            // the coarse 250ms `IDLE_POLL_CEILING` fallback other backends
-            // can lean on but Win-GUI cannot, without being flaky on a
-            // loaded CI box.
+            // so it shrinks by however long elapses between the re-arm
+            // (inside `driver.tick()` above) and this read. Bracket that
+            // whole window with an `Instant` taken before `tick()` so the
+            // assertion is independent of scheduling delay: `delay` alone
+            // can only prove an upper bound (it rules out the coarse 250ms
+            // `IDLE_POLL_CEILING` fallback), and `delay + elapsed` — the
+            // delay as it stood right after the re-arm — proves the lower
+            // bound, however long the read was paused, even past zero.
             let delay = driver
                 .backend()
                 .pending_frame_delay()
                 .expect("a frame must be scheduled after the re-arm above");
+            let elapsed = before_tick.elapsed();
             assert!(
-                delay <= std::time::Duration::from_millis(100)
-                    && delay >= std::time::Duration::from_millis(80),
+                delay <= std::time::Duration::from_millis(100),
                 "the re-armed tick must fire at the fast (~100ms) cadence \
                  `terminal_poll_rearm_delay` returns — mirroring the \
                  existing ai_streaming re-arm's own cadence — not the \
                  coarse 250ms IDLE_POLL_CEILING fallback other backends \
                  can lean on but Win-GUI cannot; got {delay:?}"
+            );
+            assert!(
+                delay + elapsed >= std::time::Duration::from_millis(100),
+                "the re-armed tick must not fire faster than the ~100ms \
+                 cadence `terminal_poll_rearm_delay` returns; got \
+                 delay={delay:?} elapsed={elapsed:?}"
             );
         }
 
