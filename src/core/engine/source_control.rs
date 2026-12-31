@@ -275,10 +275,10 @@ impl Engine {
             .collect();
         let _ = git::discard_paths(&dir, &paths);
         // Reload buffers whose files were just discarded, since the editor
-        // would otherwise show stale rope contents and `git_diff` hunks.
-        // Reload all buffers with file paths and let `refresh_git_diff` no-op
-        // on unchanged ones.
-        self.reload_all_buffers_from_disk();
+        // would otherwise show stale rope contents and `git_diff` hunks —
+        // but only those: a buffer with unsaved edits to a file
+        // that wasn't in `paths` must be left alone.
+        self.reload_discarded_buffers_from_disk(&dir, &paths);
         self.sc_refresh();
     }
 
@@ -647,45 +647,58 @@ impl Engine {
         self.sc_refresh();
     }
 
-    /// Reload a single buffer's contents from disk and refresh its
-    /// git-diff cache. Silent no-op if the buffer has no file path or
-    /// the read fails (the caller typically logs its own message).
+    /// Reload a single buffer's contents from disk — through the undo
+    /// tree like any other reload, so `u` can bring a discarded change
+    /// back instead of it vanishing the moment the watcher or this panel
+    /// notices the file changed — and refresh its git-diff cache.
+    /// Silent no-op if the buffer has no file path or the read fails (the
+    /// caller typically logs its own message).
     fn reload_buffer_from_disk(&mut self, bid: crate::core::engine::BufferId) {
-        let path = match self
-            .buffer_manager
-            .get(bid)
-            .and_then(|s| s.file_path.clone())
-        {
-            Some(p) => p,
-            None => return,
+        let Some(state) = self.buffer_manager.get_mut(bid) else {
+            return;
         };
-        if let Ok(contents) = std::fs::read_to_string(&path) {
-            if let Some(state) = self.buffer_manager.get_mut(bid) {
-                state.buffer.content = ropey::Rope::from_str(&contents).into();
-            }
-            self.refresh_git_diff(bid);
-            // Notify the LSP that the buffer contents changed so it updates its
-            // internal model and cached diagnostics. Also send `didSave` since
-            // servers configured with `check on save` won't re-run diagnostics
-            // until they see a save; discarding from disk is effectively a save.
-            self.lsp_dirty_buffers.insert(bid, true);
-            // Also send `didSave`: rust-analyzer (and other servers
-            // configured with `check on save`) won't re-run diagnostics
-            // until they see a save. Discard IS effectively a save
-            // from disk's perspective, so synthesising one here makes
-            // the stale-error clear immediately instead of waiting for
-            // the user's next real save.
-            self.lsp_did_save(bid);
+        if state.reload_from_disk().is_err() {
+            return;
         }
+        self.refresh_git_diff(bid);
+        // Notify the LSP that the buffer contents changed so it updates its
+        // internal model and cached diagnostics. Also send `didSave` since
+        // servers configured with `check on save` won't re-run diagnostics
+        // until they see a save; discarding from disk is effectively a save.
+        self.lsp_dirty_buffers.insert(bid, true);
+        // Also send `didSave`: rust-analyzer (and other servers
+        // configured with `check on save`) won't re-run diagnostics
+        // until they see a save. Discard IS effectively a save
+        // from disk's perspective, so synthesising one here makes
+        // the stale-error clear immediately instead of waiting for
+        // the user's next real save.
+        self.lsp_did_save(bid);
     }
 
-    /// Reload every open buffer from disk + refresh git diffs. Used
-    /// after bulk git operations (discard-all) where we don't know
-    /// which files changed.
-    fn reload_all_buffers_from_disk(&mut self) {
+    /// Reload every open buffer whose file path is in `discarded_paths`
+    /// (repo-relative, as [`git::discard_paths`] takes them) from disk +
+    /// refresh git diffs. Used after discard-all. A buffer whose file was
+    /// not actually discarded — e.g. unsaved edits to an unrelated file —
+    /// is left untouched.
+    fn reload_discarded_buffers_from_disk(&mut self, repo_dir: &Path, discarded_paths: &[String]) {
+        let discarded_abs: Vec<PathBuf> =
+            discarded_paths.iter().map(|p| repo_dir.join(p)).collect();
         let ids: Vec<_> = self.buffer_manager.list();
         for bid in ids {
-            self.reload_buffer_from_disk(bid);
+            let Some(path) = self
+                .buffer_manager
+                .get(bid)
+                .and_then(|s| s.file_path.clone())
+            else {
+                continue;
+            };
+            let canonical = path.canonicalize().unwrap_or(path);
+            let discarded = discarded_abs
+                .iter()
+                .any(|d| d.canonicalize().unwrap_or_else(|_| d.clone()) == canonical);
+            if discarded {
+                self.reload_buffer_from_disk(bid);
+            }
         }
     }
 

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::time::SystemTime;
 
 use super::buffer::{read_file_to_string, Buffer, BufferId};
@@ -166,6 +166,16 @@ pub struct UndoNode {
     /// node's `usize` index stays valid) rather than physically removed.
     /// `g-`/`g+`/`:undolist`/redo all skip nodes with `removed: true`.
     pub removed: bool,
+    /// Set on the node produced by a buffer-reload (`:e[dit]!`, autoread,
+    /// project-wide replace, Source Control discard/revert — see
+    /// [`BufferState::reload_from_disk`]), never on an ordinary edit.
+    /// Lets [`UndoTree::enforce_reload_run`] tell a run of reloads apart
+    /// from normal history so it can bound memory without touching
+    /// `'undolevels'`'s own, unrelated accounting. `#[serde(default)]`
+    /// so an undofile written before this field existed deserializes as
+    /// `false` (an ordinary node) rather than failing to parse.
+    #[serde(default)]
+    pub is_reload: bool,
 }
 
 /// A buffer's full undo history: a tree of [`UndoNode`]s plus the arena
@@ -205,6 +215,7 @@ impl UndoTree {
             cursor_before: cursor,
             cursor_after: cursor,
             removed: false,
+            is_reload: false,
         });
         self.next_seq = 1;
         self.current = 0;
@@ -246,11 +257,22 @@ impl UndoTree {
             cursor_before,
             cursor_after,
             removed: false,
+            is_reload: false,
         });
         self.nodes[parent].children.push(idx);
         self.nodes[parent].last_child = Some(idx);
         self.current = idx;
         self.enforce_undolevels(undo_levels());
+    }
+
+    /// Like [`Self::commit`], but flags the new node `is_reload` and
+    /// enforces the separate "at most 10 consecutive reload steps" bound
+    /// instead of (in addition to) `'undolevels'` — see
+    /// [`BufferState::reload_from_disk`] and [`Self::enforce_reload_run`].
+    fn commit_reload(&mut self, cursor_before: Cursor, text_after: String, cursor_after: Cursor) {
+        self.commit(cursor_before, text_after, cursor_after);
+        self.nodes[self.current].is_reload = true;
+        self.enforce_reload_run();
     }
 
     /// `u`: move to the parent of the current node. `None` at the root
@@ -446,6 +468,7 @@ impl UndoTree {
             cursor_before,
             cursor_after,
             removed: false,
+            is_reload: false,
         });
         for c in &children {
             self.nodes[*c].parent = Some(idx);
@@ -507,6 +530,73 @@ impl UndoTree {
             }
         }
         set
+    }
+
+    /// Bound on consecutive reload steps kept by [`Self::enforce_reload_run`]
+    /// — see its doc for why this is a fixed constant rather than a
+    /// `'undoreload'`-style setting: it bounds the *shape* of a reload run,
+    /// not whether one is saved at all.
+    const MAX_CONSECUTIVE_RELOADS: usize = 10;
+
+    /// Keep at most [`Self::MAX_CONSECUTIVE_RELOADS`] consecutive reload
+    /// steps on the active branch. Walks up from `current` collecting
+    /// nodes flagged `is_reload` until hitting one that isn't (an ordinary
+    /// edit, or the root) — that run ends there. Over the limit, physically
+    /// removes ([`Self::splice_out`]) the single *oldest* node in the run,
+    /// never the whole run: when another process keeps rewriting the same
+    /// file (a log a background job truncates, say), the state worth
+    /// recovering is the one just before the *most recent* reload, so
+    /// coalescing the run into one step would throw that away. Called once
+    /// per [`Self::commit_reload`], so the run can only ever be one node
+    /// over the limit — a single splice restores the invariant.
+    fn enforce_reload_run(&mut self) {
+        let mut chain = Vec::new();
+        let mut idx = self.current;
+        loop {
+            if !self.nodes[idx].is_reload {
+                break;
+            }
+            chain.push(idx);
+            match self.nodes[idx].parent {
+                Some(p) => idx = p,
+                None => break,
+            }
+        }
+        if chain.len() > Self::MAX_CONSECUTIVE_RELOADS {
+            let victim = *chain.last().unwrap();
+            self.splice_out(victim);
+        }
+    }
+
+    /// Physically remove a single node from the middle of the tree,
+    /// reconnecting its parent directly to its own children — unlike
+    /// [`Self::enforce_undolevels`]'s tombstoning, which only ever drops an
+    /// *abandoned* leaf, this can remove a node that still has a live
+    /// descendant (the next node in an over-long reload run). `idx` must
+    /// not be the root (a reload node's parent chain always stops at an
+    /// `is_reload == false` node before reaching it, so `enforce_reload_run`
+    /// never passes the root here) and must not be `self.current` (the node
+    /// `enforce_reload_run` splices is always a strict ancestor of it).
+    fn splice_out(&mut self, idx: usize) {
+        let parent = self.nodes[idx].parent;
+        let children = std::mem::take(&mut self.nodes[idx].children);
+        for &c in &children {
+            self.nodes[c].parent = parent;
+        }
+        if let Some(p) = parent {
+            if let Some(pos) = self.nodes[p].children.iter().position(|&c| c == idx) {
+                self.nodes[p]
+                    .children
+                    .splice(pos..=pos, children.iter().copied());
+            } else {
+                self.nodes[p].children.extend(children.iter().copied());
+            }
+            if self.nodes[p].last_child == Some(idx) {
+                self.nodes[p].last_child = children.first().copied();
+            }
+        }
+        self.nodes[idx].removed = true;
+        self.nodes[idx].parent = None;
     }
 
     /// Every live node, oldest first — the rows `:undolist` prints.
@@ -578,6 +668,76 @@ pub fn set_undo_levels(n: usize) {
 /// Current process-wide `'undolevels'` cap.
 pub fn undo_levels() -> usize {
     UNDO_LEVELS.load(Ordering::Relaxed)
+}
+
+/// Process-wide `'undoreload'`: how many lines a buffer may have (just
+/// before a reload) for the reload to still be saved as one ordinary undo
+/// step. Matches Vim's `'undoreload'`/`'ur'` (`:h undoreload`): `0` disables
+/// saving a step entirely, so the reload resets history unconditionally;
+/// negative always saves one regardless of size. Default `10000`, matching
+/// Vim/Neovim. See [`BufferState::reload_from_disk`].
+static UNDO_RELOAD_LEVEL: AtomicI32 = AtomicI32::new(10_000);
+
+/// Update the process-wide `'undoreload'` cap. Thread-safe; cheap to call on
+/// every `:set` change.
+pub fn set_undo_reload_level(n: i32) {
+    UNDO_RELOAD_LEVEL.store(n, Ordering::Relaxed);
+}
+
+/// Current process-wide `'undoreload'` cap.
+pub fn undo_reload_level() -> i32 {
+    UNDO_RELOAD_LEVEL.load(Ordering::Relaxed)
+}
+
+/// Serializes every test in this crate that reads or sets
+/// [`UNDO_RELOAD_LEVEL`] against every other one — the atomic is
+/// process-global and Rust's default test runner executes `#[test]`s in
+/// parallel threads within one process, so a test that relies on the
+/// default (or sets a specific value for its own duration) would otherwise
+/// race a concurrent test doing the same. See `crate::core::ai::AI_API_KEY_ENV_LOCK`'s
+/// doc comment for the same tradeoff applied to a different piece of
+/// process-global state.
+#[cfg(test)]
+pub(crate) static UNDO_RELOAD_LEVEL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// RAII guard: snapshot + restore [`UNDO_RELOAD_LEVEL`] across a test.
+/// Callers must hold [`UNDO_RELOAD_LEVEL_TEST_LOCK`] for at least as long
+/// as the guard lives — the guard only protects against *this* test
+/// leaving the atomic changed for whichever test locks next, not against a
+/// concurrent one reading it mid-test.
+#[cfg(test)]
+pub(crate) struct UndoReloadLevelGuard {
+    old: i32,
+}
+
+#[cfg(test)]
+impl UndoReloadLevelGuard {
+    /// Snapshot the current value (to restore on drop) and set it to `n`.
+    pub(crate) fn set(n: i32) -> Self {
+        let old = undo_reload_level();
+        set_undo_reload_level(n);
+        Self { old }
+    }
+}
+
+#[cfg(test)]
+impl Drop for UndoReloadLevelGuard {
+    fn drop(&mut self) {
+        set_undo_reload_level(self.old);
+    }
+}
+
+/// Whether a reload of a buffer with `old_line_count` lines should be saved
+/// as an undo step, per the current `'undoreload'` cap.
+fn reload_step_fits_undoreload(old_line_count: usize) -> bool {
+    let limit = undo_reload_level();
+    if limit < 0 {
+        true
+    } else if limit == 0 {
+        false
+    } else {
+        (old_line_count as i64) <= limit as i64
+    }
 }
 
 /// An undo group still being accumulated (Insert mode, or a multi-op Normal
@@ -810,6 +970,24 @@ fn widen_rehighlight_to_touching_entries(
         }
     }
     (start, end)
+}
+
+/// Outcome of [`BufferState::reload_from_disk`] — distinguishes "nothing to
+/// report" from "an undo step exists now", so callers (autoread's message,
+/// `:e[dit]!`'s) know whether to mention `u` as a way back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReloadOutcome {
+    /// The on-disk text already matched the buffer — only metadata
+    /// (`file_mtime`, `file_change_warned`) changed. No undo step exists;
+    /// callers should show no message at all.
+    Unchanged,
+    /// The text differed and was saved as one ordinary undo step: `u`
+    /// restores the old text, `<C-r>` returns to the reloaded one.
+    Replaced,
+    /// The text differed but `'undoreload'` ruled out saving a step (the
+    /// pre-reload buffer was too large, or the cap is `0`) — undo history
+    /// was reset instead, so there is nothing for `u` to restore.
+    ReplacedNoUndo,
 }
 
 impl BufferState {
@@ -1363,32 +1541,87 @@ impl BufferState {
         }
     }
 
-    /// Re-read the file from disk, replacing all buffer content.
-    /// Resets dirty flag, undo/redo stacks, and updates mtime.
+    /// Re-read the file from disk, replacing all buffer content — the one
+    /// shared path for every "the authoritative text now lives on disk,
+    /// not in this buffer" operation: `:e[dit]!`, the idle file-watcher's
+    /// autoread poll, project-wide replace, and Source Control
+    /// discard/revert. Routing all of them through the undo tree (rather
+    /// than swapping `self.buffer`'s content directly, or calling
+    /// [`Self::reset_undo_history`] unconditionally) means a mis-keyed
+    /// `git checkout -- .` always has a way back: the replacement is one
+    /// ordinary undo step. `u` restores the pre-reload text (and marks the
+    /// buffer modified again, since it now disagrees with disk); `<C-r>`
+    /// returns to the freshly reloaded text (and marks it unmodified).
     ///
-    /// Goes through the same BOM-aware decode as `Buffer::from_file`:
-    /// this is reachable from `:e[dit]!` and from the idle file-watcher's
-    /// silent-reload path, and a bare `fs::read_to_string` here reproduces
-    /// the exact "stream did not contain valid UTF-8" error for a
-    /// UTF-16/UTF-8-BOM file that the initial open already fixed.
-    pub fn reload_from_disk(&mut self) -> Result<(), io::Error> {
-        if let Some(path) = self.file_path.clone() {
-            let text = read_file_to_string(&path)?;
-            self.line_ending = LineEnding::detect(&text);
-            let char_len = self.buffer.len_chars();
-            self.buffer.delete_range(0, char_len);
-            if !text.is_empty() {
-                self.buffer.insert(0, &text);
+    /// Goes through the same BOM-aware decode as `Buffer::from_file`: a bare
+    /// `fs::read_to_string` here reproduces the exact "stream did not
+    /// contain valid UTF-8" error for a UTF-16/UTF-8-BOM file that the
+    /// initial open already fixed.
+    ///
+    /// See [`Self::replace_content_as_reload`] for the undo-tree mechanics,
+    /// including the `'undoreload'` size cap and the "at most 10
+    /// consecutive reload steps" bound.
+    pub fn reload_from_disk(&mut self) -> Result<ReloadOutcome, io::Error> {
+        let Some(path) = self.file_path.clone() else {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "No file name"));
+        };
+        let text = read_file_to_string(&path)?;
+        let outcome = self.replace_content_as_reload(&text);
+        self.line_ending = LineEnding::detect(&text);
+        self.file_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        self.file_change_warned = false;
+        Ok(outcome)
+    }
+
+    /// Replace the buffer's content with `new_text`, going through the undo
+    /// tree like an ordinary edit instead of swapping `self.buffer`
+    /// directly. [`Self::reload_from_disk`]'s own replacement step, split
+    /// out so its doc can focus on the undo-tree mechanics rather than the
+    /// disk read.
+    ///
+    /// A no-op beyond nothing (the caller still refreshes `file_mtime`
+    /// etc. itself) when `new_text` already matches the buffer — e.g. a
+    /// bare `touch` with no content change: no undo step, no history
+    /// loss, [`ReloadOutcome::Unchanged`].
+    ///
+    /// Otherwise, saves the replacement as one undo step — cursor pinned
+    /// to `(0, 0)` for both `cursor_before`/`cursor_after`, since a reload
+    /// has no "where you were typing" to restore and every call site
+    /// already re-clamps whichever windows show this buffer afterward —
+    /// *unless* `'undoreload'` rules it out (the pre-reload buffer has more
+    /// lines than the cap allows, or the cap is `0`), in which case history
+    /// is reset instead ([`ReloadOutcome::ReplacedNoUndo`]).
+    fn replace_content_as_reload(&mut self, new_text: &str) -> ReloadOutcome {
+        let old_text = self.buffer.to_string();
+        if old_text == new_text {
+            return ReloadOutcome::Unchanged;
+        }
+        let save_step = reload_step_fits_undoreload(self.buffer.len_lines());
+        let cursor = Cursor::default();
+
+        let char_len = self.buffer.len_chars();
+        self.buffer.delete_range(0, char_len);
+        if !new_text.is_empty() {
+            self.buffer.insert(0, new_text);
+        }
+
+        if save_step {
+            if self.undo_tree.nodes.is_empty() {
+                self.undo_tree.ensure_root(&old_text, cursor);
             }
-            self.dirty = false;
-            self.saved_undo_seq = Some(0);
-            self.reset_undo_history();
-            self.file_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-            self.file_change_warned = false;
-            self.update_syntax();
-            Ok(())
+            self.undo_tree
+                .commit_reload(cursor, new_text.to_string(), cursor);
         } else {
-            Err(io::Error::new(io::ErrorKind::NotFound, "No file name"))
+            self.reset_undo_history();
+        }
+        self.saved_undo_seq = Some(self.undo_tree.current_seq());
+        self.dirty = false;
+        self.update_syntax();
+
+        if save_step {
+            ReloadOutcome::Replaced
+        } else {
+            ReloadOutcome::ReplacedNoUndo
         }
     }
 
@@ -1615,11 +1848,12 @@ impl BufferState {
         self.undo_tree.parent_seq()
     }
 
-    /// Discard all undo history — used by `:e!`/file-reload and by
-    /// applying an on-disk replace result that bypassed the undo tree
-    /// entirely. The new content has no relationship to any recorded state,
-    /// so keeping stale nodes would let `u`/`g-` "restore" text that no
-    /// longer corresponds to anything on disk.
+    /// Discard all undo history. [`Self::replace_content_as_reload`]'s
+    /// fallback when `'undoreload'` rules out saving the reload as a step
+    /// (the pre-reload buffer was too big, or the cap is `0`) — in that
+    /// case the new content has no relationship to any recorded state worth
+    /// keeping, so stale nodes would let `u`/`g-` "restore" text that
+    /// disagrees with what is actually on disk.
     pub fn reset_undo_history(&mut self) {
         self.undo_tree = UndoTree::new();
         self.current_undo_group = None;
