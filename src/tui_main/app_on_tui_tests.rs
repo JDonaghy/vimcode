@@ -12598,11 +12598,10 @@ mod tests {
     }
 
     // ─────────────────────────────────────────────────────────────────────────
-    // Rename-onto-existing-name refusal (#2358): `Engine::rename_file` must
-    // check the destination before calling `std::fs::rename`, and the
-    // explorer's inline rename UI must keep editing open on that specific
-    // conflict instead of closing the session as if the rename had gone
-    // through.
+    // Rename-onto-existing-name refusal: `Engine::rename_file` checks the
+    // destination before calling `std::fs::rename`, and the explorer's
+    // inline rename UI keeps editing open on that specific conflict instead
+    // of closing the session as if the rename had gone through.
     // ─────────────────────────────────────────────────────────────────────────
     mod explorer_rename_conflict_2358 {
         use super::*;
