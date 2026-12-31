@@ -695,4 +695,59 @@ mod tests {
         let _g = crate::core::paths::set_test_home(tmp.path());
         assert!(default_dir().unwrap().starts_with(tmp.path()));
     }
+
+    #[test]
+    fn path_containing_a_newline_round_trips_dedupe_and_cap() {
+        let tmp = TempDir::new("newline");
+        let root = tmp.path().join("history");
+        let file = tmp.path().join("weird\nname.txt");
+        fs::write(&file, "x").unwrap();
+        let mut c = cfg(&root);
+        c.max_entries = 2;
+
+        assert!(record(&c, &file, "one", Reason::Saved).unwrap());
+        assert!(
+            !record(&c, &file, "one", Reason::Saved).unwrap(),
+            "identical content must still be deduplicated for a newline path"
+        );
+        assert!(record(&c, &file, "two", Reason::Saved).unwrap());
+        assert!(record(&c, &file, "three", Reason::Saved).unwrap());
+        assert_eq!(
+            texts(&root, &file),
+            vec!["three", "two"],
+            "the entry cap must still apply for a newline path"
+        );
+        for e in list(&root, &file) {
+            assert_eq!(e.original_path, canonical_key(&file));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_path_round_trips_dedupe_and_cap() {
+        use std::os::unix::ffi::OsStrExt;
+        let tmp = TempDir::new("nonutf8");
+        let root = tmp.path().join("history");
+        let name = std::ffi::OsStr::from_bytes(b"bad-\xffname.txt");
+        let file = tmp.path().join(name);
+        fs::write(&file, "x").unwrap();
+        let mut c = cfg(&root);
+        c.max_entries = 2;
+
+        assert!(record(&c, &file, "one", Reason::Saved).unwrap());
+        assert!(
+            !record(&c, &file, "one", Reason::Saved).unwrap(),
+            "identical content must still be deduplicated for a non-UTF-8 path"
+        );
+        assert!(record(&c, &file, "two", Reason::Saved).unwrap());
+        assert!(record(&c, &file, "three", Reason::Saved).unwrap());
+        assert_eq!(
+            texts(&root, &file),
+            vec!["three", "two"],
+            "the entry cap must still apply for a non-UTF-8 path"
+        );
+        for e in list(&root, &file) {
+            assert_eq!(e.original_path, canonical_key(&file));
+        }
+    }
 }
