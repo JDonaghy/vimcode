@@ -1042,7 +1042,17 @@ mod tests {
         let root = tmp.path().join("history");
         let name = std::ffi::OsStr::from_bytes(b"bad-\xffname.txt");
         let file = tmp.path().join(name);
-        fs::write(&file, "x").unwrap();
+        #[cfg(target_os = "linux")]
+        const EILSEQ: i32 = 84;
+        #[cfg(not(target_os = "linux"))]
+        const EILSEQ: i32 = 92;
+        // Some filesystems (APFS on macOS) reject non-UTF-8 names with
+        // EILSEQ; such a path cannot exist there, so there is nothing to test.
+        match fs::write(&file, "x") {
+            Ok(()) => {}
+            Err(e) if e.raw_os_error() == Some(EILSEQ) => return,
+            Err(e) => panic!("creating the non-UTF-8 file failed: {e}"),
+        }
         let mut c = cfg(&root);
         c.max_entries = 2;
 
