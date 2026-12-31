@@ -16925,6 +16925,146 @@ mod explorer_inline_edit_paste_2243 {
     }
 }
 
+/// Rename-onto-existing-name refusal (#2358), the GTK twin of
+/// `app_on_tui_tests.rs`'s `explorer_rename_conflict_2358` module: same
+/// scenario shape, same engine fixture pattern, driven over `GtkDriver`
+/// instead of `TuiDriver`.
+#[cfg(test)]
+mod explorer_rename_conflict_2358 {
+    use super::conformance_harness;
+    use crate::core::Engine;
+    use quadraui::testing::ConformanceDriver;
+
+    fn plain_engine() -> Engine {
+        let mut engine = Engine::new_for_test();
+        engine.settings.use_nerd_fonts = Some(false);
+        engine
+    }
+
+    /// One scratch directory containing two files with distinct content,
+    /// the Explorer sidebar open and showing them both.
+    fn engine_with_two_files(
+        tag: &str,
+        name_a: &str,
+        content_a: &[u8],
+        name_b: &str,
+        content_b: &[u8],
+    ) -> (Engine, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "vimcode_test_2358_gtk_{tag}_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(name_a), content_a).unwrap();
+        std::fs::write(dir.join(name_b), content_b).unwrap();
+
+        let mut engine = plain_engine();
+        engine.cwd = dir.clone();
+        engine.explorer_expanded.insert(dir.clone());
+        engine.explorer_rebuild_rows();
+        engine.session.explorer_visible = true;
+        engine.app_shell.show_panel(&quadraui::WidgetId::new(
+            crate::core::engine::sidebar::PANEL_EXPLORER,
+        ));
+        (engine, dir)
+    }
+
+    /// Renaming `aa2358gtk` onto the already-existing `bb2358gtk` must
+    /// leave `bb2358gtk`'s content untouched, refuse the rename, and keep
+    /// the inline rename box open with the typed text rather than
+    /// silently closing the edit session — the same regression
+    /// `rename_onto_existing_name_is_refused_and_box_stays_open_via_shell_app`
+    /// pins on TUI.
+    #[test]
+    fn rename_onto_existing_name_is_refused_and_box_stays_open_via_gtk_driver() {
+        let (engine, dir) = engine_with_two_files(
+            "refuse",
+            "aa2358gtk",
+            b"content-aa",
+            "bb2358gtk",
+            b"content-bb",
+        );
+        let mut h = conformance_harness(engine, 1200, 800);
+
+        h.driver.click_text("aa2358gtk");
+        h.driver.type_text("r");
+        assert!(
+            h.engine.borrow().explorer_tree.borrow().is_editing(),
+            "'r' must start the tree's inline rename; painted: {:?}",
+            h.driver.painted_texts()
+        );
+        h.driver.type_text("bb2358gtk");
+        h.driver.press_named(quadraui::NamedKey::Enter);
+
+        assert!(
+            h.engine.borrow().explorer_tree.borrow().is_editing(),
+            "a rename onto an existing name must keep the rename box open \
+             instead of closing the edit session; painted: {:?}",
+            h.driver.painted_texts()
+        );
+        assert!(
+            h.engine.borrow().message.contains("already exists"),
+            "the message must name the conflict; got {:?}",
+            h.engine.borrow().message
+        );
+
+        let bb_contents = std::fs::read(dir.join("bb2358gtk")).unwrap();
+        assert_eq!(
+            bb_contents, b"content-bb",
+            "the existing destination file must not be replaced"
+        );
+        assert!(
+            dir.join("aa2358gtk").exists(),
+            "the source file must still exist after a refused rename"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A case-only rename (`foo2358gtk` -> `Foo2358gtk`) is not a conflict
+    /// with itself: on a case-insensitive filesystem the destination
+    /// "exists" only because it is the very file being renamed, so it must
+    /// still succeed rather than being refused as if some other file were
+    /// in the way.
+    #[test]
+    fn rename_case_only_still_succeeds_via_gtk_driver() {
+        let (engine, dir) = engine_with_two_files(
+            "caseonly",
+            "foo2358gtk",
+            b"content-foo",
+            "other2358gtk",
+            b"content-other",
+        );
+        let mut h = conformance_harness(engine, 1200, 800);
+
+        h.driver.click_text("foo2358gtk");
+        h.driver.type_text("r");
+        h.driver.type_text("Foo2358gtk");
+        h.driver.press_named(quadraui::NamedKey::Enter);
+
+        assert!(
+            !h.engine.borrow().explorer_tree.borrow().is_editing(),
+            "a case-only rename must succeed and close the rename box; \
+             painted: {:?}",
+            h.driver.painted_texts()
+        );
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(
+            entries.iter().any(|n| n.eq_ignore_ascii_case("Foo2358gtk")),
+            "the file must still exist under its (possibly re-cased) name; \
+             dir contains {entries:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 #[cfg(test)]
 mod scrollbar_paint {
     //! Acceptance: a vertical scrollbar affordance is painted along the right
