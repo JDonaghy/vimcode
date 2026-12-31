@@ -589,6 +589,12 @@ pub static PALETTE_COMMANDS: &[PaletteCommand] = &[
         action: "saveas",
     },
     PaletteCommand {
+        label: "File: Local History…",
+        shortcut: "",
+        vscode_shortcut: "",
+        action: "LocalHistory",
+    },
+    PaletteCommand {
         label: "File: Close Tab",
         shortcut: "",
         vscode_shortcut: "Ctrl+W",
@@ -1205,6 +1211,9 @@ pub enum PickerSource {
     /// (ACP has no `session/list` method — this is vimcode's own record of
     /// sessions it has itself created).
     AcpSessions,
+    /// `:LocalHistory`: stored versions of one file, newest first, from
+    /// `crate::core::local_history`.
+    LocalHistory,
     Custom(String),
 }
 
@@ -1273,6 +1282,8 @@ pub enum PickerAction {
     /// Resume a past ACP session by id via `session/load` (`:AiSessions`
     /// picker).
     ResumeAcpSession(String),
+    /// Restore a local-history version: (file it belongs to, entry file).
+    RestoreLocalHistory(PathBuf, PathBuf),
     Custom(String),
 }
 
@@ -5227,6 +5238,9 @@ impl Engine {
                 .ok()
                 .and_then(|m| m.modified().ok())
         };
+        if let Some(dir) = crate::core::local_history::default_dir() {
+            crate::core::local_history::spawn_cleanup(dir);
+        }
         Self::new_from_state(settings, session, history, git_branch, settings_mtime)
     }
 

@@ -655,10 +655,11 @@ impl Engine {
     /// caller typically logs its own message).
     fn reload_buffer_from_disk(&mut self, bid: crate::core::engine::BufferId) {
         let undoreload = self.settings.undoreload;
+        let local_history = self.local_history_config();
         let Some(state) = self.buffer_manager.get_mut(bid) else {
             return;
         };
-        if state.reload_from_disk(undoreload).is_err() {
+        if state.reload_from_disk(undoreload, &local_history).is_err() {
             return;
         }
         self.refresh_git_diff(bid);

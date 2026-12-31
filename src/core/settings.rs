@@ -1013,6 +1013,23 @@ pub struct Settings {
     #[serde(default)]
     pub undodir: String,
 
+    /// Keep timestamped copies of a file's contents after each save and
+    /// before its buffer is replaced from disk, browsable with
+    /// `:LocalHistory` (see `core::local_history`). Default on, matching
+    /// VS Code's Local History.
+    #[serde(default = "default_true")]
+    pub localhistory: bool,
+
+    /// Local-history entries kept per file; the oldest is dropped first.
+    /// Default `50`, matching VS Code.
+    #[serde(default = "default_localhistorymaxentries")]
+    pub localhistorymaxentries: usize,
+
+    /// Largest file, in KB, local history copies; larger ones are skipped.
+    /// Default `256`, matching VS Code.
+    #[serde(default = "default_localhistorymaxfilesize")]
+    pub localhistorymaxfilesize: usize,
+
     /// Show breadcrumbs bar (file path + symbol hierarchy) below the tab bar.
     #[serde(default = "default_breadcrumbs")]
     pub breadcrumbs: bool,
@@ -1370,6 +1387,14 @@ fn default_undolevels() -> usize {
 
 fn default_undoreload() -> i32 {
     10_000
+}
+
+fn default_localhistorymaxentries() -> usize {
+    50
+}
+
+fn default_localhistorymaxfilesize() -> usize {
+    256
 }
 
 fn default_explorer_visible() -> bool {
@@ -1993,6 +2018,9 @@ impl Default for Settings {
             undoreload: default_undoreload(),
             undofile: false,
             undodir: String::new(),
+            localhistory: true,
+            localhistorymaxentries: default_localhistorymaxentries(),
+            localhistorymaxfilesize: default_localhistorymaxfilesize(),
             breadcrumbs: default_breadcrumbs(),
             hide_single_tab: false,
             autohide_panels: false,
@@ -3027,6 +3055,7 @@ impl Settings {
             "explorersortcaseinsensitive" | "esci" => self.explorer_sort_case_insensitive = enable,
             "explorerautoreveal" | "ear" => self.explorer_auto_reveal = enable,
             "swapfile" => self.swap_file = enable,
+            "localhistory" | "lh" => self.localhistory = enable,
             "undofile" | "udf" => {
                 self.undofile = enable;
                 crate::core::undofile::set_enabled(enable);
@@ -3217,6 +3246,18 @@ impl Settings {
                     .parse()
                     .map_err(|_| format!("Invalid value for {name}: '{value}'"))?;
                 self.undoreload = n;
+            }
+            "localhistorymaxentries" | "lhme" => {
+                let n: usize = value
+                    .parse()
+                    .map_err(|_| format!("Invalid value for {name}: '{value}'"))?;
+                self.localhistorymaxentries = n;
+            }
+            "localhistorymaxfilesize" | "lhmfs" => {
+                let n: usize = value
+                    .parse()
+                    .map_err(|_| format!("Invalid value for {name}: '{value}'"))?;
+                self.localhistorymaxfilesize = n;
             }
             "undodir" | "udir" => {
                 self.undodir = value.to_string();
@@ -3418,6 +3459,8 @@ impl Settings {
             "syntax_max_lines" | "syntaxmaxlines" => Some(self.syntax_max_lines as i64),
             "undolevels" | "ul" => Some(self.undolevels as i64),
             "undoreload" | "ur" => Some(self.undoreload as i64),
+            "localhistorymaxentries" | "lhme" => Some(self.localhistorymaxentries as i64),
+            "localhistorymaxfilesize" | "lhmfs" => Some(self.localhistorymaxfilesize as i64),
             "softtabstop" | "sts" => Some(self.softtabstop as i64),
             "foldlevel" | "fdl" => Some(self.foldlevel as i64),
             "foldnestmax" | "fdn" => Some(self.foldnestmax as i64),
@@ -3723,6 +3766,19 @@ impl Settings {
             }
             "undolevels" | "ul" => Ok(format!("undolevels={}", self.undolevels)),
             "undoreload" | "ur" => Ok(format!("undoreload={}", self.undoreload)),
+            "localhistory" | "lh" => Ok(if self.localhistory {
+                "localhistory".to_string()
+            } else {
+                "nolocalhistory".to_string()
+            }),
+            "localhistorymaxentries" | "lhme" => Ok(format!(
+                "localhistorymaxentries={}",
+                self.localhistorymaxentries
+            )),
+            "localhistorymaxfilesize" | "lhmfs" => Ok(format!(
+                "localhistorymaxfilesize={}",
+                self.localhistorymaxfilesize
+            )),
             "undofile" | "udf" => Ok(if self.undofile {
                 "undofile".to_string()
             } else {
@@ -4061,6 +4117,9 @@ impl Settings {
             "updatetime" | "ut" => self.updatetime.to_string(),
             "undolevels" | "ul" => self.undolevels.to_string(),
             "undoreload" | "ur" => self.undoreload.to_string(),
+            "localhistory" | "lh" => self.localhistory.to_string(),
+            "localhistorymaxentries" | "lhme" => self.localhistorymaxentries.to_string(),
+            "localhistorymaxfilesize" | "lhmfs" => self.localhistorymaxfilesize.to_string(),
             "undofile" | "udf" => self.undofile.to_string(),
             "undodir" | "udir" => self.undodir.clone(),
             "breadcrumbs" => self.breadcrumbs.to_string(),
@@ -4265,6 +4324,17 @@ impl Settings {
                 self.undoreload = value
                     .parse()
                     .map_err(|_| format!("Invalid undoreload: {value}"))?;
+            }
+            "localhistory" | "lh" => self.localhistory = value == "true",
+            "localhistorymaxentries" | "lhme" => {
+                self.localhistorymaxentries = value
+                    .parse()
+                    .map_err(|_| format!("Invalid localhistorymaxentries: {value}"))?;
+            }
+            "localhistorymaxfilesize" | "lhmfs" => {
+                self.localhistorymaxfilesize = value
+                    .parse()
+                    .map_err(|_| format!("Invalid localhistorymaxfilesize: {value}"))?;
             }
             "undofile" | "udf" => {
                 self.undofile = value == "true";
@@ -4641,6 +4711,30 @@ pub static SETTING_DEFS: &[SettingDef] = &[
         category: "Editor",
         setting_type: SettingType::Integer {
             min: -1,
+            max: 1_000_000,
+        },
+    },
+    SettingDef {
+        key: "localhistory",
+        label: "Local History",
+        description: "Keep timestamped copies of a file after each save and before it is reloaded from disk; browse them with :LocalHistory",
+        category: "Editor",
+        setting_type: SettingType::Bool,
+    },
+    SettingDef {
+        key: "localhistorymaxentries",
+        label: "Local History Max Entries",
+        description: "Local history copies kept per file; the oldest is dropped first",
+        category: "Editor",
+        setting_type: SettingType::Integer { min: 0, max: 10_000 },
+    },
+    SettingDef {
+        key: "localhistorymaxfilesize",
+        label: "Local History Max File Size (KB)",
+        description: "Files larger than this many KB are not copied to local history",
+        category: "Editor",
+        setting_type: SettingType::Integer {
+            min: 0,
             max: 1_000_000,
         },
     },

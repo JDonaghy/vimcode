@@ -1,4 +1,5 @@
 use super::*;
+use crate::core::local_history::{self, LocalHistoryConfig};
 
 /// `(mark char, absolute character offset)` pairs — see
 /// `Engine::snapshot_marks_as_offsets` / `restore_marks_from_offsets`.
@@ -657,6 +658,69 @@ impl Engine {
             .save_line_for_undo(current_line);
     }
 
+    /// The local-history settings for one save or reload, as
+    /// [`BufferState::save`] / [`BufferState::reload_from_disk`] take them.
+    pub(crate) fn local_history_config(&self) -> LocalHistoryConfig {
+        LocalHistoryConfig {
+            enabled: self.settings.localhistory,
+            max_entries: self.settings.localhistorymaxentries,
+            max_file_size: (self.settings.localhistorymaxfilesize as u64).saturating_mul(1024),
+            dir: local_history::default_dir(),
+        }
+    }
+
+    /// Replace the text of the buffer showing `target` with the local-history
+    /// entry stored in `entry_file`, as one undoable, unsaved change — the
+    /// `:LocalHistory` picker's confirm action. Opens `target` first when it
+    /// isn't the active buffer; a file that no longer exists on disk opens
+    /// as an empty new-file buffer, so the restored text can be saved back
+    /// to its old path. Nothing is written to disk.
+    pub(crate) fn restore_local_history(&mut self, target: &Path, entry_file: &Path) {
+        let Some(text) = local_history::read_content(entry_file) else {
+            self.message = "Local history entry could not be read".to_string();
+            return;
+        };
+        let key = local_history::canonical_key(target);
+        let active_matches = self
+            .active_buffer_state()
+            .file_path
+            .as_deref()
+            .is_some_and(|p| local_history::canonical_key(p) == key);
+        if !active_matches {
+            self.open_file_in_tab(target);
+            let opened = self
+                .active_buffer_state()
+                .file_path
+                .as_deref()
+                .is_some_and(|p| local_history::canonical_key(p) == key);
+            if !opened {
+                return;
+            }
+        }
+        self.escape_to_normal();
+        let buf_id = self.active_buffer_id();
+        if self.buffer().to_string() == text {
+            self.message = "Buffer already matches that version".to_string();
+            return;
+        }
+        self.start_undo_group_at(Cursor::default());
+        let len = self.buffer().len_chars();
+        if len > 0 {
+            self.delete_with_undo(0, len);
+        }
+        if !text.is_empty() {
+            self.insert_with_undo(0, &text);
+        }
+        self.view_mut().cursor = Cursor::default();
+        self.finish_undo_group();
+        let state = self.active_buffer_state_mut();
+        state.dirty = true;
+        state.update_syntax();
+        self.lsp_dirty_buffers.insert(buf_id, true);
+        self.clamp_views_to_buffer(buf_id);
+        self.message = "Restored from local history (u to undo, :w to keep)".to_string();
+    }
+
     /// Save the active buffer to its file.
     pub fn save(&mut self) -> Result<(), String> {
         // Keymaps scratch buffer: save content back to settings instead of disk
@@ -701,8 +765,9 @@ impl Engine {
             // for back-compat: shipped extensions rely on "the file is
             // already on disk" at that point).
             self.plugin_event("BufWritePre", &path_str);
+            let local_history = self.local_history_config();
             let state = self.active_buffer_state_mut();
-            match state.save() {
+            match state.save(&local_history) {
                 Ok(line_count) => {
                     let rel = self.copy_relative_path(path);
                     self.message = format!("\"{}\" {}L written", rel, line_count);
@@ -780,12 +845,13 @@ impl Engine {
             .get(buffer_id)
             .and_then(|s| s.file_path.clone())
             .ok_or_else(|| "no file name".to_string())?;
+        let local_history = self.local_history_config();
         let state = self
             .buffer_manager
             .get_mut(buffer_id)
             .ok_or_else(|| "buffer no longer exists".to_string())?;
         state
-            .save()
+            .save(&local_history)
             .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
         self.refresh_git_diff(buffer_id);
         self.lsp_did_save(buffer_id);
@@ -887,9 +953,10 @@ impl Engine {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 let undoreload = self.settings.undoreload;
+                let local_history = self.local_history_config();
                 if let Some(state) = self.buffer_manager.get_mut(buf_id) {
                     use crate::core::buffer_manager::ReloadOutcome;
-                    match state.reload_from_disk(undoreload) {
+                    match state.reload_from_disk(undoreload, &local_history) {
                         // Disk content was byte-identical to the buffer
                         // (e.g. a bare `touch`) — only `file_mtime` moved.
                         // No undo step was saved, so no message either.
@@ -2089,8 +2156,9 @@ impl Engine {
                 // like any other reload, so `u` can bring the hunk back
                 // rather than swapping `buffer.content` directly.
                 let undoreload = self.settings.undoreload;
+                let local_history = self.local_history_config();
                 if let Some(state) = self.buffer_manager.get_mut(bid) {
-                    let _ = state.reload_from_disk(undoreload);
+                    let _ = state.reload_from_disk(undoreload, &local_history);
                 }
                 self.refresh_git_diff(bid);
                 self.compute_diff();

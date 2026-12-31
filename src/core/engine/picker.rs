@@ -1,4 +1,5 @@
 use super::*;
+use crate::core::local_history;
 
 // ─── Unified Picker ───────────────────────────────────────────────────────────
 
@@ -956,6 +957,86 @@ impl Engine {
                 }
             })
             .collect();
+    }
+
+    /// `:LocalHistory [path]`: open a picker of the stored versions of
+    /// `path` (relative to the working directory, `~` expanded), or of the
+    /// active buffer's file without an argument — newest first, each row
+    /// showing when and why it was recorded. The file need not be open, or
+    /// even still exist on disk. With no stored versions, shows a message
+    /// instead of an empty picker.
+    pub(crate) fn open_local_history_picker(&mut self, path_arg: Option<&str>) {
+        let target = match path_arg.map(str::trim).filter(|a| !a.is_empty()) {
+            Some(arg) => {
+                let p = crate::core::paths::expand_tilde(arg);
+                if p.is_absolute() {
+                    p
+                } else {
+                    self.cwd.join(p)
+                }
+            }
+            None => match self.active_buffer_state().file_path.clone() {
+                Some(p) => p,
+                None => {
+                    self.message = "No file name".to_string();
+                    return;
+                }
+            },
+        };
+        let target = local_history::canonical_key(&target);
+        let entries = self
+            .local_history_config()
+            .dir
+            .map(|dir| local_history::list(&dir, &target))
+            .unwrap_or_default();
+        let name = target
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| target.display().to_string());
+        if entries.is_empty() {
+            self.message = format!("No local history for {name}");
+            return;
+        }
+        self.open_picker(PickerSource::LocalHistory);
+        self.picker_title = format!("Local History: {name}");
+        self.picker_all_items = entries
+            .into_iter()
+            .map(|entry| {
+                let when =
+                    crate::core::git::epoch_to_relative((entry.timestamp_ms / 1000) as i64);
+                let display = format!("{} · {}", entry.reason.label(), when);
+                PickerItem {
+                    filter_text: display.clone(),
+                    display,
+                    detail: Some(local_history::format_utc(entry.timestamp_ms)),
+                    action: PickerAction::RestoreLocalHistory(target.clone(), entry.file),
+                    icon: None,
+                    score: 0,
+                    match_positions: Vec::new(),
+                    depth: 0,
+                    expandable: false,
+                    expanded: false,
+                }
+            })
+            .collect();
+        self.picker_filter();
+        self.picker_load_preview();
+    }
+
+    /// The text a local-history version is compared against in the
+    /// `:LocalHistory` preview: the open buffer's text when `target` is
+    /// open, else the file's on-disk text, else `None` (deleted file).
+    fn local_history_current_text(&self, target: &Path) -> Option<String> {
+        let key = local_history::canonical_key(target);
+        self.buffer_manager
+            .iter()
+            .find(|(_, s)| {
+                s.file_path
+                    .as_deref()
+                    .is_some_and(|p| local_history::canonical_key(p) == key)
+            })
+            .map(|(_, s)| s.buffer.to_string())
+            .or_else(|| std::fs::read_to_string(target).ok())
     }
 
     /// Filter picker_all_items by the current query and populate picker_items.
@@ -2065,6 +2146,27 @@ impl Engine {
                     self.load_plugin_picker_item_preview(picker_id, item_id);
                 }
             }
+            PickerAction::RestoreLocalHistory(target, entry_file) => {
+                let Some(version) = local_history::read_content(entry_file) else {
+                    return;
+                };
+                let current = self.local_history_current_text(target);
+                // Diff from the current text to the stored version: what
+                // restoring it would change.
+                let mut diff =
+                    crate::core::review::unified_diff_preview_lines(current.as_deref(), &version);
+                if diff.is_empty() {
+                    diff.push("(identical to the current text)".to_string());
+                }
+                let lines: Vec<(usize, String, bool)> = diff
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, text)| (i + 1, text, false))
+                    .collect();
+                let highlights = vec![Vec::new(); lines.len()];
+                self.picker_preview = Some(PickerPreview { lines, highlights });
+                self.picker_preview_scroll = 0;
+            }
             _ => {}
         }
     }
@@ -2343,6 +2445,10 @@ impl Engine {
                 // mid-handshake, or already live) uniformly.
                 self.focus_sidebar_panel(crate::core::engine::sidebar::PANEL_AI);
                 self.acp_resume_session(session_id);
+                EngineAction::None
+            }
+            PickerAction::RestoreLocalHistory(target, entry_file) => {
+                self.restore_local_history(&target, &entry_file);
                 EngineAction::None
             }
             PickerAction::JumpToMark(_mark) => {

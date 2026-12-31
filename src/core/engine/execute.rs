@@ -1754,6 +1754,17 @@ impl Engine {
         // the active agent + workspace, or resume one via `session/load`.
         // See `Engine::acp_open_sessions_picker`'s doc for the
         // "agent doesn't support resume" refusal.
+        // :LocalHistory [path] — browse and restore stored versions of a
+        // file (see `Engine::open_local_history_picker`).
+        if cmd == "LocalHistory" {
+            self.open_local_history_picker(None);
+            return EngineAction::None;
+        }
+        if let Some(arg) = cmd.strip_prefix("LocalHistory ") {
+            self.open_local_history_picker(Some(arg));
+            return EngineAction::None;
+        }
+
         if cmd == "AiSessions" {
             self.acp_open_sessions_picker();
             return EngineAction::None;
@@ -1814,8 +1825,9 @@ impl Engine {
         if cmd == "edit!" {
             let buf_id = self.active_buffer_id();
             let undoreload = self.settings.undoreload;
+            let local_history = self.local_history_config();
             let state = self.buffer_manager.get_mut(buf_id).unwrap();
-            match state.reload_from_disk(undoreload) {
+            match state.reload_from_disk(undoreload, &local_history) {
                 Ok(outcome) => {
                     let name = state.display_name();
                     self.clamp_views_to_buffer(buf_id);
