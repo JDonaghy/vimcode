@@ -360,13 +360,42 @@ pub fn cleanup_older_than(root: &Path, max_age: Duration, now: SystemTime) -> us
 }
 
 /// Run [`cleanup_older_than`] with [`MAX_AGE`] on a background thread, so
-/// startup never waits on it.
+/// startup never waits on it. Runs at most once per process.
 pub fn spawn_cleanup(root: PathBuf) {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    let mut first = false;
+    STARTED.call_once(|| first = true);
+    if !first {
+        return;
+    }
     let _ = std::thread::Builder::new()
         .name("local-history-cleanup".to_string())
         .spawn(move || {
             cleanup_older_than(&root, MAX_AGE, SystemTime::now());
         });
+}
+
+/// Format a millisecond Unix timestamp as `YYYY-MM-DD HH:MM:SS UTC`.
+pub fn format_utc(timestamp_ms: u64) -> String {
+    let secs = timestamp_ms / 1000;
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    // Civil-from-days (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
 }
 
 fn create_private_dir(dir: &Path) -> io::Result<()> {
@@ -635,6 +664,12 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(dir_mode & 0o777, 0o700);
+    }
+
+    #[test]
+    fn format_utc_renders_calendar_time() {
+        assert_eq!(format_utc(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(format_utc(1_709_210_096_000), "2024-02-29 12:34:56 UTC");
     }
 
     #[test]

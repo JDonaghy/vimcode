@@ -519,9 +519,10 @@ impl Engine {
             })
             .collect();
         let mut saved = 0;
+        let local_history = self.local_history_config();
         for id in dirty_ids {
             if let Some(state) = self.buffer_manager.get_mut(id) {
-                if state.save().is_ok() {
+                if state.save(&local_history).is_ok() {
                     saved += 1;
                 }
             }

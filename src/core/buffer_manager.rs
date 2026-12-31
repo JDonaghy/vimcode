@@ -6,6 +6,7 @@ use std::time::SystemTime;
 
 use super::buffer::{read_file_to_string, Buffer, BufferId};
 use super::cursor::Cursor;
+use super::local_history::{self, LocalHistoryConfig};
 use super::syntax::{Syntax, SyntaxReparseOutcome};
 
 /// Binds a scratch buffer to a provider document: the id (if the
@@ -1472,15 +1473,18 @@ impl BufferState {
         }
     }
 
-    /// Save the buffer to its associated file path.
-    pub fn save(&mut self) -> Result<usize, io::Error> {
-        if let Some(ref path) = self.file_path {
-            self.buffer.save_to_file(path)?;
+    /// Save the buffer to its associated file path, then record the saved
+    /// text in local history (`history`; see [`crate::core::local_history`]).
+    /// A local-history failure never fails the save.
+    pub fn save(&mut self, history: &LocalHistoryConfig) -> Result<usize, io::Error> {
+        if let Some(path) = self.file_path.clone() {
+            self.buffer.save_to_file(&path)?;
             self.dirty = false;
             self.saved_undo_seq = Some(self.undo_tree.current_seq());
-            self.file_mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+            self.file_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
             self.file_change_warned = false;
             self.write_undofile_if_enabled();
+            self.record_local_history(history, local_history::Reason::Saved, None);
             Ok(self.buffer.len_lines())
         } else {
             Err(io::Error::new(io::ErrorKind::NotFound, "No file name"))
@@ -1510,11 +1514,20 @@ impl BufferState {
     /// See [`Self::replace_content_as_reload`] for the undo-tree mechanics,
     /// including the `'undoreload'` size cap and the "at most 10
     /// consecutive reload steps" bound.
-    pub fn reload_from_disk(&mut self, undoreload: i32) -> Result<ReloadOutcome, io::Error> {
+    ///
+    /// When the on-disk text differs from the buffer, the outgoing buffer
+    /// text is first recorded in local history (`history`), so it stays
+    /// reachable via `:LocalHistory` even after the undo tree is gone.
+    pub fn reload_from_disk(
+        &mut self,
+        undoreload: i32,
+        history: &LocalHistoryConfig,
+    ) -> Result<ReloadOutcome, io::Error> {
         let Some(path) = self.file_path.clone() else {
             return Err(io::Error::new(io::ErrorKind::NotFound, "No file name"));
         };
         let text = read_file_to_string(&path)?;
+        self.record_local_history(history, local_history::Reason::BeforeReload, Some(&text));
         let outcome = self.replace_content_as_reload(&text, undoreload);
         self.line_ending = LineEnding::detect(&text);
         self.file_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
@@ -1583,6 +1596,34 @@ impl BufferState {
         } else {
             ReloadOutcome::ReplacedNoUndo
         }
+    }
+
+    /// Record the buffer's current text as a local-history entry for its
+    /// file. With `unless_equal`, nothing is recorded when the buffer text
+    /// already equals it (a reload that would not change anything). Only
+    /// buffers with a real file path are recorded; the size limit is
+    /// checked before the text is copied out of the rope. Errors are
+    /// ignored — local history is best-effort.
+    fn record_local_history(
+        &self,
+        history: &LocalHistoryConfig,
+        reason: local_history::Reason,
+        unless_equal: Option<&str>,
+    ) {
+        if !history.enabled || history.dir.is_none() {
+            return;
+        }
+        if self.buffer.content.len_bytes() as u64 > history.max_file_size {
+            return;
+        }
+        let Some(path) = self.canonical_path.as_deref().or(self.file_path.as_deref()) else {
+            return;
+        };
+        let text = self.buffer.to_string();
+        if unless_equal == Some(text.as_str()) {
+            return;
+        }
+        let _ = local_history::record(history, path, &text, reason);
     }
 
     /// Get the display name for this buffer (filename or "[No Name]").
@@ -2604,7 +2645,9 @@ mod tests {
         }
         std::fs::write(&path, &bytes).unwrap();
 
-        state.reload_from_disk(10_000).unwrap();
+        state
+            .reload_from_disk(10_000, &LocalHistoryConfig::disabled())
+            .unwrap();
         assert_eq!(state.buffer.to_string(), "new content");
 
         let _ = std::fs::remove_file(&path);

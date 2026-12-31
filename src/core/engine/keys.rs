@@ -9902,6 +9902,8 @@ impl Engine {
             "ExtDisable",
             "ExtRemove",
             "ExtRefresh",
+            // Local history
+            "LocalHistory",
             // Notifications
             "Notifications",
             "NotifyFocus",
