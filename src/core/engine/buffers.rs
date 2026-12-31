@@ -2150,6 +2150,14 @@ impl Engine {
             Some(d) => d.to_path_buf(),
             None => return,
         };
+        // Best-effort: copy the on-disk text about to be thrown away into
+        // local history before reverting, same as a Source Control
+        // discard (`Engine::sc_discard_file`). A capture failure never
+        // blocks the revert here — there is no confirmation dialog on
+        // this path to redirect to.
+        if self.local_history_active() {
+            let _ = self.capture_before_discard(std::slice::from_ref(&path));
+        }
         match git::revert_hunk(&dir, &peek.file_header, &peek.hunk) {
             Ok(()) => {
                 // Reload buffer contents from disk, through the undo tree

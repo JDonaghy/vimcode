@@ -11590,6 +11590,204 @@ fn test_sc_discard_all_leaves_unrelated_modified_buffer_untouched() {
     );
 }
 
+// =======================================================================
+// Tests: Source Control discard saves a copy to local history first
+// =======================================================================
+
+#[test]
+#[cfg(not(target_os = "windows"))]
+fn test_sc_discard_all_captures_on_disk_text_even_for_closed_files() {
+    let (dir, hello) = setup_git_diff_split_repo("discard_all_lh");
+    let _home = crate::core::paths::set_test_home(&dir.join("home"));
+
+    // A second tracked file, modified on disk but never opened in a
+    // buffer.
+    let second = dir.join("second.rs");
+    std::fs::write(&second, "fn second() {}\n").unwrap();
+    std::process::Command::new("git")
+        .args(["add", "second.rs"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    std::process::Command::new("git")
+        .args(["commit", "-m", "add second"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    std::fs::write(&second, "fn second() { /* edited */ }\n").unwrap();
+    let hello_before = std::fs::read_to_string(&hello).unwrap();
+    let second_before = std::fs::read_to_string(&second).unwrap();
+
+    let mut engine = Engine::new();
+    engine.cwd = dir.clone();
+    engine.sc_refresh();
+
+    engine.sc_confirm_discard_all();
+    assert!(engine.dialog.is_some());
+    assert_eq!(
+        engine.dialog.as_ref().unwrap().body[1],
+        "A copy will be kept in local history."
+    );
+    engine.dialog_click_button(1); // "Discard All"
+
+    assert_eq!(
+        std::fs::read_to_string(&hello).unwrap(),
+        "fn main() {\n    println!(\"hello\");\n}\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&second).unwrap(),
+        "fn second() {}\n"
+    );
+    assert!(
+        engine.message.contains("Discarded 2 files") && engine.message.contains(":LocalHistory"),
+        "got: {}",
+        engine.message
+    );
+
+    let cfg_dir = crate::core::local_history::default_dir().unwrap();
+    let hello_entries = crate::core::local_history::list(&cfg_dir, &hello);
+    assert_eq!(
+        crate::core::local_history::read_content(&hello_entries[0].file).as_deref(),
+        Some(hello_before.as_str())
+    );
+    let second_entries = crate::core::local_history::list(&cfg_dir, &second);
+    assert_eq!(
+        crate::core::local_history::read_content(&second_entries[0].file).as_deref(),
+        Some(second_before.as_str()),
+        "the never-opened file's on-disk text must be captured too"
+    );
+}
+
+#[test]
+#[cfg(not(target_os = "windows"))]
+fn test_sc_discard_oversized_file_shows_second_confirm_and_cancel_leaves_disk_untouched() {
+    let (dir, hello) = setup_git_diff_split_repo("discard_oversize");
+    let _home = crate::core::paths::set_test_home(&dir.join("home"));
+
+    let mut engine = Engine::new();
+    engine.cwd = dir.clone();
+    engine.settings.localhistorymaxfilesize = 0; // any non-empty file "fails" capture
+    let modified_text = std::fs::read_to_string(&hello).unwrap();
+
+    engine.sc_discard_file("hello.rs");
+    assert_eq!(
+        std::fs::read_to_string(&hello).unwrap(),
+        modified_text,
+        "a capture failure must block the discard, not just warn after the fact"
+    );
+    let dialog = engine
+        .dialog
+        .as_ref()
+        .expect("second confirmation expected");
+    assert_eq!(dialog.tag, "confirm_sc_discard_uncapturable");
+    assert!(dialog.body[0].contains("hello.rs"), "{:?}", dialog.body);
+    assert!(dialog.body[1]
+        .to_lowercase()
+        .contains("cannot be recovered"));
+
+    // Cancel: nothing changes on disk, nothing left pending.
+    engine.dialog_cancel();
+    assert_eq!(std::fs::read_to_string(&hello).unwrap(), modified_text);
+    assert!(engine.pending_sc_discard_force.is_none());
+
+    // Retry and this time confirm "Discard Anyway".
+    engine.sc_discard_file("hello.rs");
+    engine.dialog_click_button(1); // "Discard Anyway"
+    assert_eq!(
+        std::fs::read_to_string(&hello).unwrap(),
+        "fn main() {\n    println!(\"hello\");\n}\n",
+        "confirming the second dialog must actually discard"
+    );
+}
+
+#[test]
+#[cfg(not(target_os = "windows"))]
+fn test_sc_discard_with_local_history_off_skips_second_confirm() {
+    let (dir, hello) = setup_git_diff_split_repo("discard_lh_off");
+    let _home = crate::core::paths::set_test_home(&dir.join("home"));
+
+    let mut engine = Engine::new();
+    engine.cwd = dir.clone();
+    engine.settings.localhistory = false;
+    engine.settings.localhistorymaxfilesize = 0; // would fail capture if history were on
+
+    engine.sc_discard_file("hello.rs");
+    assert!(
+        engine.dialog.is_none(),
+        "local history off must never show the second confirmation"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&hello).unwrap(),
+        "fn main() {\n    println!(\"hello\");\n}\n"
+    );
+    assert!(
+        !engine.message.contains(":LocalHistory"),
+        "no restore hint when nothing was captured, got: {}",
+        engine.message
+    );
+}
+
+#[test]
+#[cfg(not(target_os = "windows"))]
+fn test_sc_discard_file_capture_resolves_against_repo_root_not_cwd() {
+    let (dir, hello) = setup_git_diff_split_repo("discard_subdir");
+    let _home = crate::core::paths::set_test_home(&dir.join("home"));
+    let sub = dir.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let modified_text = std::fs::read_to_string(&hello).unwrap();
+
+    let mut engine = Engine::new();
+    engine.cwd = sub; // below the repo root
+
+    engine.sc_discard_file("hello.rs");
+    assert_eq!(
+        std::fs::read_to_string(&hello).unwrap(),
+        "fn main() {\n    println!(\"hello\");\n}\n",
+        "discard itself must still work from a subdirectory"
+    );
+
+    let cfg_dir = crate::core::local_history::default_dir().unwrap();
+    let entries = crate::core::local_history::list(&cfg_dir, &hello);
+    assert_eq!(
+        crate::core::local_history::read_content(&entries[0].file).as_deref(),
+        Some(modified_text.as_str()),
+        "capture must read the repo-root-relative file, not cwd-relative"
+    );
+}
+
+#[test]
+fn test_sc_discard_all_reports_restore_error_instead_of_silently_ignoring() {
+    let dir = test_temp_path("vimcode_sc_discard_all_error");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::process::Command::new("git")
+        .args(["init"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+
+    let mut engine = Engine::new();
+    engine.cwd = dir.clone();
+    engine.settings.localhistory = false;
+    // A path git doesn't know about: `git restore` fails outright instead
+    // of silently doing nothing.
+    engine.sc_file_statuses = vec![git::FileStatus {
+        path: "does-not-exist.rs".to_string(),
+        staged: None,
+        unstaged: Some(git::StatusKind::Modified),
+        unmerged: None,
+    }];
+
+    engine.sc_discard_all_unstaged();
+    assert!(
+        engine.message.starts_with("discard all:") && engine.message.len() > "discard all:".len(),
+        "a failed `git restore` must be reported, not ignored; got: {:?}",
+        engine.message
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 #[cfg(not(target_os = "windows"))]
 fn test_diff_peek_revert_reload_is_undoable() {
