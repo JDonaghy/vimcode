@@ -280,7 +280,19 @@ impl Engine {
     /// exist on disk has nothing to capture and is silently skipped, not
     /// reported as a failure. Call only behind [`Self::local_history_active`]
     /// — otherwise every path would be reported as failed.
-    pub(crate) fn capture_before_discard(&self, abs_paths: &[PathBuf]) -> Vec<PathBuf> {
+    ///
+    /// When `commit` is `false`, this only checks capturability (size,
+    /// UTF-8) and never writes to the store — used for the first pass, so
+    /// a user who cancels the second "can't be recovered" dialog never
+    /// finds the *capturable* files already written to history while
+    /// nothing was actually discarded. Call again with `commit: true`
+    /// (once the check came back empty, or the user chose "Discard
+    /// Anyway") to actually persist the ones that can be captured.
+    pub(crate) fn capture_before_discard(
+        &self,
+        abs_paths: &[PathBuf],
+        commit: bool,
+    ) -> Vec<PathBuf> {
         let cfg = self.local_history_config();
         let mut failed = Vec::new();
         for path in abs_paths {
@@ -290,6 +302,14 @@ impl Engine {
             };
             if metadata.len() > cfg.max_file_size {
                 failed.push(path.clone());
+                continue;
+            }
+            if !commit {
+                // UTF-8 check only — no need to read the content twice
+                // when the commit pass will read it again right after.
+                if std::fs::read_to_string(path).is_err() {
+                    failed.push(path.clone());
+                }
                 continue;
             }
             let Ok(content) = std::fs::read_to_string(path) else {
@@ -305,16 +325,14 @@ impl Engine {
         failed
     }
 
-    /// File names (not full paths) of `paths`, for the "can't be
-    /// recovered" dialog body.
-    fn display_names(paths: &[PathBuf]) -> Vec<String> {
+    /// Display paths for `paths` (absolute), for the "can't be recovered"
+    /// dialog body: relative to `self.cwd` when possible (same as
+    /// [`Self::local_history_hint_path`]), so that e.g. `a/mod.rs` and
+    /// `b/mod.rs` aren't both flattened to the indistinguishable `mod.rs`.
+    fn display_names(&self, paths: &[PathBuf]) -> Vec<String> {
         paths
             .iter()
-            .map(|p| {
-                p.file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| p.display().to_string())
-            })
+            .map(|p| self.local_history_hint_path(p))
             .collect()
     }
 
@@ -349,10 +367,9 @@ impl Engine {
                     format!("Discarded {name}")
                 }
             }
-            n if self.local_history_active() => format!(
-                "Discarded {n} files (:LocalHistory {} to restore one, same for the rest)",
-                hint()
-            ),
+            n if self.local_history_active() => {
+                format!("Discarded {n} files (restore each with :LocalHistory {{path}})")
+            }
             n => format!("Discarded {n} files"),
         }
     }
@@ -406,13 +423,17 @@ impl Engine {
         }
         if self.local_history_active() {
             let abs_paths: Vec<PathBuf> = paths.iter().map(|p| dir.join(p)).collect();
-            let failed = self.capture_before_discard(&abs_paths);
+            // Check-only pass first: a cancel on the second dialog must
+            // leave no history entries behind, not just skip the
+            // uncapturable ones.
+            let failed = self.capture_before_discard(&abs_paths, false);
             if !failed.is_empty() && !forced {
                 self.pending_sc_discard_force = Some(String::new());
-                let names = Self::display_names(&failed);
+                let names = self.display_names(&failed);
                 self.show_discard_uncapturable_dialog(&names);
                 return;
             }
+            self.capture_before_discard(&abs_paths, true);
         }
         match git::discard_paths(&dir, &paths) {
             Ok(()) => {
@@ -432,6 +453,11 @@ impl Engine {
 
     /// Show a confirmation dialog before discarding all unstaged changes.
     pub fn sc_confirm_discard_all(&mut self) {
+        // A stale force flag left behind by a second-confirmation dialog
+        // that didn't go through Cancel or "Discard Anyway" (e.g. replaced
+        // by another dialog) must not silently skip this discard's own
+        // uncapturable-files check.
+        self.pending_sc_discard_force = None;
         self.pending_sc_discard = Some(String::new()); // empty = all
         let second_line = if self.local_history_active() {
             "A copy will be kept in local history.".to_string()
@@ -787,13 +813,14 @@ impl Engine {
         }
         if self.local_history_active() {
             let abs_path = dir.join(path);
-            let failed = self.capture_before_discard(std::slice::from_ref(&abs_path));
+            let failed = self.capture_before_discard(std::slice::from_ref(&abs_path), false);
             if !failed.is_empty() && !forced {
                 self.pending_sc_discard_force = Some(path.to_string());
-                let names = Self::display_names(&failed);
+                let names = self.display_names(&failed);
                 self.show_discard_uncapturable_dialog(&names);
                 return;
             }
+            self.capture_before_discard(std::slice::from_ref(&abs_path), true);
         }
         match git::discard_path(&dir, path) {
             Ok(()) => {
@@ -880,6 +907,11 @@ impl Engine {
         if section != SC_SECTION_CHANGES || idx == usize::MAX {
             return;
         }
+        // A stale force flag left behind by a second-confirmation dialog
+        // that didn't go through Cancel or "Discard Anyway" (e.g. replaced
+        // by another dialog) must not silently skip this discard's own
+        // uncapturable-files check.
+        self.pending_sc_discard_force = None;
         let unstaged = self.sc_section_files(SC_SECTION_CHANGES);
         if let Some(f) = unstaged.get(idx) {
             let name = f.path.rsplit('/').next().unwrap_or(&f.path);

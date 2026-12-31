@@ -11769,8 +11769,8 @@ fn test_sc_discard_all_reports_restore_error_instead_of_silently_ignoring() {
     let mut engine = Engine::new();
     engine.cwd = dir.clone();
     engine.settings.localhistory = false;
-    // A path git doesn't know about: `git restore` fails outright instead
-    // of silently doing nothing.
+    // A path git doesn't know about: `git checkout --` fails outright
+    // instead of silently doing nothing.
     engine.sc_file_statuses = vec![git::FileStatus {
         path: "does-not-exist.rs".to_string(),
         staged: None,
