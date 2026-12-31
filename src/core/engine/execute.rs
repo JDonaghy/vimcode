@@ -1815,10 +1815,15 @@ impl Engine {
             let buf_id = self.active_buffer_id();
             let state = self.buffer_manager.get_mut(buf_id).unwrap();
             match state.reload_from_disk() {
-                Ok(()) => {
+                Ok(outcome) => {
                     let name = state.display_name();
                     self.clamp_views_to_buffer(buf_id);
-                    self.message = format!("\"{}\" reloaded", name);
+                    let hint = if outcome == crate::core::buffer_manager::ReloadOutcome::Replaced {
+                        " (u to restore)"
+                    } else {
+                        ""
+                    };
+                    self.message = format!("\"{}\" reloaded{}", name, hint);
                     // Re-sync the buffer with the LSP server so
                     // semantic_tokens (which override tree-sitter for
                     // Rust) are refreshed against the new content.

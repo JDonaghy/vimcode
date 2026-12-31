@@ -986,6 +986,18 @@ pub struct Settings {
     #[serde(default = "default_undolevels")]
     pub undolevels: usize,
 
+    /// How many lines a buffer may have (just before a reload) for the
+    /// reload to still be saved as one ordinary undo step. Corresponds to
+    /// Vim's `'undoreload'` / `'ur'`. `0` disables saving a step entirely
+    /// (history resets on reload instead); negative always saves
+    /// regardless of size. Bounds the memory a constantly-rewritten file
+    /// (a log an external tool keeps truncating, say) would otherwise cost,
+    /// since every undo node holds a full copy of the buffer text — see
+    /// `BufferState::reload_from_disk`. Default `10000`, matching Vim/
+    /// Neovim.
+    #[serde(default = "default_undoreload")]
+    pub undoreload: i32,
+
     /// Persist each buffer's undo tree to a file under `'undodir'` on save,
     /// and reload it the next time that file is opened — undo history then
     /// survives quitting and reopening. Corresponds to Vim's `'undofile'`.
@@ -1354,6 +1366,10 @@ fn default_updatetime() -> u32 {
 
 fn default_undolevels() -> usize {
     1000
+}
+
+fn default_undoreload() -> i32 {
+    10_000
 }
 
 fn default_explorer_visible() -> bool {
@@ -1974,6 +1990,7 @@ impl Default for Settings {
             swap_file: default_swap_file(),
             updatetime: default_updatetime(),
             undolevels: default_undolevels(),
+            undoreload: default_undoreload(),
             undofile: false,
             undodir: String::new(),
             breadcrumbs: default_breadcrumbs(),
@@ -3195,6 +3212,13 @@ impl Settings {
                 self.undolevels = n;
                 crate::core::buffer_manager::set_undo_levels(n);
             }
+            "undoreload" | "ur" => {
+                let n: i32 = value
+                    .parse()
+                    .map_err(|_| format!("Invalid value for {name}: '{value}'"))?;
+                self.undoreload = n;
+                crate::core::buffer_manager::set_undo_reload_level(n);
+            }
             "undodir" | "udir" => {
                 self.undodir = value.to_string();
                 crate::core::undofile::set_dir(value);
@@ -3394,6 +3418,7 @@ impl Settings {
             "minimapscale" => Some(self.minimap_scale as i64),
             "syntax_max_lines" | "syntaxmaxlines" => Some(self.syntax_max_lines as i64),
             "undolevels" | "ul" => Some(self.undolevels as i64),
+            "undoreload" | "ur" => Some(self.undoreload as i64),
             "softtabstop" | "sts" => Some(self.softtabstop as i64),
             "foldlevel" | "fdl" => Some(self.foldlevel as i64),
             "foldnestmax" | "fdn" => Some(self.foldnestmax as i64),
@@ -3698,6 +3723,7 @@ impl Settings {
                 Ok(format!("syntax_max_lines={}", self.syntax_max_lines))
             }
             "undolevels" | "ul" => Ok(format!("undolevels={}", self.undolevels)),
+            "undoreload" | "ur" => Ok(format!("undoreload={}", self.undoreload)),
             "undofile" | "udf" => Ok(if self.undofile {
                 "undofile".to_string()
             } else {
@@ -4035,6 +4061,7 @@ impl Settings {
             "swapfile" | "swap_file" => self.swap_file.to_string(),
             "updatetime" | "ut" => self.updatetime.to_string(),
             "undolevels" | "ul" => self.undolevels.to_string(),
+            "undoreload" | "ur" => self.undoreload.to_string(),
             "undofile" | "udf" => self.undofile.to_string(),
             "undodir" | "udir" => self.undodir.clone(),
             "breadcrumbs" => self.breadcrumbs.to_string(),
@@ -4234,6 +4261,12 @@ impl Settings {
                     .parse()
                     .map_err(|_| format!("Invalid undolevels: {value}"))?;
                 crate::core::buffer_manager::set_undo_levels(self.undolevels);
+            }
+            "undoreload" | "ur" => {
+                self.undoreload = value
+                    .parse()
+                    .map_err(|_| format!("Invalid undoreload: {value}"))?;
+                crate::core::buffer_manager::set_undo_reload_level(self.undoreload);
             }
             "undofile" | "udf" => {
                 self.undofile = value == "true";
@@ -4600,6 +4633,16 @@ pub static SETTING_DEFS: &[SettingDef] = &[
         category: "Editor",
         setting_type: SettingType::Integer {
             min: 1,
+            max: 1_000_000,
+        },
+    },
+    SettingDef {
+        key: "undoreload",
+        label: "Undo Reload Lines",
+        description: "Save a reload (autoread, :e!, Source Control discard) as one undoable step only when the buffer has at most this many lines; 0 disables it, negative always saves (like Vim's undoreload option)",
+        category: "Editor",
+        setting_type: SettingType::Integer {
+            min: -1,
             max: 1_000_000,
         },
     },
@@ -5467,6 +5510,30 @@ mod tests {
     }
 
     #[test]
+    fn test_set_undoreload_and_alias_allows_negative() {
+        // `parse_set_option` also pokes the process-global
+        // `buffer_manager::UNDO_RELOAD_LEVEL` atomic — snapshot + restore
+        // it so this test doesn't leak a non-default value into whichever
+        // other test (possibly running concurrently) relies on it next.
+        let _lock = crate::core::buffer_manager::UNDO_RELOAD_LEVEL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::core::buffer_manager::UndoReloadLevelGuard::set(
+            crate::core::buffer_manager::undo_reload_level(),
+        );
+        let mut s = Settings::default();
+        assert_eq!(s.undoreload, 10_000);
+        let msg = s.parse_set_option("undoreload=500").unwrap();
+        assert_eq!(msg, "undoreload=500");
+        assert_eq!(s.undoreload, 500);
+        s.parse_set_option("ur=-1").unwrap();
+        assert_eq!(s.undoreload, -1);
+        assert_eq!(s.parse_set_option("ur?").unwrap(), "undoreload=-1");
+        s.parse_set_option("ur=0").unwrap();
+        assert_eq!(s.undoreload, 0);
+    }
+
+    #[test]
     fn test_set_undofile_and_alias_toggle_and_query() {
         let mut s = Settings::default();
         assert!(!s.undofile);
@@ -5489,9 +5556,19 @@ mod tests {
 
     #[test]
     fn undolevels_undofile_undodir_round_trip_through_get_set_by_key() {
+        // See the matching comment in `test_set_undoreload_and_alias_allows_negative`:
+        // `set_value_str("undoreload", ...)` also pokes the process-global atomic.
+        let _lock = crate::core::buffer_manager::UNDO_RELOAD_LEVEL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::core::buffer_manager::UndoReloadLevelGuard::set(
+            crate::core::buffer_manager::undo_reload_level(),
+        );
         let mut s = Settings::default();
         s.set_value_str("undolevels", "42").unwrap();
         assert_eq!(s.get_value_str("undolevels"), "42");
+        s.set_value_str("undoreload", "-1").unwrap();
+        assert_eq!(s.get_value_str("undoreload"), "-1");
         s.set_value_str("undofile", "true").unwrap();
         assert_eq!(s.get_value_str("undofile"), "true");
         s.set_value_str("undodir", "/tmp/u").unwrap();
@@ -5501,6 +5578,7 @@ mod tests {
     #[test]
     fn undo_settings_appear_in_the_settings_registry() {
         assert!(SETTING_DEFS.iter().any(|d| d.key == "undolevels"));
+        assert!(SETTING_DEFS.iter().any(|d| d.key == "undoreload"));
         assert!(SETTING_DEFS.iter().any(|d| d.key == "undofile"));
         assert!(SETTING_DEFS.iter().any(|d| d.key == "undodir"));
     }

@@ -1322,14 +1322,15 @@ impl Engine {
                 })
             });
             if let Some(id) = buf_id {
-                if let Ok(content) = std::fs::read_to_string(modified_path) {
-                    if let Some(state) = self.buffer_manager.get_mut(id) {
-                        state.buffer.content = ropey::Rope::from_str(&content).into();
-                        state.dirty = false;
-                        state.reset_undo_history();
-                    }
-                    self.refresh_git_diff(id);
+                // Reload through the undo tree like any other reload —
+                // `BufferState::reload_from_disk` reads `state.file_path`,
+                // which `canonical` above already matched to this same
+                // `modified_path`, so `u` can bring the pre-replace text
+                // back as one ordinary undo step.
+                if let Some(state) = self.buffer_manager.get_mut(id) {
+                    let _ = state.reload_from_disk();
                 }
+                self.refresh_git_diff(id);
             }
         }
 

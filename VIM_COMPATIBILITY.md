@@ -392,7 +392,7 @@ than a snapshot.
 | `gm` / `gM` | Middle of screen/text line | ✅ | |
 | `g?{motion}` | ROT13 encode | ✅ | Supports text objects, all motions |
 | `g@{motion}` | Call operatorfunc | ✅ | Lua plugin API: `vimcode.set_operatorfunc(fn)` |
-| `g+` / `g-` | Newer/older text state | ✅ | Real undo-tree navigation (#1156): walks every branch in chronological order, including one an `u` + a new edit left behind — a plain `<C-r>` still only follows the branch actually taken, matching Vim. `:earlier`/`:later`/`:undolist`/`:undojoin` and `'undofile'`/`'undodir'`/`'undolevels'` are also implemented |
+| `g+` / `g-` | Newer/older text state | ✅ | Real undo-tree navigation (#1156): walks every branch in chronological order, including one an `u` + a new edit left behind — a plain `<C-r>` still only follows the branch actually taken, matching Vim. `:earlier`/`:later`/`:undolist`/`:undojoin` and `'undofile'`/`'undodir'`/`'undolevels'`/`'undoreload'` are also implemented |
 | `gR` | Virtual replace mode | ✅ | Tab-aware overwrite; `gr` is LSP references |
 | `g'` / `` g` `` | Mark without jumplist | ✅ | |
 | `g&` | Repeat `:s` all lines | ✅ | |

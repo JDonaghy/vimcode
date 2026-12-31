@@ -887,16 +887,29 @@ impl Engine {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 if let Some(state) = self.buffer_manager.get_mut(buf_id) {
-                    if state.reload_from_disk().is_ok() {
-                        self.clamp_views_to_buffer(buf_id);
-                        // Re-sync the buffer with the LSP server so
-                        // semantic_tokens (which override tree-sitter for
-                        // Rust) are refreshed against the new content.
-                        // lsp_flush_changes clears the cached tokens,
-                        // sends notify_did_change, and re-requests them.
-                        self.lsp_dirty_buffers.insert(buf_id, true);
-                        self.message = format!("\"{}\" reloaded", name);
-                        any_changed = true;
+                    use crate::core::buffer_manager::ReloadOutcome;
+                    match state.reload_from_disk() {
+                        // Disk content was byte-identical to the buffer
+                        // (e.g. a bare `touch`) — only `file_mtime` moved.
+                        // No undo step was saved, so no message either.
+                        Ok(ReloadOutcome::Unchanged) => {}
+                        Ok(outcome) => {
+                            self.clamp_views_to_buffer(buf_id);
+                            // Re-sync the buffer with the LSP server so
+                            // semantic_tokens (which override tree-sitter for
+                            // Rust) are refreshed against the new content.
+                            // lsp_flush_changes clears the cached tokens,
+                            // sends notify_did_change, and re-requests them.
+                            self.lsp_dirty_buffers.insert(buf_id, true);
+                            let hint = if outcome == ReloadOutcome::Replaced {
+                                " (u to restore)"
+                            } else {
+                                ""
+                            };
+                            self.message = format!("\"{}\" reloaded from disk{}", name, hint);
+                            any_changed = true;
+                        }
+                        Err(_) => {}
                     }
                 }
             }
@@ -2071,11 +2084,11 @@ impl Engine {
         };
         match git::revert_hunk(&dir, &peek.file_header, &peek.hunk) {
             Ok(()) => {
-                // Reload buffer contents from disk.
-                if let Ok(contents) = std::fs::read_to_string(&path) {
-                    if let Some(state) = self.buffer_manager.get_mut(bid) {
-                        state.buffer.content = ropey::Rope::from_str(&contents).into();
-                    }
+                // Reload buffer contents from disk, through the undo tree
+                // like any other reload, so `u` can bring the hunk back
+                // rather than swapping `buffer.content` directly.
+                if let Some(state) = self.buffer_manager.get_mut(bid) {
+                    let _ = state.reload_from_disk();
                 }
                 self.refresh_git_diff(bid);
                 self.compute_diff();

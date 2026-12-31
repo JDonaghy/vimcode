@@ -919,6 +919,7 @@ Runtime changes are written through to `~/.config/vimcode/settings.json` immedia
 | `spelllang=XX` | | `en_US` | Spell check language (currently only `en_US` is bundled) |
 | `syntax_max_lines=N` | `syntaxmaxlines` | 20000 | Skip tree-sitter highlighting for buffers over N lines (plain text for huge generated files) |
 | `undolevels=N` | `ul` | 1000 | Maximum undo-tree states kept per buffer, across every branch |
+| `undoreload=N` | `ur` | 10000 | Save a disk reload (autoread, `:e!`, Source Control discard) as one undoable step only when the buffer has at most N lines; 0 disables it, negative always saves |
 | `undofile` / `noundofile` | `udf` | off | Persist each buffer's undo tree to disk so it survives closing and reopening the file |
 | `undodir=PATH` | `udir` | `~/.config/vimcode/undo/` | Directory undofiles are written to when `undofile` is on |
 | `explorersortcaseinsensitive` / `noexplorersortcaseinsensitive` | `esci` | on | Case-insensitive sorting in the file explorer |
