@@ -5952,7 +5952,6 @@ impl Engine {
         // `undofile`/`undodir` decide whether/where a freshly-opened file's
         // undo history gets loaded from.
         crate::core::buffer_manager::set_undo_levels(engine.settings.undolevels);
-        crate::core::buffer_manager::set_undo_reload_level(engine.settings.undoreload);
         crate::core::undofile::set_enabled(engine.settings.undofile);
         crate::core::undofile::set_dir(&engine.settings.undodir);
         engine.explorer_rebuild_rows();

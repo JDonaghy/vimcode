@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 
 use super::buffer::{read_file_to_string, Buffer, BufferId};
@@ -670,67 +670,13 @@ pub fn undo_levels() -> usize {
     UNDO_LEVELS.load(Ordering::Relaxed)
 }
 
-/// Process-wide `'undoreload'`: how many lines a buffer may have (just
-/// before a reload) for the reload to still be saved as one ordinary undo
-/// step. Matches Vim's `'undoreload'`/`'ur'` (`:h undoreload`): `0` disables
-/// saving a step entirely, so the reload resets history unconditionally;
-/// negative always saves one regardless of size. Default `10000`, matching
-/// Vim/Neovim. See [`BufferState::reload_from_disk`].
-static UNDO_RELOAD_LEVEL: AtomicI32 = AtomicI32::new(10_000);
-
-/// Update the process-wide `'undoreload'` cap. Thread-safe; cheap to call on
-/// every `:set` change.
-pub fn set_undo_reload_level(n: i32) {
-    UNDO_RELOAD_LEVEL.store(n, Ordering::Relaxed);
-}
-
-/// Current process-wide `'undoreload'` cap.
-pub fn undo_reload_level() -> i32 {
-    UNDO_RELOAD_LEVEL.load(Ordering::Relaxed)
-}
-
-/// Serializes every test in this crate that reads or sets
-/// [`UNDO_RELOAD_LEVEL`] against every other one — the atomic is
-/// process-global and Rust's default test runner executes `#[test]`s in
-/// parallel threads within one process, so a test that relies on the
-/// default (or sets a specific value for its own duration) would otherwise
-/// race a concurrent test doing the same. See `crate::core::ai::AI_API_KEY_ENV_LOCK`'s
-/// doc comment for the same tradeoff applied to a different piece of
-/// process-global state.
-#[cfg(test)]
-pub(crate) static UNDO_RELOAD_LEVEL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// RAII guard: snapshot + restore [`UNDO_RELOAD_LEVEL`] across a test.
-/// Callers must hold [`UNDO_RELOAD_LEVEL_TEST_LOCK`] for at least as long
-/// as the guard lives — the guard only protects against *this* test
-/// leaving the atomic changed for whichever test locks next, not against a
-/// concurrent one reading it mid-test.
-#[cfg(test)]
-pub(crate) struct UndoReloadLevelGuard {
-    old: i32,
-}
-
-#[cfg(test)]
-impl UndoReloadLevelGuard {
-    /// Snapshot the current value (to restore on drop) and set it to `n`.
-    pub(crate) fn set(n: i32) -> Self {
-        let old = undo_reload_level();
-        set_undo_reload_level(n);
-        Self { old }
-    }
-}
-
-#[cfg(test)]
-impl Drop for UndoReloadLevelGuard {
-    fn drop(&mut self) {
-        set_undo_reload_level(self.old);
-    }
-}
-
 /// Whether a reload of a buffer with `old_line_count` lines should be saved
-/// as an undo step, per the current `'undoreload'` cap.
-fn reload_step_fits_undoreload(old_line_count: usize) -> bool {
-    let limit = undo_reload_level();
+/// as an undo step, per the `'undoreload'` cap `limit`. Matches Vim's
+/// `'undoreload'`/`'ur'` (`:h undoreload`): `0` disables saving a step
+/// entirely, so the reload resets history unconditionally; negative always
+/// saves one regardless of size; positive saves one only when the buffer
+/// has at most `limit` lines just before the reload.
+fn reload_step_fits_undoreload(old_line_count: usize, limit: i32) -> bool {
     if limit < 0 {
         true
     } else if limit == 0 {
@@ -1558,15 +1504,18 @@ impl BufferState {
     /// contain valid UTF-8" error for a UTF-16/UTF-8-BOM file that the
     /// initial open already fixed.
     ///
+    /// `undoreload` is the `'undoreload'` setting (see
+    /// [`crate::core::settings::Settings::undoreload`]).
+    ///
     /// See [`Self::replace_content_as_reload`] for the undo-tree mechanics,
     /// including the `'undoreload'` size cap and the "at most 10
     /// consecutive reload steps" bound.
-    pub fn reload_from_disk(&mut self) -> Result<ReloadOutcome, io::Error> {
+    pub fn reload_from_disk(&mut self, undoreload: i32) -> Result<ReloadOutcome, io::Error> {
         let Some(path) = self.file_path.clone() else {
             return Err(io::Error::new(io::ErrorKind::NotFound, "No file name"));
         };
         let text = read_file_to_string(&path)?;
-        let outcome = self.replace_content_as_reload(&text);
+        let outcome = self.replace_content_as_reload(&text, undoreload);
         self.line_ending = LineEnding::detect(&text);
         self.file_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
         self.file_change_warned = false;
@@ -1594,7 +1543,7 @@ impl BufferState {
     /// *unless* `'undoreload'` rules it out (the pre-reload buffer has more
     /// lines than the cap allows, or the cap is `0`), in which case history
     /// is reset instead ([`ReloadOutcome::ReplacedNoUndo`]).
-    fn replace_content_as_reload(&mut self, new_text: &str) -> ReloadOutcome {
+    fn replace_content_as_reload(&mut self, new_text: &str, undoreload: i32) -> ReloadOutcome {
         let cursor = Cursor::default();
         // Commit any in-progress undo group (e.g. mid-Insert-mode edits) as its
         // own node first, so `old_text` below reflects the buffer's true
@@ -1608,7 +1557,7 @@ impl BufferState {
             self.dirty = false;
             return ReloadOutcome::Unchanged;
         }
-        let save_step = reload_step_fits_undoreload(self.buffer.len_lines());
+        let save_step = reload_step_fits_undoreload(self.buffer.len_lines(), undoreload);
 
         let char_len = self.buffer.len_chars();
         self.buffer.delete_range(0, char_len);
@@ -2655,7 +2604,7 @@ mod tests {
         }
         std::fs::write(&path, &bytes).unwrap();
 
-        state.reload_from_disk().unwrap();
+        state.reload_from_disk(10_000).unwrap();
         assert_eq!(state.buffer.to_string(), "new content");
 
         let _ = std::fs::remove_file(&path);

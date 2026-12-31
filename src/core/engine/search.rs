@@ -1327,8 +1327,9 @@ impl Engine {
                 // which `canonical` above already matched to this same
                 // `modified_path`, so `u` can bring the pre-replace text
                 // back as one ordinary undo step.
+                let undoreload = self.settings.undoreload;
                 if let Some(state) = self.buffer_manager.get_mut(id) {
-                    let _ = state.reload_from_disk();
+                    let _ = state.reload_from_disk(undoreload);
                 }
                 self.refresh_git_diff(id);
             }

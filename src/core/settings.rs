@@ -3217,7 +3217,6 @@ impl Settings {
                     .parse()
                     .map_err(|_| format!("Invalid value for {name}: '{value}'"))?;
                 self.undoreload = n;
-                crate::core::buffer_manager::set_undo_reload_level(n);
             }
             "undodir" | "udir" => {
                 self.undodir = value.to_string();
@@ -4266,7 +4265,6 @@ impl Settings {
                 self.undoreload = value
                     .parse()
                     .map_err(|_| format!("Invalid undoreload: {value}"))?;
-                crate::core::buffer_manager::set_undo_reload_level(self.undoreload);
             }
             "undofile" | "udf" => {
                 self.undofile = value == "true";
@@ -5511,16 +5509,6 @@ mod tests {
 
     #[test]
     fn test_set_undoreload_and_alias_allows_negative() {
-        // `parse_set_option` also pokes the process-global
-        // `buffer_manager::UNDO_RELOAD_LEVEL` atomic — snapshot + restore
-        // it so this test doesn't leak a non-default value into whichever
-        // other test (possibly running concurrently) relies on it next.
-        let _lock = crate::core::buffer_manager::UNDO_RELOAD_LEVEL_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _guard = crate::core::buffer_manager::UndoReloadLevelGuard::set(
-            crate::core::buffer_manager::undo_reload_level(),
-        );
         let mut s = Settings::default();
         assert_eq!(s.undoreload, 10_000);
         let msg = s.parse_set_option("undoreload=500").unwrap();
@@ -5556,14 +5544,6 @@ mod tests {
 
     #[test]
     fn undolevels_undofile_undodir_round_trip_through_get_set_by_key() {
-        // See the matching comment in `test_set_undoreload_and_alias_allows_negative`:
-        // `set_value_str("undoreload", ...)` also pokes the process-global atomic.
-        let _lock = crate::core::buffer_manager::UNDO_RELOAD_LEVEL_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _guard = crate::core::buffer_manager::UndoReloadLevelGuard::set(
-            crate::core::buffer_manager::undo_reload_level(),
-        );
         let mut s = Settings::default();
         s.set_value_str("undolevels", "42").unwrap();
         assert_eq!(s.get_value_str("undolevels"), "42");

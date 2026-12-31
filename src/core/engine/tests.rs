@@ -11339,17 +11339,10 @@ fn test_reload_marks_lsp_dirty() {
 
 #[test]
 fn test_autoread_reload_is_one_undo_step_with_restore_hint() {
-    let _lock = crate::core::buffer_manager::UNDO_RELOAD_LEVEL_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     let path = test_temp_path("vimcode_undoreload_autoread.txt");
     std::fs::write(&path, "work\n").unwrap();
     let mut engine = Engine::new();
-    // `Engine::new()` resyncs the global `'undoreload'` atomic from
-    // `Settings::default()` as part of its own startup — so the guard
-    // must come after construction, not before, or this would be
-    // clobbered right back to whatever the default happens to be.
-    let _guard = crate::core::buffer_manager::UndoReloadLevelGuard::set(10_000);
+    engine.settings.undoreload = 10_000;
     engine.settings.autoread = true;
     engine.new_tab(Some(&path));
     let buf_id = engine.active_buffer_id();
@@ -11388,14 +11381,10 @@ fn test_autoread_reload_is_one_undo_step_with_restore_hint() {
 
 #[test]
 fn test_autoread_noop_reload_updates_mtime_only() {
-    let _lock = crate::core::buffer_manager::UNDO_RELOAD_LEVEL_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     let path = test_temp_path("vimcode_undoreload_noop.txt");
     std::fs::write(&path, "same\n").unwrap();
     let mut engine = Engine::new();
-    // See the matching comment in `test_autoread_reload_is_one_undo_step_with_restore_hint`.
-    let _guard = crate::core::buffer_manager::UndoReloadLevelGuard::set(10_000);
+    engine.settings.undoreload = 10_000;
     engine.settings.autoread = true;
     engine.new_tab(Some(&path));
     let buf_id = engine.active_buffer_id();
@@ -11435,14 +11424,10 @@ fn test_autoread_noop_reload_updates_mtime_only() {
 
 #[test]
 fn test_edit_bang_reload_is_undoable() {
-    let _lock = crate::core::buffer_manager::UNDO_RELOAD_LEVEL_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     let path = test_temp_path("vimcode_undoreload_editbang.txt");
     std::fs::write(&path, "saved\n").unwrap();
     let mut engine = Engine::new();
-    // See the matching comment in `test_autoread_reload_is_one_undo_step_with_restore_hint`.
-    let _guard = crate::core::buffer_manager::UndoReloadLevelGuard::set(10_000);
+    engine.settings.undoreload = 10_000;
     engine.new_tab(Some(&path));
     // An edit the user wants `:e!` to discard, applied directly so it
     // isn't itself an undo-tree commit — the tree is empty when `:e!` runs,
@@ -11476,14 +11461,10 @@ fn test_edit_bang_on_text_matching_disk_clears_modified_flag() {
     // even though the text is back to what's on disk. `:e!` must still
     // clear that stale `[+]` flag — the old `Unchanged` early return in
     // `replace_content_as_reload` skipped `dirty = false` entirely.
-    let _lock = crate::core::buffer_manager::UNDO_RELOAD_LEVEL_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     let path = test_temp_path("vimcode_undoreload_editbang_noop.txt");
     std::fs::write(&path, "saved\n").unwrap();
     let mut engine = Engine::new();
-    // See the matching comment in `test_autoread_reload_is_one_undo_step_with_restore_hint`.
-    let _guard = crate::core::buffer_manager::UndoReloadLevelGuard::set(10_000);
+    engine.settings.undoreload = 10_000;
     engine.new_tab(Some(&path));
 
     press_char(&mut engine, 'x');
@@ -11506,14 +11487,10 @@ fn test_edit_bang_on_text_matching_disk_clears_modified_flag() {
 
 #[test]
 fn test_project_replace_reload_is_undoable() {
-    let _lock = crate::core::buffer_manager::UNDO_RELOAD_LEVEL_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     let dir = make_search_dir("replace_reload_undo");
     let path = dir.join("sample.txt");
     let mut engine = Engine::open(&path);
-    // See the matching comment in `test_autoread_reload_is_one_undo_step_with_restore_hint`.
-    let _guard = crate::core::buffer_manager::UndoReloadLevelGuard::set(10_000);
+    engine.settings.undoreload = 10_000;
     let original = buffer_text(&engine);
     assert!(original.contains("hello"));
 
@@ -11537,13 +11514,9 @@ fn test_project_replace_reload_is_undoable() {
 #[test]
 #[cfg(not(target_os = "windows"))] // git diff/apply tests require Unix-style paths
 fn test_sc_discard_file_reload_is_undoable() {
-    let _lock = crate::core::buffer_manager::UNDO_RELOAD_LEVEL_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     let (dir, file) = setup_git_diff_split_repo("sc_discard_undo");
     let mut engine = Engine::new();
-    // See the matching comment in `test_autoread_reload_is_one_undo_step_with_restore_hint`.
-    let _guard = crate::core::buffer_manager::UndoReloadLevelGuard::set(10_000);
+    engine.settings.undoreload = 10_000;
     engine.cwd = dir.clone();
     engine
         .open_file_with_mode(&file, OpenMode::Permanent)
@@ -11573,9 +11546,6 @@ fn test_sc_discard_file_reload_is_undoable() {
 #[test]
 #[cfg(not(target_os = "windows"))]
 fn test_sc_discard_all_leaves_unrelated_modified_buffer_untouched() {
-    let _lock = crate::core::buffer_manager::UNDO_RELOAD_LEVEL_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     let (dir, file_a) = setup_git_diff_split_repo("discard_all_untouched");
     let file_b = dir.join("other.txt");
     std::fs::write(&file_b, "original b\n").unwrap();
@@ -11591,8 +11561,7 @@ fn test_sc_discard_all_leaves_unrelated_modified_buffer_untouched() {
         .unwrap();
 
     let mut engine = Engine::new();
-    // See the matching comment in `test_autoread_reload_is_one_undo_step_with_restore_hint`.
-    let _guard = crate::core::buffer_manager::UndoReloadLevelGuard::set(10_000);
+    engine.settings.undoreload = 10_000;
     engine.cwd = dir.clone();
     engine
         .open_file_with_mode(&file_a, OpenMode::Permanent)
@@ -11624,9 +11593,6 @@ fn test_sc_discard_all_leaves_unrelated_modified_buffer_untouched() {
 #[test]
 #[cfg(not(target_os = "windows"))]
 fn test_diff_peek_revert_reload_is_undoable() {
-    let _lock = crate::core::buffer_manager::UNDO_RELOAD_LEVEL_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     let (dir, file) = setup_git_diff_split_repo("diffpeek_undo");
     // `git::revert_hunk` applies the reverse patch with `--index`, which
     // requires the hunk's "after" text to already match the index — stage
@@ -11640,8 +11606,7 @@ fn test_diff_peek_revert_reload_is_undoable() {
         .output()
         .unwrap();
     let mut engine = Engine::new();
-    // See the matching comment in `test_autoread_reload_is_one_undo_step_with_restore_hint`.
-    let _guard = crate::core::buffer_manager::UndoReloadLevelGuard::set(10_000);
+    engine.settings.undoreload = 10_000;
     engine.cwd = dir.clone();
     engine
         .open_file_with_mode(&file, OpenMode::Permanent)
@@ -11681,20 +11646,12 @@ fn test_diff_peek_revert_reload_is_undoable() {
 
 #[test]
 fn test_undoreload_limit_skips_undo_step_for_oversized_buffer() {
-    let _lock = crate::core::buffer_manager::UNDO_RELOAD_LEVEL_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     let path = test_temp_path("vimcode_undoreload_cap.txt");
     let big: String = (0..20).map(|i| format!("line{i}\n")).collect();
     std::fs::write(&path, &big).unwrap();
     let mut engine = Engine::new();
-    // `Engine::new()` resyncs the global `'undoreload'` atomic from
-    // `Settings::default()` as part of its own startup — so the guard
-    // must come after construction, not before, or this would be
-    // clobbered right back to whatever the default happens to be.
-    let _guard = crate::core::buffer_manager::UndoReloadLevelGuard::set(10);
-    engine.settings.autoread = true;
     engine.settings.undoreload = 10;
+    engine.settings.autoread = true;
     engine.new_tab(Some(&path));
     let buf_id = engine.active_buffer_id();
 
@@ -11718,14 +11675,10 @@ fn test_undoreload_limit_skips_undo_step_for_oversized_buffer() {
 
 #[test]
 fn test_undoreload_zero_disables_undo_step() {
-    let _lock = crate::core::buffer_manager::UNDO_RELOAD_LEVEL_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     let path = test_temp_path("vimcode_undoreload_zero.txt");
     std::fs::write(&path, "work\n").unwrap();
     let mut engine = Engine::new();
-    // See the matching comment in `test_undoreload_limit_skips_undo_step_for_oversized_buffer`.
-    let _guard = crate::core::buffer_manager::UndoReloadLevelGuard::set(0);
+    engine.settings.undoreload = 0;
     engine.settings.autoread = true;
     engine.new_tab(Some(&path));
     let buf_id = engine.active_buffer_id();
@@ -11744,15 +11697,11 @@ fn test_undoreload_zero_disables_undo_step() {
 
 #[test]
 fn test_undoreload_negative_always_saves_regardless_of_size() {
-    let _lock = crate::core::buffer_manager::UNDO_RELOAD_LEVEL_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     let path = test_temp_path("vimcode_undoreload_negative.txt");
     let big: String = (0..50).map(|i| format!("line{i}\n")).collect();
     std::fs::write(&path, &big).unwrap();
     let mut engine = Engine::new();
-    // See the matching comment in `test_undoreload_limit_skips_undo_step_for_oversized_buffer`.
-    let _guard = crate::core::buffer_manager::UndoReloadLevelGuard::set(-1);
+    engine.settings.undoreload = -1;
     engine.settings.autoread = true;
     engine.new_tab(Some(&path));
     let buf_id = engine.active_buffer_id();
@@ -11774,14 +11723,10 @@ fn test_undoreload_negative_always_saves_regardless_of_size() {
 /// bounded to the 10 most recent, dropping the oldest, never coalescing.
 #[test]
 fn test_reload_run_keeps_at_most_ten_consecutive_reload_steps() {
-    let _lock = crate::core::buffer_manager::UNDO_RELOAD_LEVEL_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     let path = test_temp_path("vimcode_undoreload_run_cap.txt");
     std::fs::write(&path, "v0\n").unwrap();
     let mut engine = Engine::new();
-    // See the matching comment in `test_autoread_reload_is_one_undo_step_with_restore_hint`.
-    let _guard = crate::core::buffer_manager::UndoReloadLevelGuard::set(10_000);
+    engine.settings.undoreload = 10_000;
     engine.settings.autoread = true;
     engine.new_tab(Some(&path));
     let buf_id = engine.active_buffer_id();

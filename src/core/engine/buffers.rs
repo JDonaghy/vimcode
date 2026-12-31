@@ -886,9 +886,10 @@ impl Engine {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
+                let undoreload = self.settings.undoreload;
                 if let Some(state) = self.buffer_manager.get_mut(buf_id) {
                     use crate::core::buffer_manager::ReloadOutcome;
-                    match state.reload_from_disk() {
+                    match state.reload_from_disk(undoreload) {
                         // Disk content was byte-identical to the buffer
                         // (e.g. a bare `touch`) — only `file_mtime` moved.
                         // No undo step was saved, so no message either.
@@ -2087,8 +2088,9 @@ impl Engine {
                 // Reload buffer contents from disk, through the undo tree
                 // like any other reload, so `u` can bring the hunk back
                 // rather than swapping `buffer.content` directly.
+                let undoreload = self.settings.undoreload;
                 if let Some(state) = self.buffer_manager.get_mut(bid) {
-                    let _ = state.reload_from_disk();
+                    let _ = state.reload_from_disk(undoreload);
                 }
                 self.refresh_git_diff(bid);
                 self.compute_diff();
