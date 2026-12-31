@@ -502,6 +502,24 @@ impl Engine {
                 }
                 EngineAction::None
             }
+            // Second confirmation: one or more affected files couldn't be
+            // copied to local history (see `Engine::capture_before_discard`).
+            // Confirming resumes the same discard via
+            // `pending_sc_discard_force`; cancelling drops it untouched.
+            "confirm_sc_discard_uncapturable" => {
+                if action == "discard" {
+                    if let Some(path) = self.pending_sc_discard_force.clone() {
+                        if path.is_empty() {
+                            self.sc_discard_all_unstaged();
+                        } else {
+                            self.sc_discard_file(&path);
+                        }
+                    }
+                } else {
+                    self.pending_sc_discard_force = None;
+                }
+                EngineAction::None
+            }
             "search_replace_all" => {
                 if action == "replace" {
                     let root = self.cwd.clone();

@@ -5357,6 +5357,124 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// GTK twin of `tui_main::app_on_tui_tests::tests::sidebar_panels::
+    /// discard_saves_to_local_history_2343::
+    /// sc_discard_closed_file_saves_copy_and_restores_via_local_history`.
+    ///
+    /// A tracked file is modified on disk but never opened in a buffer.
+    /// Discarding it from the Source Control panel must: paint the
+    /// "kept in local history" dialog wording instead of "cannot be
+    /// undone"; paint a result message naming `:LocalHistory` as the way
+    /// back; actually revert the file on disk; and let `:LocalHistory
+    /// <path>` + confirm bring the discarded text back into view.
+    #[test]
+    fn sc_discard_closed_file_saves_copy_and_restores_via_local_history_gtk() {
+        use crate::harness::{RoleClick, UiRole};
+        use quadraui::testing::ConformanceDriver;
+
+        let dir = std::env::temp_dir().join(format!(
+            "vimcode_test_2343_discard_gtk_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run_git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+        };
+        run_git(&["init"]);
+        run_git(&["config", "user.email", "test@test.com"]);
+        run_git(&["config", "user.name", "Test"]);
+        let file = dir.join("hello.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "init"]);
+        // Modify on disk without ever opening it in a buffer.
+        std::fs::write(&file, "fn main() { /* edited */ }\n").unwrap();
+
+        let home = dir.parent().unwrap().join(format!(
+            "{}-home",
+            dir.file_name().unwrap().to_string_lossy()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let _home_guard = crate::core::paths::set_test_home(&home);
+
+        let mut engine = Engine::new();
+        engine.settings.use_nerd_fonts = Some(false);
+        engine.cwd = dir.clone();
+        engine.sc_refresh();
+        let mut h = harness(engine, 1400, 900);
+
+        h.driver.click_role(UiRole::SourceControl);
+        assert!(
+            h.driver.screen_contains("hello.rs"),
+            "precondition: the modified file must be listed; painted: {:?}",
+            h.driver.painted_texts()
+        );
+
+        h.driver.type_text("d");
+        // `confirm_sc_discard` is buttons-only (no `DialogTable`/text
+        // input), so — same shape as `quit_unsaved`/`acp_permission` —
+        // GTK takes it native: it never paints in-canvas, so this asserts
+        // on the queued `MessageDialogOptions` instead of painted pixels,
+        // the established pattern for this dialog shape (see
+        // `native_dialog_presented_exactly_once_across_repeated_frames`).
+        assert!(
+            h.dialog_layout.borrow().is_none(),
+            "a buttons-only dialog must not paint in-canvas"
+        );
+        let opts = h
+            .pending_native_dialog
+            .take()
+            .expect("the discard confirmation must queue a native present");
+        assert!(
+            opts.body.contains("A copy will be kept in local history."),
+            "the discard dialog must mention local history instead of \
+             'cannot be undone'; got: {opts:?}"
+        );
+
+        // `GtkDriver` never pumps a live native `AlertDialog` window, so the
+        // human's button choice is simulated the same way `App::
+        // run_pending_native_dialog` maps a real one back: `Engine::
+        // dialog_click_button`. Index 1 is "Discard".
+        h.engine.borrow_mut().dialog_click_button(1);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "fn main() {}\n",
+            "the file must actually be discarded"
+        );
+        assert!(
+            {
+                let msg = h.engine.borrow().message.clone();
+                msg.contains("Discarded hello.rs") && msg.contains(":LocalHistory")
+            },
+            "the result message must say how to get the work back; got: {:?}",
+            h.engine.borrow().message
+        );
+
+        h.engine
+            .borrow_mut()
+            .execute_command("LocalHistory hello.rs");
+        h.engine.borrow_mut().picker_confirm();
+        assert!(
+            h.engine
+                .borrow()
+                .active_buffer_state()
+                .buffer
+                .content
+                .to_string()
+                .contains("/* edited */"),
+            "restoring from local history must bring the discarded text back"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     /// A double-click on an activity-bar icon that is *already active* must
     /// re-show the sidebar if it was hidden by the first click. Dispatches
     /// the raw `UiEvent`s directly (`h.driver.click` then `h.driver.dispatch`

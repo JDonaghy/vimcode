@@ -55,6 +55,9 @@ pub enum Reason {
     /// The buffer's text was about to be replaced by the file's on-disk
     /// text; the entry holds the outgoing buffer text.
     BeforeReload,
+    /// The file's on-disk text was about to be thrown away by a Source
+    /// Control discard or a diff-peek hunk revert.
+    BeforeDiscard,
 }
 
 impl Reason {
@@ -63,6 +66,7 @@ impl Reason {
         match self {
             Reason::Saved => "saved",
             Reason::BeforeReload => "before-reload",
+            Reason::BeforeDiscard => "before-discard",
         }
     }
 
@@ -70,6 +74,7 @@ impl Reason {
         match s {
             "saved" => Some(Reason::Saved),
             "before-reload" => Some(Reason::BeforeReload),
+            "before-discard" => Some(Reason::BeforeDiscard),
             _ => None,
         }
     }
@@ -79,6 +84,7 @@ impl Reason {
         match self {
             Reason::Saved => "saved",
             Reason::BeforeReload => "before reload",
+            Reason::BeforeDiscard => "before discard",
         }
     }
 }
@@ -489,6 +495,17 @@ mod tests {
         assert_eq!(entries[0].reason, Reason::BeforeReload);
         assert_eq!(entries[1].reason, Reason::Saved);
         assert_eq!(entries[0].original_path, canonical_key(&file));
+    }
+
+    #[test]
+    fn before_discard_reason_round_trips_through_record_and_list() {
+        let (_t, root, file) = setup();
+        assert!(record(&cfg(&root), &file, "uncommitted\n", Reason::BeforeDiscard).unwrap());
+        let entries = list(&root, &file);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].reason, Reason::BeforeDiscard);
+        assert_eq!(entries[0].reason.label(), "before discard");
+        assert_eq!(read_content(&entries[0].file).unwrap(), "uncommitted\n");
     }
 
     #[test]

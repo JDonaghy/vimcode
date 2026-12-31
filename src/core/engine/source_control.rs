@@ -1,4 +1,5 @@
 use super::*;
+use crate::core::local_history;
 
 /// Stable `quadraui::WidgetId` strings for the SC action-button toolbar,
 /// in button-index order: 0=Commit, 1=Push, 2=Pull, 3=Sync. Shared by the
@@ -259,7 +260,132 @@ impl Engine {
         self.sc_refresh();
     }
 
-    /// Discard all unstaged working-tree changes (called after dialog confirmation).
+    /// Whether a discard/revert should try to save a copy to local
+    /// history first: the setting is on, storage is available on this
+    /// build, and at least one entry is actually kept
+    /// (`'localhistorymaxentries'` isn't `0`). When this is `false`, a
+    /// capture attempt would always be a no-op, so callers skip it
+    /// entirely — including the second, "can't be recovered"
+    /// confirmation, which only makes sense when a copy was possible.
+    pub(crate) fn local_history_active(&self) -> bool {
+        let cfg = self.local_history_config();
+        cfg.enabled && cfg.dir.is_some() && cfg.max_entries > 0
+    }
+
+    /// Copy the current on-disk text of every path in `abs_paths` into
+    /// local history with [`local_history::Reason::BeforeDiscard`],
+    /// before it is discarded or reverted. Returns the paths (as given)
+    /// whose capture failed: too large for `'localhistorymaxfilesize'`,
+    /// not valid UTF-8, or a write error. A path that doesn't currently
+    /// exist on disk has nothing to capture and is silently skipped, not
+    /// reported as a failure. Call only behind [`Self::local_history_active`]
+    /// — otherwise every path would be reported as failed.
+    pub(crate) fn capture_before_discard(&self, abs_paths: &[PathBuf]) -> Vec<PathBuf> {
+        let cfg = self.local_history_config();
+        let mut failed = Vec::new();
+        for path in abs_paths {
+            if !path.exists() {
+                continue;
+            }
+            let Ok(content) = std::fs::read_to_string(path) else {
+                failed.push(path.clone());
+                continue;
+            };
+            if content.len() as u64 > cfg.max_file_size {
+                failed.push(path.clone());
+                continue;
+            }
+            if local_history::record(&cfg, path, &content, local_history::Reason::BeforeDiscard)
+                .is_err()
+            {
+                failed.push(path.clone());
+            }
+        }
+        failed
+    }
+
+    /// File names (not full paths) of `paths`, for the "can't be
+    /// recovered" dialog body.
+    fn display_names(paths: &[PathBuf]) -> Vec<String> {
+        paths
+            .iter()
+            .map(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| p.display().to_string())
+            })
+            .collect()
+    }
+
+    /// `:LocalHistory {path}` argument for `abs_path`: relative to
+    /// `self.cwd` when possible, so it resolves the same way
+    /// `open_local_history_picker`'s own argument parsing does even when
+    /// `self.cwd` sits below the repo root; the absolute path otherwise.
+    fn local_history_hint_path(&self, abs_path: &Path) -> String {
+        abs_path
+            .strip_prefix(&self.cwd)
+            .unwrap_or(abs_path)
+            .display()
+            .to_string()
+    }
+
+    /// Post-discard status message for the repo-relative `discarded`
+    /// paths: names the file(s) and, when a copy was actually kept, how
+    /// to get the work back via `:LocalHistory`. Empty when nothing was
+    /// discarded, so a no-op discard-all doesn't clobber an unrelated
+    /// status message.
+    fn discard_result_message(&self, dir: &Path, discarded: &[String]) -> String {
+        let Some(first) = discarded.first() else {
+            return String::new();
+        };
+        let hint = || self.local_history_hint_path(&dir.join(first));
+        match discarded.len() {
+            1 => {
+                let name = first.rsplit('/').next().unwrap_or(first);
+                if self.local_history_active() {
+                    format!("Discarded {name} (:LocalHistory {} to restore)", hint())
+                } else {
+                    format!("Discarded {name}")
+                }
+            }
+            n if self.local_history_active() => format!(
+                "Discarded {n} files (:LocalHistory {} to restore one, same for the rest)",
+                hint()
+            ),
+            n => format!("Discarded {n} files"),
+        }
+    }
+
+    /// Second confirmation shown when one or more files about to be
+    /// discarded could not be copied to local history — `names` are
+    /// their display names. Cancelling leaves everything untouched;
+    /// confirming resumes the original discard via `pending_sc_discard_force`.
+    fn show_discard_uncapturable_dialog(&mut self, names: &[String]) {
+        self.show_dialog(
+            "confirm_sc_discard_uncapturable",
+            "Discard Changes",
+            vec![
+                format!("Could not save a copy of: {}.", names.join(", ")),
+                "These changes cannot be recovered if you discard them.".to_string(),
+            ],
+            vec![
+                DialogButton {
+                    label: "Cancel".into(),
+                    hotkey: '\0',
+                    action: "cancel".into(),
+                },
+                DialogButton {
+                    label: "Discard Anyway".into(),
+                    hotkey: 'd',
+                    action: "discard".into(),
+                },
+            ],
+        );
+    }
+
+    /// Discard all unstaged working-tree changes (called after dialog
+    /// confirmation, or after the second "can't be recovered"
+    /// confirmation via `pending_sc_discard_force`).
     ///
     /// Conflicted paths are excluded — resolving a conflict is an explicit,
     /// per-file action from the Merge Changes section.
@@ -273,7 +399,28 @@ impl Engine {
             })
             .map(|f| f.path.clone())
             .collect();
-        let _ = git::discard_paths(&dir, &paths);
+        let forced = matches!(&self.pending_sc_discard_force, Some(p) if p.is_empty());
+        if forced {
+            self.pending_sc_discard_force = None;
+        }
+        if self.local_history_active() {
+            let abs_paths: Vec<PathBuf> = paths.iter().map(|p| dir.join(p)).collect();
+            let failed = self.capture_before_discard(&abs_paths);
+            if !failed.is_empty() && !forced {
+                self.pending_sc_discard_force = Some(String::new());
+                let names = Self::display_names(&failed);
+                self.show_discard_uncapturable_dialog(&names);
+                return;
+            }
+        }
+        match git::discard_paths(&dir, &paths) {
+            Ok(()) => {
+                if !paths.is_empty() {
+                    self.message = self.discard_result_message(&dir, &paths);
+                }
+            }
+            Err(e) => self.message = format!("discard all: {e}"),
+        }
         // Reload buffers whose files were just discarded, since the editor
         // would otherwise show stale rope contents and `git_diff` hunks —
         // but only those: a buffer with unsaved edits to a file
@@ -285,13 +432,15 @@ impl Engine {
     /// Show a confirmation dialog before discarding all unstaged changes.
     pub fn sc_confirm_discard_all(&mut self) {
         self.pending_sc_discard = Some(String::new()); // empty = all
+        let second_line = if self.local_history_active() {
+            "A copy will be kept in local history.".to_string()
+        } else {
+            "This cannot be undone.".to_string()
+        };
         self.show_dialog(
             "confirm_sc_discard",
             "Discard Changes",
-            vec![
-                "Discard ALL unstaged changes?".to_string(),
-                "This cannot be undone.".to_string(),
-            ],
+            vec!["Discard ALL unstaged changes?".to_string(), second_line],
             vec![
                 DialogButton {
                     label: "Cancel".into(),
@@ -626,9 +775,25 @@ impl Engine {
         }
     }
 
-    /// Discard working-tree changes for the selected unstaged file (called after dialog confirmation).
+    /// Discard working-tree changes for the selected unstaged file
+    /// (called after dialog confirmation, or after the second "can't be
+    /// recovered" confirmation via `pending_sc_discard_force`).
     pub fn sc_discard_file(&mut self, path: &str) {
         let dir = git::find_repo_root(&self.cwd).unwrap_or_else(|| self.cwd.clone());
+        let forced = matches!(&self.pending_sc_discard_force, Some(p) if p == path);
+        if forced {
+            self.pending_sc_discard_force = None;
+        }
+        if self.local_history_active() {
+            let abs_path = dir.join(path);
+            let failed = self.capture_before_discard(std::slice::from_ref(&abs_path));
+            if !failed.is_empty() && !forced {
+                self.pending_sc_discard_force = Some(path.to_string());
+                let names = Self::display_names(&failed);
+                self.show_discard_uncapturable_dialog(&names);
+                return;
+            }
+        }
         match git::discard_path(&dir, path) {
             Ok(()) => {
                 // If this file is currently open in a buffer,
@@ -641,6 +806,8 @@ impl Engine {
                 if let Some(bid) = self.buffer_manager.find_by_path(path) {
                     self.reload_buffer_from_disk(bid);
                 }
+                self.message =
+                    self.discard_result_message(&dir, std::slice::from_ref(&path.to_string()));
             }
             Err(e) => self.message = format!("discard: {e}"),
         }
@@ -716,13 +883,15 @@ impl Engine {
         if let Some(f) = unstaged.get(idx) {
             let name = f.path.rsplit('/').next().unwrap_or(&f.path);
             self.pending_sc_discard = Some(f.path.clone());
+            let second_line = if self.local_history_active() {
+                "A copy will be kept in local history.".to_string()
+            } else {
+                "This cannot be undone.".to_string()
+            };
             self.show_dialog(
                 "confirm_sc_discard",
                 "Discard Changes",
-                vec![
-                    format!("Discard changes to '{name}'?"),
-                    "This cannot be undone.".to_string(),
-                ],
+                vec![format!("Discard changes to '{name}'?"), second_line],
                 vec![
                     DialogButton {
                         label: "Cancel".into(),

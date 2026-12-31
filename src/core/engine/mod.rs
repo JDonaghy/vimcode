@@ -4632,6 +4632,12 @@ pub struct Engine {
     /// Pending discard operation awaiting dialog confirmation.
     /// `Some(path)` for a single file, `Some("")` for discard-all.
     pub pending_sc_discard: Option<String>,
+    /// Discard target awaiting the "can't be saved to local history"
+    /// confirmation (the `confirm_sc_discard_uncapturable` dialog).
+    /// `Some(path)` for a single file, `Some("")` for discard-all; carries
+    /// across to the matching `sc_discard_file`/`sc_discard_all_unstaged`
+    /// call so it proceeds without re-blocking on the same failure.
+    pub pending_sc_discard_force: Option<String>,
 
     // --- Board panel state ---
     //
@@ -5797,6 +5803,7 @@ impl Engine {
             pending_ext_remove: None,
             pending_git_remote_op: None,
             pending_sc_discard: None,
+            pending_sc_discard_force: None,
             board_has_focus: false,
             board_model: None,
             board_error: None,
