@@ -12014,3 +12014,133 @@ mod move_dialog_click_keyboard_parity_mod {
         },
     }
 }
+
+/// `:LocalHistory` end to end through the shared `App` shell: two saves,
+/// the picker listing both versions, restoring the older one as an unsaved
+/// change, and `u` bringing the newer text back.
+#[cfg(test)]
+mod local_history_picker {
+    use super::*;
+
+    fn fixture_paths() -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = scratch_dir("vimcode_test_local_history_picker");
+        (dir.join("home"), dir.join("notes.txt"))
+    }
+
+    fn engine_on_notes() -> crate::core::Engine {
+        let dir = scratch_dir("vimcode_test_local_history_picker");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (_, file) = fixture_paths();
+        std::fs::write(&file, "alpha version\n").unwrap();
+        let mut engine = crate::core::Engine::new_for_test();
+        engine.settings.use_nerd_fonts = Some(false);
+        engine.cwd = dir;
+        engine.open_file_in_tab(&file);
+        engine
+    }
+
+    /// How many painted rows contain `needle` (runs on one row joined the
+    /// way [`screen_row_has`] joins them).
+    fn rows_containing<D: ConformanceDriver>(driver: &D, needle: &str) -> usize {
+        let inventory = driver.inventory();
+        let mut rows: std::collections::HashMap<u32, Vec<(f32, f32, String)>> = Default::default();
+        for run in inventory.text_runs() {
+            rows.entry(run.bounds.y.to_bits()).or_default().push((
+                run.bounds.x,
+                run.bounds.width,
+                run.text.clone(),
+            ));
+        }
+        rows.into_values()
+            .map(|mut row| {
+                row.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let mut joined = String::new();
+                let mut end_x: f32 = 0.0;
+                for (x, w, text) in row.iter() {
+                    let gap = ((*x - end_x).round() as i32).max(0) as usize;
+                    joined.extend(std::iter::repeat_n(' ', gap));
+                    joined.push_str(text);
+                    end_x = *x + *w;
+                }
+                joined
+            })
+            .filter(|joined| joined.contains(needle))
+            .count()
+    }
+
+    fn ex<D: ConformanceDriver>(driver: &mut D, cmd: &str) {
+        driver.type_char(':');
+        driver.type_text(cmd);
+        driver.press_named(NamedKey::Enter);
+    }
+
+    pub(super) fn save_twice_then_restore_older<D: ConformanceDriver>(driver: &mut D) {
+        let (home, _) = fixture_paths();
+        let _home = crate::core::paths::set_test_home(&home);
+
+        ex(driver, "w");
+        ex(driver, "s/alpha/beta/");
+        ex(driver, "w");
+        assert!(
+            screen_row_has(driver, "beta version") && !screen_row_has(driver, "[+]"),
+            "precondition: the second save leaves 'beta version' unmodified"
+        );
+
+        ex(driver, "LocalHistory");
+        assert!(
+            screen_row_has(driver, "Local History: notes.txt"),
+            "':LocalHistory' must open the picker for the current file"
+        );
+        assert_eq!(
+            rows_containing(driver, "saved · "),
+            2,
+            "both saved versions must be listed"
+        );
+
+        // The newest entry is selected first; move to the older one, whose
+        // diff preview against the buffer names the text it would restore.
+        driver.press_named(NamedKey::Down);
+        assert!(
+            screen_row_has(driver, "+ alpha version"),
+            "the preview must show the diff to the older version; runs: {:?}",
+            driver
+                .inventory()
+                .text_runs()
+                .iter()
+                .map(|r| r.text.clone())
+                .collect::<Vec<_>>()
+        );
+        driver.press_named(NamedKey::Enter);
+
+        assert!(
+            !screen_row_has(driver, "Local History: notes.txt"),
+            "Enter must close the picker"
+        );
+        assert!(
+            screen_row_has(driver, "alpha version") && !screen_row_has(driver, "beta version"),
+            "Enter must replace the buffer text with the older version"
+        );
+        assert!(
+            screen_row_has(driver, "[+]"),
+            "the restored text is an unsaved change"
+        );
+
+        driver.type_text("u");
+        assert!(
+            screen_row_has(driver, "beta version") && !screen_row_has(driver, "alpha version"),
+            "`u` must return to the newer text"
+        );
+        let _ = std::fs::remove_dir_all(scratch_dir("vimcode_test_local_history_picker"));
+    }
+
+    crate::backend_conformance! {
+        label: save_twice_restore_older_and_undo,
+        backends: [gtk, tui],
+        engine: engine_on_notes(),
+        size: (800, 480),
+        body: |driver| {
+            save_twice_then_restore_older(driver);
+        },
+    }
+}
