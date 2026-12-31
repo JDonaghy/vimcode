@@ -654,10 +654,11 @@ impl Engine {
     /// Silent no-op if the buffer has no file path or the read fails (the
     /// caller typically logs its own message).
     fn reload_buffer_from_disk(&mut self, bid: crate::core::engine::BufferId) {
+        let undoreload = self.settings.undoreload;
         let Some(state) = self.buffer_manager.get_mut(bid) else {
             return;
         };
-        if state.reload_from_disk().is_err() {
+        if state.reload_from_disk(undoreload).is_err() {
             return;
         }
         self.refresh_git_diff(bid);
