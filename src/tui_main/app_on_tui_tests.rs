@@ -25533,4 +25533,125 @@ mod tests {
             }
         }
     }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Reloading a buffer from disk (autoread) is one undoable step:
+    // `driver.tick()` reaches `Engine::check_file_changes` via
+    // `App::tick_dispatch`'s `self.handle_poll_tick(backend)` rung, which calls
+    // `render::run_shared_tick_chores` → `Engine::poll_idle` →
+    // `check_file_changes`. This drives that same path through the real `App`
+    // shell rather than calling `Engine::check_file_changes` directly (already
+    // covered node-for-node in `src/core/engine/tests.rs`), so it also proves
+    // the reloaded text, the "(u to restore)" hint and the `[+]` dirty marker
+    // all reach the painted screen, not just `Engine` state.
+    // ─────────────────────────────────────────────────────────────────────────
+    mod undoable_disk_reload_2341 {
+        use super::*;
+
+        fn ctrl_key(c: char) -> quadraui::UiEvent {
+            quadraui::UiEvent::KeyPressed {
+                key: quadraui::Key::Char(c),
+                modifiers: quadraui::Modifiers {
+                    ctrl: true,
+                    ..quadraui::Modifiers::default()
+                },
+                repeat: false,
+            }
+        }
+
+        #[test]
+        fn autoread_reload_from_disk_is_undoable_via_shell_app() {
+            let dir = std::env::temp_dir().join(format!(
+                "vimcode_test_2341_reload_{}_{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            std::fs::create_dir_all(&dir).expect("create fixture dir");
+            let path = dir.join("fixture.txt");
+            std::fs::write(&path, "original text\n").expect("write fixture file");
+
+            let mut engine = plain_engine();
+            engine.new_tab(Some(&path));
+            let mut h = harness_no_sidebar(engine);
+            let driver = &mut h.driver;
+
+            // A fresh `Engine`'s first idle tick reloads settings from disk
+            // (see the sibling `lsp_diagnostic_hover_dwell_paints_popup_via_
+            // mouse_move_1750` test's identical comment) — that reload
+            // replaces the whole `settings` struct, so `autoread` has to be
+            // (re-)confirmed after this first tick rather than before it.
+            driver.tick();
+            {
+                let mut engine = h.engine.borrow_mut();
+                engine.settings.autoread = true;
+            }
+
+            assert!(
+                driver.screen_has("original text"),
+                "precondition: the fixture's original text must paint; screen:\n{}",
+                driver.screen()
+            );
+
+            // An external tool throws the buffer's on-disk twin away.
+            std::fs::write(&path, "changed on disk\n").expect("overwrite fixture file");
+            {
+                let mut engine = h.engine.borrow_mut();
+                let bid = engine.active_buffer_id();
+                engine.buffer_manager.get_mut(bid).unwrap().file_mtime =
+                    Some(std::time::SystemTime::UNIX_EPOCH);
+            }
+
+            // `Engine::poll_idle` debounces the disk-change check to once
+            // every 2 real seconds (`idle_last_file_check`, private to
+            // `Engine` and not reset by the settings-reload tick above) —
+            // outrun it rather than reaching into `Engine` for a seam that
+            // exists nowhere else.
+            std::thread::sleep(std::time::Duration::from_millis(2100));
+            driver.tick();
+            let screen = driver.screen();
+            assert!(
+                screen.contains("changed on disk"),
+                "the poll must reload the new on-disk text onto the screen; \
+                 screen:\n{screen}"
+            );
+            assert!(
+                screen.contains("reloaded from disk") && screen.contains("u to restore"),
+                "the autoread message, with its undo hint, must reach the \
+                 painted status line; screen:\n{screen}"
+            );
+            assert!(
+                !screen.contains("[+]"),
+                "a reload that matches disk must not leave the buffer marked \
+                 modified; screen:\n{screen}"
+            );
+
+            driver.type_text("u");
+            let screen = driver.screen();
+            assert!(
+                screen.contains("original text"),
+                "`u` must restore the pre-reload text onto the screen; \
+                 screen:\n{screen}"
+            );
+            assert!(
+                screen.contains("[+]"),
+                "restoring the pre-reload text (now differing from disk) \
+                 must paint the `[+]` modified marker; screen:\n{screen}"
+            );
+
+            driver.dispatch(ctrl_key('r'));
+            let screen = driver.screen();
+            assert!(
+                screen.contains("changed on disk"),
+                "`<C-r>` must redo back to the reloaded on-disk text; \
+                 screen:\n{screen}"
+            );
+            assert!(
+                !screen.contains("[+]"),
+                "redoing back onto disk's own text must clear the modified \
+                 marker again; screen:\n{screen}"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }

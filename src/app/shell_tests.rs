@@ -168,6 +168,86 @@ mod portable_entry_point_tests {
         let _ = std::fs::remove_file(&tmp);
     }
 
+    /// Mirrors `src/tui_main/app_on_tui_tests.rs`'s
+    /// `undoable_disk_reload_2341::autoread_reload_from_disk_is_undoable_via_shell_app`
+    /// for the GTK shell: `handle_poll_tick` reaches `Engine::check_file_changes`
+    /// through the same `render::run_shared_tick_chores` → `Engine::poll_idle`
+    /// chore list TUI's own `tick` runs (see that function's header comment),
+    /// so a disk reload is one undoable step on this backend too.
+    ///
+    /// A state assertion, not a painted-pixel one — same reasoning as
+    /// `handle_poll_tick_reloads_settings_changed_on_disk` just above: no
+    /// `GtkDriver` pump for `AppLogic::tick` exists at the pinned quadraui
+    /// rev, so this drives `handle_poll_tick` directly and reads
+    /// `engine.buffer()` / `engine.dirty()` / `engine.message`, the exact
+    /// state every frame paints unmodified.
+    #[cfg(feature = "gui")]
+    #[test]
+    fn handle_poll_tick_reload_from_disk_is_undoable() {
+        let dir = std::env::temp_dir().join(format!(
+            "vimcode_test_2341_gtk_reload_{:?}",
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create fixture dir");
+        let path = dir.join("fixture.txt");
+        std::fs::write(&path, "original text\n").expect("write fixture file");
+
+        let mut inner = Engine::new_for_test();
+        inner.new_tab(Some(&path));
+        let engine = Rc::new(RefCell::new(inner));
+        let mut app = App::new_headless(Rc::clone(&engine));
+        let mut backend = quadraui::gtk::GtkBackend::new();
+
+        // First tick, to get past any one-shot startup chores — mirrors the
+        // sibling TUI driver test's identical settings-reload precaution.
+        app.handle_poll_tick(&mut backend);
+        engine.borrow_mut().settings.autoread = true;
+
+        // An external tool throws the buffer's on-disk twin away.
+        std::fs::write(&path, "changed on disk\n").expect("overwrite fixture file");
+        {
+            let mut e = engine.borrow_mut();
+            let bid = e.active_buffer_id();
+            e.buffer_manager.get_mut(bid).unwrap().file_mtime =
+                Some(std::time::SystemTime::UNIX_EPOCH);
+        }
+
+        // `Engine::poll_idle` debounces the disk-change check to once every
+        // 2 real seconds (`idle_last_file_check`, private to `Engine`) —
+        // outrun it rather than reaching into `Engine` for a seam that
+        // exists nowhere else.
+        std::thread::sleep(std::time::Duration::from_millis(2100));
+        app.handle_poll_tick(&mut backend);
+
+        assert_eq!(engine.borrow().buffer().to_string(), "changed on disk\n");
+        assert!(
+            engine.borrow().message.contains("reloaded from disk")
+                && engine.borrow().message.contains("u to restore"),
+            "got: {}",
+            engine.borrow().message
+        );
+        assert!(
+            !engine.borrow().dirty(),
+            "freshly reloaded text matches disk — not modified"
+        );
+
+        engine.borrow_mut().undo();
+        assert_eq!(engine.borrow().buffer().to_string(), "original text\n");
+        assert!(
+            engine.borrow().dirty(),
+            "restored pre-reload text differs from disk — modified"
+        );
+
+        engine.borrow_mut().redo();
+        assert_eq!(engine.borrow().buffer().to_string(), "changed on disk\n");
+        assert!(
+            !engine.borrow().dirty(),
+            "redoing back onto disk's own text clears the modified flag again"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// `App::handle_poll_tick` and [`App::window_minimize`] route through
     /// `Backend::window()` rather than the GTK-only `self.window`/
     /// `PlatformWindowHandle` seam. That seam is `None` on macOS and Win-GUI,
