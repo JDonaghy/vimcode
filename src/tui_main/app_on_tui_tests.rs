@@ -12598,6 +12598,133 @@ mod tests {
     }
 
     // ─────────────────────────────────────────────────────────────────────────
+    // Rename-onto-existing-name refusal (#2358): `Engine::rename_file` must
+    // check the destination before calling `std::fs::rename`, and the
+    // explorer's inline rename UI must keep editing open on that specific
+    // conflict instead of closing the session as if the rename had gone
+    // through.
+    // ─────────────────────────────────────────────────────────────────────────
+    mod explorer_rename_conflict_2358 {
+        use super::*;
+
+        /// One scratch directory containing two files with distinct
+        /// content, the Explorer sidebar open and showing them both.
+        fn engine_with_two_files(
+            tag: &str,
+            name_a: &str,
+            content_a: &[u8],
+            name_b: &str,
+            content_b: &[u8],
+        ) -> (crate::core::Engine, std::path::PathBuf) {
+            let dir = std::env::temp_dir().join(format!(
+                "vimcode_test_2358_{tag}_{}_{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(name_a), content_a).unwrap();
+            std::fs::write(dir.join(name_b), content_b).unwrap();
+
+            let mut engine = plain_engine();
+            engine.cwd = dir.clone();
+            engine.explorer_expanded.insert(dir.clone());
+            engine.explorer_rebuild_rows();
+            engine.session.explorer_visible = true;
+            engine.app_shell.show_panel(&quadraui::WidgetId::new(
+                crate::core::engine::sidebar::PANEL_EXPLORER,
+            ));
+            (engine, dir)
+        }
+
+        /// Renaming `aa2358` onto the already-existing `bb2358` must leave
+        /// `bb2358`'s content untouched, refuse the rename, and keep the
+        /// inline rename box open with the typed text rather than silently
+        /// closing the edit session.
+        #[test]
+        fn rename_onto_existing_name_is_refused_and_box_stays_open_via_shell_app() {
+            let (engine, dir) =
+                engine_with_two_files("refuse", "aa2358", b"content-aa", "bb2358", b"content-bb");
+            let mut h = harness(engine);
+
+            h.driver.click_text("aa2358");
+            h.driver.type_text("r");
+            assert!(
+                h.engine.borrow().explorer_tree.borrow().is_editing(),
+                "'r' must start the tree's inline rename; screen:\n{}",
+                h.driver.screen()
+            );
+            h.driver.type_text("bb2358");
+            h.driver.press_named(quadraui::NamedKey::Enter);
+
+            assert!(
+                h.engine.borrow().explorer_tree.borrow().is_editing(),
+                "a rename onto an existing name must keep the rename box \
+                 open instead of closing the edit session; screen:\n{}",
+                h.driver.screen()
+            );
+            assert!(
+                h.engine.borrow().message.contains("already exists"),
+                "the message must name the conflict; got {:?}",
+                h.engine.borrow().message
+            );
+
+            let bb_contents = std::fs::read(dir.join("bb2358")).unwrap();
+            assert_eq!(
+                bb_contents, b"content-bb",
+                "the existing destination file must not be replaced"
+            );
+            assert!(
+                dir.join("aa2358").exists(),
+                "the source file must still exist after a refused rename"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// A case-only rename (`foo2358` -> `Foo2358`) is not a conflict
+        /// with itself: on a case-insensitive filesystem the destination
+        /// "exists" only because it is the very file being renamed, so it
+        /// must still succeed rather than being refused as if some other
+        /// file were in the way.
+        #[test]
+        fn rename_case_only_still_succeeds_via_shell_app() {
+            let (engine, dir) = engine_with_two_files(
+                "caseonly",
+                "foo2358",
+                b"content-foo",
+                "other2358",
+                b"content-other",
+            );
+            let mut h = harness(engine);
+
+            h.driver.click_text("foo2358");
+            h.driver.type_text("r");
+            h.driver.type_text("Foo2358");
+            h.driver.press_named(quadraui::NamedKey::Enter);
+
+            assert!(
+                !h.engine.borrow().explorer_tree.borrow().is_editing(),
+                "a case-only rename must succeed and close the rename box; \
+                 screen:\n{}",
+                h.driver.screen()
+            );
+            let entries: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .collect();
+            assert!(
+                entries.iter().any(|n| n.eq_ignore_ascii_case("Foo2358")),
+                "the file must still exist under its (possibly re-cased) \
+                 name; dir contains {entries:?}"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
     // `.` after an insert that contained a cursor key
     // ─────────────────────────────────────────────────────────────────────────
     mod dot_repeat_insert_cursor_key_2293 {
