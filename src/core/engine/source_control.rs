@@ -349,28 +349,50 @@ impl Engine {
     }
 
     /// Post-discard status message for the repo-relative `discarded`
-    /// paths: names the file(s) and, when a copy was actually kept, how
-    /// to get the work back via `:LocalHistory`. Empty when nothing was
-    /// discarded, so a no-op discard-all doesn't clobber an unrelated
-    /// status message.
-    fn discard_result_message(&self, dir: &Path, discarded: &[String]) -> String {
+    /// paths: names the file(s) and, for those a copy was actually kept
+    /// of, how to get the work back via `:LocalHistory`. `uncaptured`
+    /// holds the absolute paths whose copy could not be saved (the user
+    /// discarded them via "Discard Anyway"); they get no restore hint.
+    /// Empty when nothing was discarded, so a no-op discard-all doesn't
+    /// clobber an unrelated status message.
+    fn discard_result_message(
+        &self,
+        dir: &Path,
+        discarded: &[String],
+        uncaptured: &[PathBuf],
+    ) -> String {
         let Some(first) = discarded.first() else {
             return String::new();
         };
-        let hint = || self.local_history_hint_path(&dir.join(first));
+        let active = self.local_history_active();
+        let is_captured = |p: &String| active && !uncaptured.contains(&dir.join(p));
         match discarded.len() {
             1 => {
                 let name = first.rsplit('/').next().unwrap_or(first);
-                if self.local_history_active() {
-                    format!("Discarded {name} (:LocalHistory {} to restore)", hint())
+                if is_captured(first) {
+                    let hint = self.local_history_hint_path(&dir.join(first));
+                    format!("Discarded {name} (:LocalHistory {hint} to restore)")
                 } else {
                     format!("Discarded {name}")
                 }
             }
-            n if self.local_history_active() => {
-                format!("Discarded {n} files (restore each with :LocalHistory {{path}})")
+            n => {
+                let lost: Vec<String> = discarded
+                    .iter()
+                    .filter(|p| !is_captured(p))
+                    .map(|p| self.local_history_hint_path(&dir.join(p)))
+                    .collect();
+                if !active || lost.len() == n {
+                    format!("Discarded {n} files")
+                } else if lost.is_empty() {
+                    format!("Discarded {n} files (restore each with :LocalHistory {{path}})")
+                } else {
+                    format!(
+                        "Discarded {n} files (restore each with :LocalHistory {{path}}; no copy kept of: {})",
+                        lost.join(", ")
+                    )
+                }
             }
-            n => format!("Discarded {n} files"),
         }
     }
 
@@ -421,6 +443,7 @@ impl Engine {
         if forced {
             self.pending_sc_discard_force = None;
         }
+        let mut uncaptured = Vec::new();
         if self.local_history_active() {
             let abs_paths: Vec<PathBuf> = paths.iter().map(|p| dir.join(p)).collect();
             // Check-only pass first: a cancel on the second dialog must
@@ -433,12 +456,12 @@ impl Engine {
                 self.show_discard_uncapturable_dialog(&names);
                 return;
             }
-            self.capture_before_discard(&abs_paths, true);
+            uncaptured = self.capture_before_discard(&abs_paths, true);
         }
         match git::discard_paths(&dir, &paths) {
             Ok(()) => {
                 if !paths.is_empty() {
-                    self.message = self.discard_result_message(&dir, &paths);
+                    self.message = self.discard_result_message(&dir, &paths, &uncaptured);
                 }
             }
             Err(e) => self.message = format!("discard all: {e}"),
@@ -811,6 +834,7 @@ impl Engine {
         if forced {
             self.pending_sc_discard_force = None;
         }
+        let mut uncaptured = Vec::new();
         if self.local_history_active() {
             let abs_path = dir.join(path);
             let failed = self.capture_before_discard(std::slice::from_ref(&abs_path), false);
@@ -820,7 +844,7 @@ impl Engine {
                 self.show_discard_uncapturable_dialog(&names);
                 return;
             }
-            self.capture_before_discard(std::slice::from_ref(&abs_path), true);
+            uncaptured = self.capture_before_discard(std::slice::from_ref(&abs_path), true);
         }
         match git::discard_path(&dir, path) {
             Ok(()) => {
@@ -834,8 +858,11 @@ impl Engine {
                 if let Some(bid) = self.buffer_manager.find_by_path(path) {
                     self.reload_buffer_from_disk(bid);
                 }
-                self.message =
-                    self.discard_result_message(&dir, std::slice::from_ref(&path.to_string()));
+                self.message = self.discard_result_message(
+                    &dir,
+                    std::slice::from_ref(&path.to_string()),
+                    &uncaptured,
+                );
             }
             Err(e) => self.message = format!("discard: {e}"),
         }
