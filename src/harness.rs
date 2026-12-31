@@ -12139,6 +12139,10 @@ mod local_history_picker {
             screen_row_has(driver, "beta version") && !screen_row_has(driver, "alpha version"),
             "`u` must return to the newer text"
         );
+        assert!(
+            !screen_row_has(driver, "[+]"),
+            "`u` undoing the restore must clear the unsaved-change marker"
+        );
         let _ = std::fs::remove_dir_all(scratch_dir("vimcode_test_local_history_picker"));
     }
 

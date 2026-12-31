@@ -16,10 +16,13 @@
 //!     <unix-ms>-<pid>-<seq>.hist         one file per entry
 //! ```
 //!
-//! Each entry carries a small header (original path, reason, timestamp)
-//! followed by the raw text. The header's path is what entries are matched
-//! on, so two paths whose hashes collide never see each other's history.
-//! Entry file names embed the writing process's PID and a per-process
+//! Each entry carries a small header (original path, reason, timestamp,
+//! body length) followed by the raw text. The path is stored as a lossless
+//! hex encoding of its raw bytes, so a non-UTF-8 path or one containing a
+//! newline still round-trips; it's what entries are matched on, so two
+//! paths whose hashes collide never see each other's history. Listing
+//! reads only this header, bounded, never the body. Entry file names
+//! embed the writing process's PID and a per-process
 //! sequence number, so two vimcode processes recording history for the same
 //! file at the same millisecond never overwrite each other. Every entry is
 //! written to a temporary file and renamed into place, so a reader never
@@ -35,14 +38,51 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// First line of every entry file.
-const MAGIC: &str = "VIMCODE_LOCAL_HISTORY_V1";
+/// First line of an entry written by the original format: `path: ` is
+/// `canonical.display()`, lossy for non-UTF-8 paths and ambiguous for a
+/// path containing a newline. Still read so entries already on disk stay
+/// listed and restorable.
+const MAGIC_V1: &str = "VIMCODE_LOCAL_HISTORY_V1";
+
+/// First line of every entry this module writes: `path-hex: ` is the
+/// lossless hex encoding of the path's raw bytes ([`encode_path_hex`]), and
+/// `len: ` is the body's byte length, read to skip a body read on dedupe
+/// when the new content's length differs.
+const MAGIC_V2: &str = "VIMCODE_LOCAL_HISTORY_V2";
 
 /// File extension of a finished entry.
 const ENTRY_EXT: &str = "hist";
 
+/// Bytes of an entry read while looking for its header. Generous for any
+/// real path and the handful of header lines, far below an entry's body
+/// (up to `localhistorymaxfilesize`), so a corrupt or truncated entry is
+/// never read in full just to decide it's unreadable.
+const HEADER_READ_LIMIT: u64 = 16 * 1024;
+
 /// Entries older than this are removed by [`cleanup_older_than`].
 pub const MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// Counts calls to [`read_content`], the only function that reads an
+/// entry's body, on the current thread. Tests use this to prove
+/// `record()` stays off the body on the common path; thread-local so it
+/// isn't perturbed by other tests' bodies read concurrently on other
+/// threads.
+#[cfg(test)]
+thread_local! {
+    static BODY_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The current thread's [`BODY_READS`] count.
+#[cfg(test)]
+fn body_reads() -> u64 {
+    BODY_READS.with(|c| c.get())
+}
+
+/// Resets the current thread's [`BODY_READS`] count to `0`.
+#[cfg(test)]
+fn reset_body_reads() {
+    BODY_READS.with(|c| c.set(0));
+}
 
 /// Per-process sequence number, part of every entry's file name.
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -127,6 +167,10 @@ pub struct Entry {
     pub reason: Reason,
     /// Milliseconds since the Unix epoch.
     pub timestamp_ms: u64,
+    /// The body's byte length, from the header's `len: ` line. `None` for
+    /// an entry written in the original format, which never recorded it;
+    /// such an entry's body must be read to compare it for dedupe.
+    content_len: Option<u64>,
     pid: u32,
     seq: u64,
 }
@@ -214,9 +258,19 @@ pub fn record(
     }
     let canonical = canonical_key(path);
     let dir = dir_for(root, &canonical);
+    // One listing serves both the dedupe check and the cap below; an entry
+    // a concurrent process adds after this point is caught on the next
+    // call instead.
     let existing = list_in(&dir, &canonical);
     if let Some(newest) = existing.first() {
-        if read_content(&newest.file).as_deref() == Some(content) {
+        // An original-format entry never recorded its length, so it must
+        // still be read to compare; a current-format entry whose length
+        // already differs can't be equal, so its body is never read.
+        let lengths_could_match = match newest.content_len {
+            Some(len) => len == content.len() as u64,
+            None => true,
+        };
+        if lengths_could_match && read_content(&newest.file).as_deref() == Some(content) {
             return Ok(false);
         }
     }
@@ -231,10 +285,11 @@ pub fn record(
     let tmp_path = dir.join(format!("{name}.tmp"));
     let write = (|| -> io::Result<()> {
         let mut f = create_private_file(&tmp_path)?;
-        writeln!(f, "{MAGIC}")?;
-        writeln!(f, "path: {}", canonical.display())?;
+        writeln!(f, "{MAGIC_V2}")?;
+        writeln!(f, "path-hex: {}", encode_path_hex(&canonical))?;
         writeln!(f, "reason: {}", reason.as_token())?;
         writeln!(f, "time: {ts}")?;
+        writeln!(f, "len: {}", content.len())?;
         writeln!(f, "---")?;
         f.write_all(content.as_bytes())?;
         f.sync_all()?;
@@ -246,10 +301,12 @@ pub fn record(
         return Err(e);
     }
 
-    // Enforce the cap over everything now present, including entries a
-    // concurrent process may have added.
-    let all = list_in(&dir, &canonical);
-    for old in all.iter().skip(cfg.max_entries) {
+    // Enforce the cap over `existing` plus the entry just written, which is
+    // always the newest. An entry a concurrent process added after
+    // `existing` was listed is trimmed on that process's or the next call's
+    // listing instead of this one.
+    let keep_old = cfg.max_entries.saturating_sub(1);
+    for old in existing.iter().skip(keep_old) {
         let _ = fs::remove_file(&old.file);
     }
     Ok(true)
@@ -287,24 +344,44 @@ fn parse_name(file: &Path) -> Option<(u64, u32, u64)> {
     Some((ts, pid, seq))
 }
 
+/// Read just the header of an entry file, without touching its body: at
+/// most [`HEADER_READ_LIMIT`] bytes, so a corrupt or very large entry costs
+/// a bounded read rather than the whole file. `None` if the file can't be
+/// opened, has no `\n---\n` delimiter within that span, or isn't valid
+/// UTF-8 up to the delimiter.
+fn read_header_text(file: &Path) -> Option<String> {
+    use std::io::Read;
+    let f = fs::File::open(file).ok()?;
+    let mut buf = Vec::new();
+    f.take(HEADER_READ_LIMIT).read_to_end(&mut buf).ok()?;
+    let delim_at = buf.windows(5).position(|w| w == b"\n---\n")?;
+    buf.truncate(delim_at);
+    String::from_utf8(buf).ok()
+}
+
 fn read_header(file: &Path) -> Option<Entry> {
     let (_, pid, seq) = parse_name(file)?;
-    let data = fs::read_to_string(file).ok()?;
-    let (header, _) = data.split_once("\n---\n")?;
+    let header = read_header_text(file)?;
     let mut lines = header.lines();
-    if lines.next()? != MAGIC {
+    let magic = lines.next()?;
+    if magic != MAGIC_V1 && magic != MAGIC_V2 {
         return None;
     }
     let mut original_path = None;
     let mut reason = None;
     let mut timestamp_ms = None;
+    let mut content_len = None;
     for line in lines {
         if let Some(v) = line.strip_prefix("path: ") {
             original_path = Some(PathBuf::from(v));
+        } else if let Some(v) = line.strip_prefix("path-hex: ") {
+            original_path = decode_path_hex(v);
         } else if let Some(v) = line.strip_prefix("reason: ") {
             reason = Reason::from_token(v);
         } else if let Some(v) = line.strip_prefix("time: ") {
             timestamp_ms = v.parse().ok();
+        } else if let Some(v) = line.strip_prefix("len: ") {
+            content_len = v.parse().ok();
         }
     }
     Some(Entry {
@@ -312,6 +389,7 @@ fn read_header(file: &Path) -> Option<Entry> {
         original_path: original_path?,
         reason: reason?,
         timestamp_ms: timestamp_ms?,
+        content_len,
         pid,
         seq,
     })
@@ -319,9 +397,94 @@ fn read_header(file: &Path) -> Option<Entry> {
 
 /// The stored text of an entry, or `None` if it can't be read.
 pub fn read_content(entry_file: &Path) -> Option<String> {
+    #[cfg(test)]
+    BODY_READS.with(|c| c.set(c.get() + 1));
     let data = fs::read_to_string(entry_file).ok()?;
     let (header, body) = data.split_once("\n---\n")?;
-    header.starts_with(MAGIC).then(|| body.to_string())
+    let magic = header.lines().next();
+    (magic == Some(MAGIC_V1) || magic == Some(MAGIC_V2)).then(|| body.to_string())
+}
+
+/// Hex-encode `path`'s raw bytes losslessly: every path the OS allows,
+/// including non-UTF-8 paths and paths containing a newline, round-trips
+/// through [`decode_path_hex`].
+fn encode_path_hex(path: &Path) -> String {
+    hex_encode(&path_to_bytes(path))
+}
+
+/// Inverse of [`encode_path_hex`]. `None` for malformed hex or bytes that
+/// can't be decoded on this platform.
+fn decode_path_hex(s: &str) -> Option<PathBuf> {
+    bytes_to_path(&hex_decode(s)?)
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+/// Inverse of [`hex_encode`]. `None` for anything that isn't lowercase or
+/// uppercase hex of even length — never panics on malformed input.
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    if !s.is_ascii() || !s.len().is_multiple_of(2) {
+        return None;
+    }
+    s.as_bytes()
+        .chunks_exact(2)
+        .map(|c| u8::from_str_radix(std::str::from_utf8(c).ok()?, 16).ok())
+        .collect()
+}
+
+/// The raw bytes of a path, in a platform-specific but fully specified and
+/// lossless encoding (never the opaque, Rust-version-tied `OsStr` encoded
+/// bytes): UTF-8-superset bytes on Unix, UTF-16-superset code units on
+/// Windows. [`bytes_to_path`] is the exact inverse on the same platform.
+#[cfg(unix)]
+fn path_to_bytes(path: &Path) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    path.as_os_str().as_bytes().to_vec()
+}
+
+#[cfg(unix)]
+fn bytes_to_path(bytes: &[u8]) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+}
+
+#[cfg(windows)]
+fn path_to_bytes(path: &Path) -> Vec<u8> {
+    use std::os::windows::ffi::OsStrExt;
+    path.as_os_str()
+        .encode_wide()
+        .flat_map(|unit| unit.to_le_bytes())
+        .collect()
+}
+
+#[cfg(windows)]
+fn bytes_to_path(bytes: &[u8]) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    if !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let wide: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    Some(PathBuf::from(std::ffi::OsString::from_wide(&wide)))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn path_to_bytes(path: &Path) -> Vec<u8> {
+    path.to_string_lossy().into_owned().into_bytes()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn bytes_to_path(bytes: &[u8]) -> Option<PathBuf> {
+    String::from_utf8(bytes.to_vec()).ok().map(PathBuf::from)
 }
 
 /// Delete every entry under `root` whose timestamp is older than `max_age`
@@ -634,7 +797,7 @@ mod tests {
         fs::write(
             dir.join(format!("{ts:013}-4000000000-0.{ENTRY_EXT}")),
             format!(
-                "{MAGIC}\npath: {}\nreason: saved\ntime: {ts}\n---\ntheirs",
+                "{MAGIC_V1}\npath: {}\nreason: saved\ntime: {ts}\n---\ntheirs",
                 canonical.display()
             ),
         )
@@ -650,7 +813,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(
             dir.join(format!("0000000000001-1-0.{ENTRY_EXT}")),
-            format!("{MAGIC}\npath: /somewhere/else\nreason: saved\ntime: 1\n---\nforeign"),
+            format!("{MAGIC_V1}\npath: /somewhere/else\nreason: saved\ntime: 1\n---\nforeign"),
         )
         .unwrap();
         assert!(list(&root, &file).is_empty());
@@ -694,6 +857,42 @@ mod tests {
         let tmp = TempDir::new("home");
         let _g = crate::core::paths::set_test_home(tmp.path());
         assert!(default_dir().unwrap().starts_with(tmp.path()));
+    }
+
+    #[test]
+    fn record_into_full_history_reads_no_bodies_except_newest_when_lengths_match() {
+        let (_t, root, file) = setup();
+        let c = cfg(&root);
+        for i in 0..50 {
+            record(&c, &file, &format!("entry-{i:02}"), Reason::Saved).unwrap();
+        }
+        assert_eq!(list(&root, &file).len(), 50);
+
+        // A new length that can't match the newest entry's ("entry-49", 8
+        // bytes): dedupe never opens the newest's body, and the 50 header
+        // reads for the cap never touch any body either.
+        reset_body_reads();
+        assert!(record(&c, &file, "a much longer new entry", Reason::Saved).unwrap());
+        assert_eq!(
+            body_reads(),
+            0,
+            "no entry body should be read when the newest entry's length \
+             already rules out a dedupe match"
+        );
+        assert_eq!(list(&root, &file).len(), 50, "the cap still applies");
+
+        // Same length as the current newest entry but different text: only
+        // that one body may be read, and only once, to rule out dedupe.
+        let newest_len = read_content(&list(&root, &file)[0].file).unwrap().len();
+        reset_body_reads();
+        let same_len_text = "y".repeat(newest_len);
+        assert_ne!(same_len_text, "a much longer new entry");
+        assert!(record(&c, &file, &same_len_text, Reason::Saved).unwrap());
+        assert_eq!(
+            body_reads(),
+            1,
+            "only the newest entry's body may be read, and only once"
+        );
     }
 
     #[test]
@@ -749,5 +948,68 @@ mod tests {
         for e in list(&root, &file) {
             assert_eq!(e.original_path, canonical_key(&file));
         }
+    }
+
+    #[test]
+    fn v1_entry_is_still_listed_and_readable() {
+        let (_t, root, file) = setup();
+        let canonical = canonical_key(&file);
+        let dir = dir_for(&root, &canonical);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(format!("0000000000002-1-0.{ENTRY_EXT}")),
+            format!(
+                "{MAGIC_V1}\npath: {}\nreason: saved\ntime: 2\n---\nold-format",
+                canonical.display()
+            ),
+        )
+        .unwrap();
+        let entries = list(&root, &file);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].reason, Reason::Saved);
+        assert_eq!(read_content(&entries[0].file).unwrap(), "old-format");
+    }
+
+    #[test]
+    fn truncated_and_malformed_entries_are_skipped() {
+        let (_t, root, file) = setup();
+        let canonical = canonical_key(&file);
+        let dir = dir_for(&root, &canonical);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Truncated: no `\n---\n` delimiter at all.
+        fs::write(
+            dir.join(format!("0000000000001-1-0.{ENTRY_EXT}")),
+            format!(
+                "{MAGIC_V2}\npath-hex: {}\nreason: saved\ntime: 1",
+                encode_path_hex(&canonical)
+            ),
+        )
+        .unwrap();
+
+        // Malformed: a valid delimiter but an unrecognised magic line.
+        fs::write(
+            dir.join(format!("0000000000002-1-0.{ENTRY_EXT}")),
+            "NOT_A_VALID_MAGIC\npath-hex: 00\nreason: saved\ntime: 2\n---\nbody",
+        )
+        .unwrap();
+
+        // Non-UTF-8 bytes inside the header itself, ahead of the
+        // delimiter.
+        let mut bad = Vec::new();
+        bad.extend_from_slice(MAGIC_V2.as_bytes());
+        bad.extend_from_slice(b"\npath-hex: \xff\xfe\nreason: saved\ntime: 3\n---\nbody");
+        fs::write(dir.join(format!("0000000000003-1-0.{ENTRY_EXT}")), bad).unwrap();
+
+        assert!(
+            list(&root, &file).is_empty(),
+            "a truncated, malformed or non-UTF-8 entry must be skipped, not surfaced"
+        );
+        assert!(record(&cfg(&root), &file, "fresh", Reason::Saved).unwrap());
+        assert_eq!(
+            texts(&root, &file),
+            vec!["fresh"],
+            "a corrupt entry must not break recording or listing of valid ones"
+        );
     }
 }
