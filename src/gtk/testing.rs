@@ -5447,28 +5447,22 @@ mod tests {
             "fn main() {}\n",
             "the file must actually be discarded"
         );
+        h.driver.render();
         assert!(
-            {
-                let msg = h.engine.borrow().message.clone();
-                msg.contains("Discarded hello.rs") && msg.contains(":LocalHistory")
-            },
-            "the result message must say how to get the work back; got: {:?}",
-            h.engine.borrow().message
+            h.driver.screen_contains("Discarded hello.rs") && h.driver.screen_contains(":LocalHistory"),
+            "the result message must say how to get the work back; painted: {:?}",
+            h.driver.painted_texts()
         );
 
         h.engine
             .borrow_mut()
             .execute_command("LocalHistory hello.rs");
         h.engine.borrow_mut().picker_confirm();
+        h.driver.render();
         assert!(
-            h.engine
-                .borrow()
-                .active_buffer_state()
-                .buffer
-                .content
-                .to_string()
-                .contains("/* edited */"),
-            "restoring from local history must bring the discarded text back"
+            h.driver.screen_contains("/* edited */"),
+            "restoring from local history must bring the discarded text back; painted: {:?}",
+            h.driver.painted_texts()
         );
 
         let _ = std::fs::remove_dir_all(&dir);
