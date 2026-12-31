@@ -13149,8 +13149,13 @@ mod tests {
 
             let mut h = harness(engine);
             h.driver.render();
+            // The tab bar paints every open tab's label regardless of which
+            // is active, so `screen_contains("dirty2360.txt")` would be true
+            // either way. Only the active tab's body text is painted in the
+            // single editor pane, so check that instead.
             assert!(
-                h.driver.screen_contains("dirty2360.txt"),
+                h.driver.screen_contains("dirty content")
+                    && !h.driver.screen_contains("clean content"),
                 "precondition: dirty2360.txt (opened last) must be the \
                  active tab; screen:\n{}",
                 h.driver.screen()
@@ -13198,22 +13203,29 @@ mod tests {
                 "`:w` must not recreate the old folder at its pre-rename path"
             );
 
-            // Cycle to the other (clean) tab — bounded by the tab count so
-            // a wiring regression fails loudly instead of looping forever
-            // — and write it too: its `file_path` must have followed the
-            // rename exactly like the dirty buffer's did.
+            // Cycle to the other (clean) tab with the real `gt` keystroke —
+            // bounded by the tab count so a wiring regression fails loudly
+            // instead of looping forever — and write it too: its
+            // `file_path` must have followed the rename exactly like the
+            // dirty buffer's did. Detect arrival the same way as the
+            // precondition above: by the active tab's body text, since the
+            // tab bar paints both labels regardless of which tab is active
+            // and would make this loop exit on the very first iteration
+            // without ever pressing `gt`.
             let tabs_len = h.engine.borrow().active_group().tabs.len();
             for _ in 0..tabs_len {
-                if h.driver.screen_contains("clean2360.txt") {
+                if h.driver.screen_contains("clean content") && !h.driver.screen_contains("EDITED")
+                {
                     break;
                 }
-                h.engine.borrow_mut().prev_tab();
+                h.driver.type_char('g');
+                h.driver.type_char('t');
                 h.driver.render();
             }
             assert!(
-                h.driver.screen_contains("clean2360.txt"),
-                "clean2360.txt's tab must still be reachable after the \
-                 rename; screen:\n{}",
+                h.driver.screen_contains("clean content") && !h.driver.screen_contains("EDITED"),
+                "clean2360.txt's tab must still be reachable (via `gt`) \
+                 after the rename; screen:\n{}",
                 h.driver.screen()
             );
 
