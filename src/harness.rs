@@ -1488,6 +1488,14 @@ pub const SCENARIO_REGISTRY: &[ScenarioMeta] = &[
         issue: Some(2195),
         description: "Escape in the move dialog keeps the file, as clicking Cancel does",
     },
+    ScenarioMeta {
+        name: "save_twice_restore_older_and_undo",
+        area: FeatureArea::FileOps,
+        driver_cap: DriverCap::TextOnly,
+        backends: BackendSet::ALL_MACRO,
+        issue: Some(2342),
+        description: ":LocalHistory lists both saved versions, restores the older one as an unsaved change, and u brings the newer text back",
+    },
 ];
 
 /// Print the human-readable scenario table to stdout.
