@@ -17009,6 +17009,18 @@ mod explorer_rename_conflict_2358 {
             "the message must name the conflict; got {:?}",
             h.engine.borrow().message
         );
+        assert!(
+            h.driver.screen_has("already exists"),
+            "the status line must render the conflict message where the \
+             user can see it, not just set `engine.message`; painted: {:?}",
+            h.driver.painted_texts()
+        );
+        assert!(
+            h.driver.screen_has("bb2358gtk"),
+            "the reopened rename box must still show the name the user \
+             typed; painted: {:?}",
+            h.driver.painted_texts()
+        );
 
         let bb_contents = std::fs::read(dir.join("bb2358gtk")).unwrap();
         assert_eq!(
@@ -17050,6 +17062,12 @@ mod explorer_rename_conflict_2358 {
              painted: {:?}",
             h.driver.painted_texts()
         );
+        assert!(
+            !h.driver.screen_has("already exists"),
+            "a case-only rename must not be reported as a conflict; \
+             painted: {:?}",
+            h.driver.painted_texts()
+        );
         let entries: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
             .filter_map(|e| e.ok())
@@ -17059,6 +17077,12 @@ mod explorer_rename_conflict_2358 {
             entries.iter().any(|n| n.eq_ignore_ascii_case("Foo2358gtk")),
             "the file must still exist under its (possibly re-cased) name; \
              dir contains {entries:?}"
+        );
+        assert!(
+            h.driver.screen_has("Foo2358gtk"),
+            "the tree row must render the file under its new name; \
+             painted: {:?}",
+            h.driver.painted_texts()
         );
 
         let _ = std::fs::remove_dir_all(&dir);
