@@ -5449,7 +5449,8 @@ mod tests {
         );
         h.driver.render();
         assert!(
-            h.driver.screen_contains("Discarded hello.rs") && h.driver.screen_contains(":LocalHistory"),
+            h.driver.screen_contains("Discarded hello.rs")
+                && h.driver.screen_contains(":LocalHistory"),
             "the result message must say how to get the work back; painted: {:?}",
             h.driver.painted_texts()
         );

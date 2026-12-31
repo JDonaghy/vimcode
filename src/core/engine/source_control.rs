@@ -284,17 +284,18 @@ impl Engine {
         let cfg = self.local_history_config();
         let mut failed = Vec::new();
         for path in abs_paths {
-            if !path.exists() {
+            let Ok(metadata) = std::fs::metadata(path) else {
+                // Doesn't exist (or isn't readable) — nothing to capture.
+                continue;
+            };
+            if metadata.len() > cfg.max_file_size {
+                failed.push(path.clone());
                 continue;
             }
             let Ok(content) = std::fs::read_to_string(path) else {
                 failed.push(path.clone());
                 continue;
             };
-            if content.len() as u64 > cfg.max_file_size {
-                failed.push(path.clone());
-                continue;
-            }
             if local_history::record(&cfg, path, &content, local_history::Reason::BeforeDiscard)
                 .is_err()
             {
