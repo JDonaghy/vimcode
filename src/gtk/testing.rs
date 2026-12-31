@@ -17089,6 +17089,353 @@ mod explorer_rename_conflict_2358 {
     }
 }
 
+/// Move-onto-existing-name: the "Confirm Replace" dialog, replacing via
+/// trash — the GTK twin of `app_on_tui_tests.rs`'s
+/// `move_replace_conflict_2359` module: same scenario shapes, same engine
+/// fixture pattern, driven over `GtkDriver` instead of `TuiDriver`.
+///
+/// Both "Confirm Move" and "Confirm Replace" are buttons-only dialogs (no
+/// `DialogTable`, no text input), so on GTK they are natively-expressible
+/// (`App::render_content`'s edge-trigger check, `src/app/shell.rs`) and
+/// never paint in-canvas — this module drives them the established way
+/// for this exact dialog shape (see `native_dialog_presented_exactly_once_
+/// across_repeated_frames` and `confirm_sc_discard`'s test above): through
+/// `pending_native_dialog`'s queued `MessageDialogOptions` and
+/// `Engine::dialog_click_button`, the same mapping `App::
+/// run_pending_native_dialog` uses for a real native response. The
+/// "Move file" text-input dialog carries a `DialogInput`, so it stays
+/// in-canvas and is driven through the ordinary `GtkDriver` click/key path
+/// instead.
+#[cfg(test)]
+mod move_replace_conflict_2359 {
+    use super::harness;
+    use crate::core::Engine;
+    use quadraui::testing::ConformanceDriver;
+
+    fn plain_engine() -> Engine {
+        let mut engine = Engine::new_for_test();
+        engine.settings.use_nerd_fonts = Some(false);
+        engine
+    }
+
+    /// A scratch directory with `foo.txt` at top level and a `sub/`
+    /// subdirectory already containing its own `foo.txt` with different
+    /// content — a move-into-`sub/` conflict.
+    fn scratch_move_conflict(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "vimcode_test_2359_gtk_{tag}_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("foo.txt"), b"src-content").unwrap();
+        std::fs::write(dir.join("sub").join("foo.txt"), b"existing-content").unwrap();
+        dir
+    }
+
+    /// An engine rooted at `dir`, the Explorer open and rebuilt with `dir`
+    /// and `dir/sub` expanded so every row in `scratch_move_conflict`
+    /// paints (needed only by the drag-and-drop test, which locates rows
+    /// by path).
+    fn engine_with_explorer(dir: &std::path::Path) -> Engine {
+        let mut engine = plain_engine();
+        engine.cwd = dir.to_path_buf();
+        engine.explorer_expanded.insert(dir.to_path_buf());
+        engine.explorer_expanded.insert(dir.join("sub"));
+        engine.explorer_rebuild_rows();
+        engine.session.explorer_visible = true;
+        engine.app_shell.show_panel(&quadraui::WidgetId::new(
+            crate::core::engine::sidebar::PANEL_EXPLORER,
+        ));
+        engine
+    }
+
+    #[test]
+    fn move_conflict_replace_queues_trash_then_move_via_gtk_driver() {
+        let dir = scratch_move_conflict("replace");
+        let src = dir.join("foo.txt");
+        let dest_dir = dir.join("sub");
+        let existing = dest_dir.join("foo.txt");
+
+        let mut engine = plain_engine();
+        engine.cwd = dir.clone();
+        engine.confirm_move_file(&src, &dest_dir);
+        let mut h = harness(engine, 1200, 800);
+
+        assert!(
+            h.dialog_layout.borrow().is_none(),
+            "a buttons-only dialog must not paint in-canvas"
+        );
+        let opts = h
+            .pending_native_dialog
+            .take()
+            .expect("the move confirmation must queue a native present");
+        assert_eq!(opts.title, "Confirm Move");
+        assert!(
+            opts.body.contains("foo.txt"),
+            "the native dialog body must name the file; got {opts:?}"
+        );
+
+        // `GtkDriver` never pumps a live native `AlertDialog` window, so the
+        // human's button choice is simulated the same way `App::
+        // run_pending_native_dialog` maps a real one back. Button 0 is "Yes".
+        h.native_dialog_shown.set(false);
+        h.engine.borrow_mut().dialog_click_button(0);
+        h.driver.render();
+
+        assert!(
+            h.dialog_layout.borrow().is_none(),
+            "the replace dialog is also buttons-only and must not paint in-canvas"
+        );
+        let opts2 = h.pending_native_dialog.take().expect(
+            "a move onto an existing file must open \"Confirm Replace\" as a second native present instead of silently overwriting it",
+        );
+        assert_eq!(opts2.title, "Confirm Replace");
+        assert!(
+            opts2.body.contains("foo.txt"),
+            "the replace dialog must name the conflicting file; got {opts2:?}"
+        );
+
+        // Button 0 is "Replace".
+        h.native_dialog_shown.set(false);
+        h.engine.borrow_mut().dialog_click_button(0);
+
+        assert!(
+            src.exists() && existing.exists(),
+            "the move must not happen inline -- trashing the old destination and the move itself both happen via queued platform actions on the next tick"
+        );
+        assert_eq!(
+            std::fs::read(&existing).unwrap(),
+            b"existing-content",
+            "the existing destination must not be touched before the queued trash action runs"
+        );
+        let actions = h.engine.borrow().pending_platform_actions.clone();
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                crate::core::engine::PendingPlatformAction::ReplaceViaTrash {
+                    old_dest,
+                    src: qsrc,
+                    dest,
+                } if old_dest == &existing && qsrc == &src && dest == &dest_dir
+            )),
+            "Replace must queue a ReplaceViaTrash action trashing the old destination before moving; got {actions:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn move_conflict_cancel_leaves_everything_unchanged_via_gtk_driver() {
+        let dir = scratch_move_conflict("cancel");
+        let src = dir.join("foo.txt");
+        let dest_dir = dir.join("sub");
+        let existing = dest_dir.join("foo.txt");
+
+        let mut engine = plain_engine();
+        engine.cwd = dir.clone();
+        engine.confirm_move_file(&src, &dest_dir);
+        let mut h = harness(engine, 1200, 800);
+        h.pending_native_dialog
+            .take()
+            .expect("the move confirmation must queue a native present");
+
+        // Button 0 is "Yes" -> opens the conflict dialog.
+        h.native_dialog_shown.set(false);
+        h.engine.borrow_mut().dialog_click_button(0);
+        h.driver.render();
+        h.pending_native_dialog
+            .take()
+            .expect("precondition: the replace dialog must queue a native present");
+
+        // Button 1 ("Cancel") is the default-selected button; simulate
+        // cancelling the replace dialog.
+        h.native_dialog_shown.set(false);
+        h.engine.borrow_mut().dialog_click_button(1);
+
+        assert!(
+            src.exists() && existing.exists(),
+            "cancelling must leave both the source and the existing destination in place"
+        );
+        assert_eq!(
+            std::fs::read(&existing).unwrap(),
+            b"existing-content",
+            "cancelling must not touch the existing destination's content"
+        );
+        assert!(
+            h.engine.borrow().pending_platform_actions.is_empty(),
+            "cancelling must not queue a trash/move action"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drag_and_drop_conflict_opens_confirm_replace_via_gtk_driver() {
+        let dir = scratch_move_conflict("dragdrop");
+        let src = dir.join("foo.txt");
+        let dest_dir = dir.join("sub");
+        let existing = dest_dir.join("foo.txt");
+
+        let engine = engine_with_explorer(&dir);
+        let src_row = engine
+            .explorer_rows
+            .iter()
+            .position(|r| r.path == src)
+            .expect("foo.txt must have a row");
+        let dest_row = engine
+            .explorer_rows
+            .iter()
+            .position(|r| r.path == dest_dir)
+            .expect("sub/ must have a row");
+
+        let mut h = harness(engine, 1200, 800);
+        crate::render::apply_explorer_drop(&mut h.engine.borrow_mut(), src_row, Some(dest_row));
+        h.driver.render();
+        let opts = h
+            .pending_native_dialog
+            .take()
+            .expect("dropping foo.txt onto sub/ must queue the move confirmation");
+        assert_eq!(opts.title, "Confirm Move");
+
+        // Button 0 is "Yes".
+        h.native_dialog_shown.set(false);
+        h.engine.borrow_mut().dialog_click_button(0);
+        h.driver.render();
+        let opts2 = h.pending_native_dialog.take().expect(
+            "a drag-and-drop move onto an existing file must open \"Confirm Replace\", same as any other move",
+        );
+        assert_eq!(opts2.title, "Confirm Replace");
+
+        // Button 0 is "Replace".
+        h.native_dialog_shown.set(false);
+        h.engine.borrow_mut().dialog_click_button(0);
+
+        let actions = h.engine.borrow().pending_platform_actions.clone();
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                crate::core::engine::PendingPlatformAction::ReplaceViaTrash { old_dest, .. }
+                    if old_dest == &existing
+            )),
+            "Replace must queue a ReplaceViaTrash action for the dragged file's conflict; got {actions:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn move_dialog_conflict_opens_confirm_replace_directly_via_gtk_driver() {
+        let dir = scratch_move_conflict("movedlg");
+        let src = dir.join("foo.txt");
+        let existing = dir.join("sub").join("foo.txt");
+
+        let mut engine = plain_engine();
+        engine.cwd = dir.clone();
+        engine.start_move_file_dialog(&src, &dir);
+        engine
+            .dialog
+            .as_mut()
+            .and_then(|d| d.input.as_mut())
+            .expect("the move dialog carries a destination input")
+            .value = "sub".to_string();
+        let mut h = harness(engine, 1200, 800);
+        assert!(
+            h.driver.screen_contains("Move 'foo.txt'"),
+            "precondition: the move-file dialog must paint in-canvas (it carries a text input); painted: {:?}",
+            h.driver.painted_texts()
+        );
+
+        h.driver.press_named(quadraui::NamedKey::Enter); // "Move"
+        h.driver.render();
+        assert!(
+            h.dialog_layout.borrow().is_none(),
+            "the replace dialog is buttons-only and must not paint in-canvas"
+        );
+        let opts = h.pending_native_dialog.take().expect(
+            "submitting the move dialog onto an existing file must open \"Confirm Replace\" directly, without a plain \"Confirm Move\" step first",
+        );
+        assert_eq!(opts.title, "Confirm Replace");
+
+        // Button 1 ("Cancel") is the default-selected button.
+        h.native_dialog_shown.set(false);
+        h.engine.borrow_mut().dialog_click_button(1);
+
+        assert!(
+            src.exists() && existing.exists(),
+            "cancelling the replace dialog from the move-file flow must leave both files in place"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folder_destination_is_refused_outright_via_gtk_driver() {
+        let dir = std::env::temp_dir().join(format!(
+            "vimcode_test_2359_gtk_folder_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("container").join("samefolder")).unwrap();
+        std::fs::create_dir_all(dir.join("samefolder")).unwrap();
+        std::fs::write(
+            dir.join("samefolder").join("marker.txt"),
+            b"source-folder-marker",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("container").join("samefolder").join("marker.txt"),
+            b"existing-folder-marker",
+        )
+        .unwrap();
+
+        let src = dir.join("samefolder");
+        let dest_dir = dir.join("container");
+        let existing = dest_dir.join("samefolder");
+
+        let mut engine = plain_engine();
+        engine.cwd = dir.clone();
+        engine.confirm_move_file(&src, &dest_dir);
+        let mut h = harness(engine, 1200, 800);
+        h.pending_native_dialog
+            .take()
+            .expect("precondition: the move confirmation must queue a native present");
+
+        // Button 0 is "Yes".
+        h.native_dialog_shown.set(false);
+        h.engine.borrow_mut().dialog_click_button(0);
+        h.driver.render();
+
+        assert!(
+            h.pending_native_dialog.take().is_none(),
+            "a folder destination must never be offered Replace -- no second dialog of any kind"
+        );
+        assert!(
+            h.driver
+                .screen_contains("is a folder and cannot be replaced"),
+            "the status line must explain the folder refusal; painted: {:?}",
+            h.driver.painted_texts()
+        );
+        assert_eq!(
+            std::fs::read(existing.join("marker.txt")).unwrap(),
+            b"existing-folder-marker",
+            "the existing destination folder must be untouched"
+        );
+        assert!(
+            src.join("marker.txt").exists(),
+            "the source folder must still exist after a refused move"
+        );
+        assert!(
+            h.engine.borrow().pending_platform_actions.is_empty(),
+            "a refused folder conflict must not queue any platform action"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 #[cfg(test)]
 mod scrollbar_paint {
     //! Acceptance: a vertical scrollbar affordance is painted along the right

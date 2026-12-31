@@ -1940,6 +1940,19 @@ pub enum PendingPlatformAction {
     /// need to stat a path whose existence is about to change once this
     /// queue drains.
     MoveToTrash { path: PathBuf, is_dir: bool },
+    /// Replace a file conflict from the "Confirm Replace" dialog: trash
+    /// `old_dest` (the existing file in the way, via the same
+    /// `PlatformServices::move_to_trash` the plain `MoveToTrash` action
+    /// uses), then move `src` to `dest` — exactly like a fresh
+    /// `Engine::move_file(src, dest)` call, now that nothing occupies the
+    /// resolved destination. If the trash step fails, the move must not
+    /// happen, so both steps are carried out together here rather than as
+    /// two independently-queued actions.
+    ReplaceViaTrash {
+        old_dest: PathBuf,
+        src: PathBuf,
+        dest: PathBuf,
+    },
 }
 
 /// Which `quadraui::PlatformServices` dialog method a [`PluginDialogRequest`]
@@ -5145,6 +5158,12 @@ pub struct Engine {
     pub pending_move: Option<(PathBuf, PathBuf)>,
     /// Pending delete awaiting user confirmation.
     pub pending_delete: Option<PathBuf>,
+    /// Pending move awaiting the user's answer to the "Confirm Replace"
+    /// dialog: (source_path, dest_as_passed_to_move_file). Set by
+    /// `Engine::confirm_replace_file` when `move_conflict` finds an existing
+    /// file in the way; re-resolved and moved on "Replace", dropped on
+    /// "Cancel".
+    pub pending_replace: Option<(PathBuf, PathBuf)>,
     /// Set to true when a file move completes; backends should refresh the explorer tree
     /// and clear this flag.
     pub explorer_needs_refresh: bool,
@@ -5921,6 +5940,7 @@ impl Engine {
             diff_selected_file: None,
             pending_move: None,
             pending_delete: None,
+            pending_replace: None,
             explorer_needs_refresh: false,
             pending_platform_actions: Vec::new(),
             backend_caps: quadraui::BackendCaps::empty(),
