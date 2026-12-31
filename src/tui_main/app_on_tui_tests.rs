@@ -13103,6 +13103,146 @@ mod tests {
     }
 
     // ─────────────────────────────────────────────────────────────────────────
+    // Folder rename/move relocates every open buffer beneath it:
+    // `Engine::relocate_buffers_under` (the shared tail of `rename_file`/
+    // `move_file`) generalizes the old exact-path buffer match to a subtree
+    // match, so a buffer opened on a file inside a renamed/moved folder
+    // keeps following it. `:w` after the rename must write to the new
+    // location — before this fix, the buffer's `file_path` stayed pointed
+    // at the old (now-missing) folder, so the write failed instead.
+    // ─────────────────────────────────────────────────────────────────────────
+    mod folder_rename_relocates_open_buffers_2360 {
+        use super::*;
+
+        /// A scratch directory containing `old2360/clean2360.txt` and
+        /// `old2360/dirty2360.txt`, both opened in their own tabs
+        /// (`dirty2360.txt` last, so it starts out active).
+        fn engine_with_folder_and_two_open_buffers(
+            tag: &str,
+        ) -> (crate::core::Engine, std::path::PathBuf) {
+            let dir = std::env::temp_dir().join(format!(
+                "vimcode_test_2360_{tag}_{}_{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("old2360")).unwrap();
+            std::fs::write(dir.join("old2360").join("clean2360.txt"), "clean content\n").unwrap();
+            std::fs::write(dir.join("old2360").join("dirty2360.txt"), "dirty content\n").unwrap();
+
+            let mut engine = plain_engine();
+            engine.cwd = dir.clone();
+            engine.open_file_in_tab(&dir.join("old2360").join("clean2360.txt"));
+            engine.open_file_in_tab(&dir.join("old2360").join("dirty2360.txt"));
+            (engine, dir)
+        }
+
+        /// Renaming the folder both buffers live under, with one of them
+        /// dirty (unsaved edit) at the time of the rename, must leave both
+        /// buffers writable at the new location: `:w` on each lands inside
+        /// the renamed folder and the old folder is never recreated.
+        #[test]
+        fn folder_rename_relocates_both_buffers_so_w_writes_to_the_new_path_via_shell_app() {
+            let (engine, dir) = engine_with_folder_and_two_open_buffers("w");
+            let old_folder = dir.join("old2360");
+            let new_folder = dir.join("renamed2360");
+
+            let mut h = harness(engine);
+            h.driver.render();
+            assert!(
+                h.driver.screen_contains("dirty2360.txt"),
+                "precondition: dirty2360.txt (opened last) must be the \
+                 active tab; screen:\n{}",
+                h.driver.screen()
+            );
+
+            // Leave an unsaved edit on the active buffer before the rename.
+            h.driver.type_char('A');
+            for c in " EDITED".chars() {
+                h.driver.type_char(c);
+            }
+            h.driver.press_named(quadraui::NamedKey::Escape);
+            h.driver.render();
+
+            // The rename itself: `Engine::rename_file` is the method under
+            // test here (the explorer-UI commit path that calls it is
+            // covered by the sibling rename-conflict slices).
+            h.engine
+                .borrow_mut()
+                .rename_file(&old_folder, "renamed2360")
+                .expect("renaming a folder with no destination conflict must succeed");
+            h.driver.render();
+
+            for c in ":w".chars() {
+                h.driver.type_char(c);
+            }
+            h.driver.press_named(quadraui::NamedKey::Enter);
+            h.driver.render();
+
+            assert!(
+                !h.driver.screen_contains("Error writing"),
+                "`:w` on the dirty buffer after the folder rename must \
+                 succeed rather than error against the stale pre-rename \
+                 path; screen:\n{}",
+                h.driver.screen()
+            );
+            let dirty_at_new = std::fs::read_to_string(new_folder.join("dirty2360.txt"))
+                .expect("the edit must land at the renamed folder's dirty2360.txt");
+            assert!(
+                dirty_at_new.contains("EDITED"),
+                "the unsaved edit made before the rename must be written \
+                 to the new location; got {dirty_at_new:?}"
+            );
+            assert!(
+                !old_folder.exists(),
+                "`:w` must not recreate the old folder at its pre-rename path"
+            );
+
+            // Cycle to the other (clean) tab — bounded by the tab count so
+            // a wiring regression fails loudly instead of looping forever
+            // — and write it too: its `file_path` must have followed the
+            // rename exactly like the dirty buffer's did.
+            let tabs_len = h.engine.borrow().active_group().tabs.len();
+            for _ in 0..tabs_len {
+                if h.driver.screen_contains("clean2360.txt") {
+                    break;
+                }
+                h.engine.borrow_mut().prev_tab();
+                h.driver.render();
+            }
+            assert!(
+                h.driver.screen_contains("clean2360.txt"),
+                "clean2360.txt's tab must still be reachable after the \
+                 rename; screen:\n{}",
+                h.driver.screen()
+            );
+
+            for c in ":w".chars() {
+                h.driver.type_char(c);
+            }
+            h.driver.press_named(quadraui::NamedKey::Enter);
+            h.driver.render();
+
+            assert!(
+                !h.driver.screen_contains("Error writing"),
+                "`:w` on the clean buffer after the folder rename must \
+                 also succeed; screen:\n{}",
+                h.driver.screen()
+            );
+            assert!(
+                new_folder.join("clean2360.txt").exists(),
+                "clean2360.txt must exist at the renamed folder"
+            );
+            assert!(
+                !old_folder.exists(),
+                "writing the clean buffer must not recreate the old folder"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
     // `.` after an insert that contained a cursor key
     // ─────────────────────────────────────────────────────────────────────────
     mod dot_repeat_insert_cursor_key_2293 {
