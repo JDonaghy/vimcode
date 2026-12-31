@@ -16925,7 +16925,7 @@ mod explorer_inline_edit_paste_2243 {
     }
 }
 
-/// Rename-onto-existing-name refusal (#2358), the GTK twin of
+/// Rename-onto-existing-name refusal, the GTK twin of
 /// `app_on_tui_tests.rs`'s `explorer_rename_conflict_2358` module: same
 /// scenario shape, same engine fixture pattern, driven over `GtkDriver`
 /// instead of `TuiDriver`.
