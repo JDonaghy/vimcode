@@ -204,6 +204,50 @@ impl Engine {
         }
     }
 
+    /// Notify LSP that an open buffer's file was renamed/moved: close the
+    /// document at `old_path` and reopen it at the buffer's current (already
+    /// updated) `file_path`. Called by `relocate_buffers_under` for every
+    /// buffer under a renamed/moved file or folder — closing the stale URI
+    /// and reopening the new one works with any server, unlike relying on
+    /// `workspace/didRenameFiles`, which not every server implements.
+    ///
+    /// `old_canonical` is the buffer's `canonical_path` *before* the rename
+    /// (the caller computes it in advance, since canonicalizing `old_path`
+    /// here would fail once the filesystem entry has already moved) — used
+    /// to clear any diagnostics cached under the old location, which are
+    /// keyed by canonical path (see `lsp_did_close`).
+    pub(crate) fn lsp_notify_file_renamed(
+        &mut self,
+        buffer_id: BufferId,
+        old_path: &Path,
+        old_canonical: Option<&Path>,
+    ) {
+        if let Some(key) = old_canonical {
+            self.lsp_diagnostics.remove(key);
+        }
+        if !self.settings.lsp_enabled {
+            return;
+        }
+        let (new_path, text) = {
+            let state = match self.buffer_manager.get(buffer_id) {
+                Some(s) => s,
+                None => return,
+            };
+            let new_path = match &state.file_path {
+                Some(p) => p.clone(),
+                None => return,
+            };
+            (new_path, state.buffer.to_string())
+        };
+        self.ensure_lsp_manager();
+        if let Some(mgr) = &mut self.lsp_manager {
+            mgr.notify_did_close(old_path);
+            let _ = mgr.notify_did_open(&new_path, &text);
+        }
+        self.lsp_request_semantic_tokens(&new_path);
+        self.invalidate_explorer_indicators();
+    }
+
     // ── Extension registry + sidebar ──────────────────────────────────────────
 
     /// Return the list of available extensions from the cached registry.

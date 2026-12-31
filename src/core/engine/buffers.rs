@@ -2723,8 +2723,10 @@ impl Engine {
     /// entry rather than silently replacing it (see
     /// `rename_destination_occupied`).
     ///
-    /// Any open buffer whose `file_path` matches `old_path` is updated in
-    /// place so the editor does not show a stale path.
+    /// Any open buffer under `old_path` — itself, or (for a folder) a
+    /// descendant — is relocated to the corresponding path under `new_path`
+    /// in place, via `relocate_buffers_under`, so the editor never shows a
+    /// stale path.
     pub fn rename_file(&mut self, old_path: &Path, new_name: &str) -> Result<(), String> {
         if new_name.is_empty() {
             return Err("Name cannot be empty".to_string());
@@ -2741,17 +2743,68 @@ impl Engine {
         }
         std::fs::rename(old_path, &new_path).map_err(|e| format!("Rename failed: {}", e))?;
 
-        // Update any open buffer that was showing the old path.
-        for id in self.buffer_manager.list() {
-            if let Some(state) = self.buffer_manager.get_mut(id) {
-                if state.file_path.as_deref() == Some(old_path) {
-                    state.canonical_path = new_path.canonicalize().ok();
-                    state.file_path = Some(new_path.clone());
-                    self.refresh_git_diff(id);
-                }
-            }
-        }
+        self.relocate_buffers_under(old_path, &new_path);
         Ok(())
+    }
+
+    /// Update every open buffer whose path falls under `old_root` — either
+    /// `old_root` itself (a single-file rename/move) or a descendant of it
+    /// (a folder rename/move) — to the corresponding path under `new_root`,
+    /// after the filesystem entry has already been renamed/moved.
+    ///
+    /// Relocates everything a stale path would break: `file_path` and
+    /// `canonical_path` (so the tab label and save target follow), git
+    /// status (`refresh_git_diff`), the file-watch subscription, the open
+    /// LSP document (close at the old URI, reopen at the new one — see
+    /// `lsp_notify_file_renamed`), and the swap file (deleted at the old
+    /// location, recreated at the new one so a crash right after the
+    /// rename doesn't lose work). Buffer content and dirty state are left
+    /// untouched throughout, so unsaved edits ride along unchanged.
+    fn relocate_buffers_under(&mut self, old_root: &Path, new_root: &Path) {
+        let affected: Vec<(BufferId, PathBuf, Option<PathBuf>, PathBuf)> = self
+            .buffer_manager
+            .list()
+            .into_iter()
+            .filter_map(|id| {
+                let state = self.buffer_manager.get(id)?;
+                let old_path = state.file_path.clone()?;
+                let rel = old_path.strip_prefix(old_root).ok()?;
+                let new_path = if rel.as_os_str().is_empty() {
+                    new_root.to_path_buf()
+                } else {
+                    new_root.join(rel)
+                };
+                Some((id, old_path, state.canonical_path.clone(), new_path))
+            })
+            .collect();
+
+        for (id, old_path, old_canonical, new_path) in affected {
+            // Delete the swap file and drop the watch *before* flipping
+            // `file_path`/`canonical_path` below — both `swap_delete_for_buffer`
+            // and `unwatch_file` key off the buffer's path as it stands right
+            // now (the old one).
+            //
+            // `unwatch_file` re-canonicalizes its argument, which would fail
+            // now that `old_path` has already been renamed on disk and fall
+            // back to the argument as given — so pass the *pre-rename*
+            // canonical path directly when there is one, to match what
+            // `watch_file` actually registered (symlink-resolved) rather
+            // than `old_path` verbatim.
+            self.swap_delete_for_buffer(id);
+            self.unwatch_file(old_canonical.as_deref().unwrap_or(&old_path));
+
+            if let Some(state) = self.buffer_manager.get_mut(id) {
+                state.file_path = Some(new_path.clone());
+                state.canonical_path = new_path.canonicalize().ok();
+            }
+            self.refresh_git_diff(id);
+            self.watch_file(&new_path);
+            self.lsp_notify_file_renamed(id, &old_path, old_canonical.as_deref());
+            // Recreate immediately (rather than waiting for the next
+            // `tick_swap_files`) so the swap file tracks the buffer's new
+            // location right away, no matter how soon a crash follows.
+            self.swap_create_for_buffer(id);
+        }
     }
 
     /// `path`'s file name, falling back to the full path when it has none
@@ -3032,8 +3085,9 @@ impl Engine {
 
     /// Move `src` into `dest_dir` (a directory).
     ///
-    /// The filename is preserved.  Any open buffer whose `file_path` matches
-    /// `src` is updated to point at the new location.
+    /// The filename is preserved.  Any open buffer under `src` — itself, or
+    /// (for a folder) a descendant — is relocated to point at the new
+    /// location, via `relocate_buffers_under`.
     ///
     /// Refuses when the resolved destination is already taken by a
     /// different filesystem entry rather than silently replacing it (see
@@ -3079,16 +3133,7 @@ impl Engine {
 
         std::fs::rename(src, &final_dest).map_err(|e| format!("Move failed: {}", e))?;
 
-        // Update any open buffer that was showing the old path.
-        for id in self.buffer_manager.list() {
-            if let Some(state) = self.buffer_manager.get_mut(id) {
-                if state.file_path.as_deref() == Some(src) {
-                    state.canonical_path = final_dest.canonicalize().ok();
-                    state.file_path = Some(final_dest.clone());
-                    self.refresh_git_diff(id);
-                }
-            }
-        }
+        self.relocate_buffers_under(src, &final_dest);
         Ok(())
     }
 
@@ -4244,7 +4289,6 @@ impl Engine {
     }
 
     /// Remove a file from the watch list.
-    #[allow(dead_code)]
     pub(crate) fn unwatch_file(&mut self, path: &Path) {
         use notify::Watcher;
 
