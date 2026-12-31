@@ -264,9 +264,7 @@ fn list_in(dir: &Path, canonical: &Path) -> Vec<Entry> {
         .filter_map(|e| read_header(&e.path()))
         .filter(|e| e.original_path == canonical)
         .collect();
-    entries.sort_by(|a, b| {
-        (b.timestamp_ms, b.pid, b.seq).cmp(&(a.timestamp_ms, a.pid, a.seq))
-    });
+    entries.sort_by(|a, b| (b.timestamp_ms, b.pid, b.seq).cmp(&(a.timestamp_ms, a.pid, a.seq)));
     entries
 }
 
@@ -600,10 +598,11 @@ mod tests {
         assert_eq!(got, want);
         // No temporary files are left behind.
         let dir = dir_for(&root, &canonical_key(&file));
-        assert!(fs::read_dir(dir)
-            .unwrap()
-            .flatten()
-            .all(|e| e.path().extension().and_then(|x| x.to_str()) == Some(ENTRY_EXT)));
+        assert!(fs::read_dir(dir).unwrap().flatten().all(|e| e
+            .path()
+            .extension()
+            .and_then(|x| x.to_str())
+            == Some(ENTRY_EXT)));
     }
 
     #[test]
