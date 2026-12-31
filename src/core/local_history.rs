@@ -21,13 +21,13 @@
 //! hex encoding of its raw bytes, so a non-UTF-8 path or one containing a
 //! newline still round-trips; it's what entries are matched on, so two
 //! paths whose hashes collide never see each other's history. Listing
-//! reads only this header, bounded, never the body. Entry file names
-//! embed the writing process's PID and a per-process
-//! sequence number, so two vimcode processes recording history for the same
-//! file at the same millisecond never overwrite each other. Every entry is
-//! written to a temporary file and renamed into place, so a reader never
-//! sees a half-written entry. On Unix the directories are created `0700`
-//! and the entries `0600`: a copy may contain secrets.
+//! reads only this header, bounded, never the body. Entry file names embed
+//! the writing process's PID and a per-process sequence number, so two
+//! vimcode processes recording history for the same file at the same
+//! millisecond never overwrite each other. Every entry is written to a
+//! temporary file and renamed into place, so a reader never sees a
+//! half-written entry. On Unix the directories are created `0700` and the
+//! entries `0600`: a copy may contain secrets.
 //!
 //! Recording is best-effort: every error is returned to the caller, which
 //! ignores it — a failure to write history never fails a save or reload.
@@ -53,10 +53,17 @@ const MAGIC_V2: &str = "VIMCODE_LOCAL_HISTORY_V2";
 /// File extension of a finished entry.
 const ENTRY_EXT: &str = "hist";
 
-/// Bytes of an entry read while looking for its header. Generous for any
-/// real path and the handful of header lines, far below an entry's body
-/// (up to `localhistorymaxfilesize`), so a corrupt or truncated entry is
-/// never read in full just to decide it's unreadable.
+/// Bytes of an entry read while looking for its header, as a safety bound
+/// on a corrupt or truncated entry: [`read_header_text`] stops and returns
+/// `None` once it has read this many bytes without finding the `---`
+/// delimiter, rather than reading the rest of a (possibly huge,
+/// `localhistorymaxfilesize`-sized) body line by line. A real header is a
+/// few hundred bytes, so the normal read is nowhere near this bound.
+///
+/// On Windows with long-path support enabled, a path can be up to 32767
+/// UTF-16 units, which the hex encoding below turns into roughly 128 KiB —
+/// over this limit, so such an entry's header would never be found. Unix
+/// `PATH_MAX` (4096 bytes, 8 KiB of hex) fits comfortably.
 const HEADER_READ_LIMIT: u64 = 16 * 1024;
 
 /// Entries older than this are removed by [`cleanup_older_than`].
@@ -82,6 +89,27 @@ fn body_reads() -> u64 {
 #[cfg(test)]
 fn reset_body_reads() {
     BODY_READS.with(|c| c.set(0));
+}
+
+/// Counts bytes read from entry files by [`read_header_text`] on the
+/// current thread, including the delimiter line but never anything past
+/// it. Tests use this to prove header reads stay near the header's actual
+/// size instead of the [`HEADER_READ_LIMIT`] safety bound.
+#[cfg(test)]
+thread_local! {
+    static HEADER_BYTES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The current thread's [`HEADER_BYTES_READ`] count.
+#[cfg(test)]
+fn header_bytes_read() -> u64 {
+    HEADER_BYTES_READ.with(|c| c.get())
+}
+
+/// Resets the current thread's [`HEADER_BYTES_READ`] count to `0`.
+#[cfg(test)]
+fn reset_header_bytes_read() {
+    HEADER_BYTES_READ.with(|c| c.set(0));
 }
 
 /// Per-process sequence number, part of every entry's file name.
@@ -344,19 +372,41 @@ fn parse_name(file: &Path) -> Option<(u64, u32, u64)> {
     Some((ts, pid, seq))
 }
 
-/// Read just the header of an entry file, without touching its body: at
-/// most [`HEADER_READ_LIMIT`] bytes, so a corrupt or very large entry costs
-/// a bounded read rather than the whole file. `None` if the file can't be
-/// opened, has no `\n---\n` delimiter within that span, or isn't valid
-/// UTF-8 up to the delimiter.
+/// Read just the header of an entry file, without touching its body.
+/// Reads line by line through a `BufReader` and stops as soon as it sees
+/// the `---` delimiter line, so a normal entry costs a read of only its
+/// header lines plus that delimiter line — never the body that follows.
+/// Stops early with `None` once it has read [`HEADER_READ_LIMIT`] bytes
+/// without finding the delimiter, bounding the cost of a corrupt or
+/// truncated entry. Also `None` if the file can't be opened, reaches EOF
+/// before the delimiter, or isn't valid UTF-8 up to the delimiter.
 fn read_header_text(file: &Path) -> Option<String> {
-    use std::io::Read;
+    use std::io::{BufRead, Read};
     let f = fs::File::open(file).ok()?;
+    // `take` caps *this* call's total read at `HEADER_READ_LIMIT`, so a
+    // corrupt entry with no `\n` anywhere in its first bytes (which would
+    // otherwise make a single `read_until` call consume the whole file)
+    // still costs a bounded read.
+    let mut reader = io::BufReader::new(f.take(HEADER_READ_LIMIT));
     let mut buf = Vec::new();
-    f.take(HEADER_READ_LIMIT).read_to_end(&mut buf).ok()?;
-    let delim_at = buf.windows(5).position(|w| w == b"\n---\n")?;
-    buf.truncate(delim_at);
-    String::from_utf8(buf).ok()
+    loop {
+        let line_start = buf.len();
+        let n = reader.read_until(b'\n', &mut buf).ok()?;
+        if n == 0 {
+            // EOF (real, or the `take` bound) without ever seeing the
+            // delimiter: truncated or corrupt entry.
+            return None;
+        }
+        #[cfg(test)]
+        HEADER_BYTES_READ.with(|c| c.set(c.get() + n as u64));
+        if buf[line_start..] == b"---\n"[..] || buf[line_start..] == b"---"[..] {
+            // The delimiter line itself, and the newline that precedes it
+            // (already part of the previous header line), are not part of
+            // the header text.
+            buf.truncate(line_start.saturating_sub(1));
+            return String::from_utf8(buf).ok();
+        }
+    }
 }
 
 fn read_header(file: &Path) -> Option<Entry> {
@@ -872,12 +922,22 @@ mod tests {
         // bytes): dedupe never opens the newest's body, and the 50 header
         // reads for the cap never touch any body either.
         reset_body_reads();
+        reset_header_bytes_read();
         assert!(record(&c, &file, "a much longer new entry", Reason::Saved).unwrap());
         assert_eq!(
             body_reads(),
             0,
             "no entry body should be read when the newest entry's length \
              already rules out a dedupe match"
+        );
+        // Each of the 50 headers this call read is a few hundred bytes, not
+        // the 16 KiB safety bound: a real over-read (reading well past the
+        // delimiter into the body) would push this well past 50 KiB.
+        assert!(
+            header_bytes_read() < 50 * 1024,
+            "listing must read only header bytes, not entry bodies; read {} bytes \
+             across 50 headers",
+            header_bytes_read()
         );
         assert_eq!(list(&root, &file).len(), 50, "the cap still applies");
 
@@ -892,6 +952,59 @@ mod tests {
             body_reads(),
             1,
             "only the newest entry's body may be read, and only once"
+        );
+    }
+
+    #[test]
+    fn read_header_does_not_read_past_the_delimiter_into_a_large_body() {
+        let (_t, root, file) = setup();
+        let canonical = canonical_key(&file);
+        let dir = dir_for(&root, &canonical);
+        fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join(format!("0000000000001-1-0.{ENTRY_EXT}"));
+        let header = format!(
+            "{MAGIC_V2}\npath-hex: {}\nreason: saved\ntime: 1\nlen: 200000\n---\n",
+            encode_path_hex(&canonical)
+        );
+        let header_len = header.len() as u64;
+        let mut data = header.into_bytes();
+        data.extend(std::iter::repeat_n(b'z', 200_000));
+        fs::write(&entry, &data).unwrap();
+
+        reset_header_bytes_read();
+        let found = read_header(&entry);
+        assert!(found.is_some(), "a valid header must still be parsed");
+        // The body is 200 KB; a bounded header read must land within a
+        // buffer or two of the header's own length, nowhere near the body.
+        assert!(
+            header_bytes_read() < header_len + 8192,
+            "read_header_text must stop at the delimiter, not read into the \
+             200 KB body; read {} bytes for a {header_len}-byte header",
+            header_bytes_read()
+        );
+    }
+
+    #[test]
+    fn read_header_on_a_newline_free_entry_stops_at_the_safety_bound() {
+        let (_t, root, file) = setup();
+        let canonical = canonical_key(&file);
+        let dir = dir_for(&root, &canonical);
+        fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join(format!("0000000000001-1-0.{ENTRY_EXT}"));
+        // No `\n` anywhere: a single `read_until` call would otherwise read
+        // the whole file in one go. `HEADER_READ_LIMIT` must still cap it.
+        fs::write(&entry, vec![b'z'; (HEADER_READ_LIMIT * 4) as usize]).unwrap();
+
+        reset_header_bytes_read();
+        assert!(
+            read_header(&entry).is_none(),
+            "a header with no delimiter must be rejected, not parsed as text"
+        );
+        assert!(
+            header_bytes_read() <= HEADER_READ_LIMIT,
+            "a corrupt entry with no newlines must read at most \
+             HEADER_READ_LIMIT bytes, not the whole file; read {}",
+            header_bytes_read()
         );
     }
 
