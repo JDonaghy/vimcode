@@ -14,6 +14,7 @@ pub mod digraphs;
 pub mod engine;
 pub mod extensions;
 pub mod git;
+pub mod local_history;
 pub mod lsp;
 pub mod lsp_manager;
 pub mod markdown;
