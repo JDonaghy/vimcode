@@ -16002,6 +16002,33 @@ fn test_move_file_same_directory_noop() {
 }
 
 #[test]
+fn test_move_file_refuses_silent_overwrite() {
+    let base = test_temp_path("vimcode_move_conflict");
+    let dest_dir = base.join("dest");
+    std::fs::create_dir_all(&dest_dir).unwrap();
+    let src = base.join("foo.txt");
+    std::fs::write(&src, "src-data").unwrap();
+    let existing = dest_dir.join("foo.txt");
+    std::fs::write(&existing, "existing-data").unwrap();
+
+    let mut engine = Engine::new();
+    let result = engine.move_file(&src, &dest_dir);
+    assert!(
+        result.is_err(),
+        "a move onto an occupied destination must be refused, not silently replace it"
+    );
+    assert!(src.exists(), "source must still exist after a refused move");
+    assert_eq!(
+        std::fs::read(&existing).unwrap(),
+        b"existing-data",
+        "the existing destination must be untouched"
+    );
+
+    // Cleanup
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
 fn test_move_directory_basic() {
     let base = test_temp_path("vimcode_move_dir");
     let src = base.join("src_dir");
