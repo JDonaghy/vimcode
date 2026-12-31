@@ -1,3 +1,4 @@
+use super::buffers::MoveConflict;
 use super::*;
 
 /// Extract the first non-empty line of LSP server stderr (trimmed) and cap
@@ -365,22 +366,49 @@ impl Engine {
             "confirm_move" => {
                 if action == "yes" {
                     if let Some((src, dest)) = self.pending_move.take() {
-                        match self.move_file(&src, &dest) {
-                            Ok(()) => {
-                                let name = src
-                                    .file_name()
-                                    .map(|n| n.to_string_lossy().to_string())
-                                    .unwrap_or_default();
-                                self.message = format!("Moved '{}' to '{}'", name, dest.display());
-                                self.explorer_needs_refresh = true;
+                        match Self::move_conflict(&src, &dest) {
+                            Some(MoveConflict::Folder(final_dest)) => {
+                                self.message = Self::move_folder_conflict_message(&final_dest);
                             }
-                            Err(e) => {
-                                self.message = e;
+                            Some(MoveConflict::File(final_dest)) => {
+                                self.confirm_replace_file(src, dest, &final_dest);
                             }
+                            None => match self.move_file(&src, &dest) {
+                                Ok(()) => {
+                                    let name = src
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().to_string())
+                                        .unwrap_or_default();
+                                    self.message =
+                                        format!("Moved '{}' to '{}'", name, dest.display());
+                                    self.explorer_needs_refresh = true;
+                                }
+                                Err(e) => {
+                                    self.message = e;
+                                }
+                            },
                         }
                     }
                 } else {
                     self.pending_move = None;
+                }
+                EngineAction::None
+            }
+            "confirm_replace" => {
+                if action == "replace" {
+                    if let Some((src, dest)) = self.pending_replace.take() {
+                        if let Ok(final_dest) = Self::resolve_move_destination(&src, &dest) {
+                            self.pending_platform_actions.push(
+                                PendingPlatformAction::ReplaceViaTrash {
+                                    old_dest: final_dest,
+                                    src,
+                                    dest,
+                                },
+                            );
+                        }
+                    }
+                } else {
+                    self.pending_replace = None;
                 }
                 EngineAction::None
             }
@@ -464,24 +492,35 @@ impl Engine {
                             } else {
                                 self.cwd.join(dest_str)
                             };
-                            match self.move_file(&src, &dest) {
-                                Ok(()) => {
-                                    let name = src
-                                        .file_name()
-                                        .map(|n| n.to_string_lossy().to_string())
-                                        .unwrap_or_default();
-                                    let final_dest = if dest.is_dir() {
-                                        dest.join(src.file_name().unwrap_or_default())
-                                    } else {
-                                        dest.clone()
-                                    };
-                                    self.message =
-                                        format!("Moved '{}' to '{}'", name, final_dest.display());
-                                    self.explorer_needs_refresh = true;
+                            match Self::move_conflict(&src, &dest) {
+                                Some(MoveConflict::Folder(final_dest)) => {
+                                    self.message = Self::move_folder_conflict_message(&final_dest);
                                 }
-                                Err(e) => {
-                                    self.message = e;
+                                Some(MoveConflict::File(final_dest)) => {
+                                    self.confirm_replace_file(src, dest, &final_dest);
                                 }
+                                None => match self.move_file(&src, &dest) {
+                                    Ok(()) => {
+                                        let name = src
+                                            .file_name()
+                                            .map(|n| n.to_string_lossy().to_string())
+                                            .unwrap_or_default();
+                                        let final_dest = if dest.is_dir() {
+                                            dest.join(src.file_name().unwrap_or_default())
+                                        } else {
+                                            dest.clone()
+                                        };
+                                        self.message = format!(
+                                            "Moved '{}' to '{}'",
+                                            name,
+                                            final_dest.display()
+                                        );
+                                        self.explorer_needs_refresh = true;
+                                    }
+                                    Err(e) => {
+                                        self.message = e;
+                                    }
+                                },
                             }
                         }
                     }

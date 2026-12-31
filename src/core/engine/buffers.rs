@@ -5,6 +5,18 @@ use crate::core::local_history::{self, LocalHistoryConfig};
 /// `Engine::snapshot_marks_as_offsets` / `restore_marks_from_offsets`.
 type MarkOffsets = Vec<(char, usize)>;
 
+/// Outcome of checking a prospective move for a destination conflict —
+/// computed by the "Confirm Move"/"Move file" dialog handlers *before*
+/// calling `Engine::move_file`, so a file conflict can be routed to the
+/// "Confirm Replace" dialog instead of `move_file` simply failing.
+pub(crate) enum MoveConflict {
+    /// The resolved destination holds a distinct file — offer Replace/Cancel.
+    File(PathBuf),
+    /// The resolved destination holds a folder — always refused, never
+    /// replaced or merged.
+    Folder(PathBuf),
+}
+
 /// Consecutive `Same` lines a windowed re-diff (`Engine::diff_splice_window`)
 /// requires on each side of an edit before trusting that boundary: deep
 /// enough that `merge_short_same_runs`'s threshold (1) and quadraui's own
@@ -2742,6 +2754,89 @@ impl Engine {
         Ok(())
     }
 
+    /// `path`'s file name, falling back to the full path when it has none
+    /// (e.g. root). Used by the move-conflict messages to name the
+    /// offending entry without the full, potentially very long, path.
+    fn display_name(path: &Path) -> String {
+        path.file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.to_string_lossy().to_string())
+    }
+
+    /// The error `move_file` returns, and the "Confirm Move"/"Move file"
+    /// dialog handlers recognise, when the resolved destination already
+    /// holds a file distinct from `src`. Distinct from
+    /// `move_folder_conflict_message` because this case is eligible for the
+    /// "Confirm Replace" dialog rather than a flat refusal.
+    ///
+    /// Names just `final_dest`'s file name, not the full path — same as
+    /// `rename_conflict_message` — so the message stays short enough to
+    /// render in full on the status line regardless of how deep the
+    /// destination directory is.
+    pub(crate) fn move_conflict_message(final_dest: &Path) -> String {
+        format!("'{}' already exists", Self::display_name(final_dest))
+    }
+
+    /// The error `move_file` returns when the resolved destination already
+    /// holds a folder. Always refused: a folder is never replaced or merged
+    /// by a move, regardless of what the "Confirm Replace" dialog would
+    /// otherwise offer for a file.
+    pub(crate) fn move_folder_conflict_message(final_dest: &Path) -> String {
+        format!(
+            "'{}' is a folder and cannot be replaced",
+            Self::display_name(final_dest)
+        )
+    }
+
+    /// Resolve the literal path `move_file` would rename `src` to: inside
+    /// `dest` under `src`'s current name when `dest` is an existing
+    /// directory (drag-and-drop, "move into folder"), or `dest` itself
+    /// otherwise (a combined rename + move, e.g. the move-file dialog).
+    pub(crate) fn resolve_move_destination(src: &Path, dest: &Path) -> Result<PathBuf, String> {
+        if dest.is_dir() {
+            let file_name = src
+                .file_name()
+                .ok_or_else(|| "Cannot determine file name".to_string())?;
+            Ok(dest.join(file_name))
+        } else {
+            let parent = dest
+                .parent()
+                .ok_or_else(|| "Invalid destination path".to_string())?;
+            if !parent.is_dir() {
+                return Err(format!("'{}' is not a directory", parent.display()));
+            }
+            Ok(dest.to_path_buf())
+        }
+    }
+
+    /// Whether moving/renaming `src` onto `final_dest` (as `move_file`
+    /// resolves it) would replace a distinct filesystem entry rather than
+    /// hitting `src` itself (a case-only rename, hard link, etc. — see
+    /// `rename_destination_occupied`'s identity comparison). `Some(is_dir)`
+    /// tells the caller whether the blocking entry is a folder (always
+    /// refused outright) or a file (eligible for the "Confirm Replace"
+    /// dialog).
+    fn move_destination_conflict(src: &Path, final_dest: &Path) -> Option<bool> {
+        if !Self::rename_destination_occupied(src, final_dest) {
+            return None;
+        }
+        Some(final_dest.is_dir())
+    }
+
+    /// Check whether moving `src` to `dest` would conflict with an existing,
+    /// distinct filesystem entry, without performing the move. Returns
+    /// `None` when `resolve_move_destination` itself fails (not a conflict —
+    /// `move_file` will report that error directly) or there's no entry in
+    /// the way.
+    pub(crate) fn move_conflict(src: &Path, dest: &Path) -> Option<MoveConflict> {
+        let final_dest = Self::resolve_move_destination(src, dest).ok()?;
+        match Self::move_destination_conflict(src, &final_dest) {
+            Some(true) => Some(MoveConflict::Folder(final_dest)),
+            Some(false) => Some(MoveConflict::File(final_dest)),
+            None => None,
+        }
+    }
+
     /// Show a confirmation dialog before moving a file/folder.
     ///
     /// Stores the pending move and displays a Yes/No dialog.  The actual
@@ -2859,6 +2954,41 @@ impl Engine {
         );
     }
 
+    /// Show the "Confirm Replace" dialog when a move would otherwise
+    /// silently overwrite an existing file at `final_dest`.
+    ///
+    /// Stores `(src, dest)` — `dest` as originally passed to `move_file`,
+    /// not the resolved `final_dest` — so confirming re-resolves and moves
+    /// exactly as the original request would have. Replace/Cancel, with
+    /// Cancel selected by default so a stray Enter can't destroy data.
+    pub(crate) fn confirm_replace_file(&mut self, src: PathBuf, dest: PathBuf, final_dest: &Path) {
+        let name = final_dest
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| final_dest.to_string_lossy().to_string());
+        self.pending_replace = Some((src, dest));
+        self.show_dialog(
+            "confirm_replace",
+            "Confirm Replace",
+            vec![format!("'{}' already exists. Replace it?", name)],
+            vec![
+                DialogButton {
+                    label: "Replace".into(),
+                    hotkey: 'r',
+                    action: "replace".into(),
+                },
+                DialogButton {
+                    label: "Cancel".into(),
+                    hotkey: '\0',
+                    action: "cancel".into(),
+                },
+            ],
+        );
+        if let Some(ref mut dlg) = self.dialog {
+            dlg.selected = 1; // Cancel is the default.
+        }
+    }
+
     /// Show a dialog with text input for moving a file to a new location.
     ///
     /// The dialog pre-fills the input with the file's current relative path.
@@ -2904,23 +3034,16 @@ impl Engine {
     ///
     /// The filename is preserved.  Any open buffer whose `file_path` matches
     /// `src` is updated to point at the new location.
+    ///
+    /// Refuses when the resolved destination is already taken by a
+    /// different filesystem entry rather than silently replacing it (see
+    /// `move_destination_conflict`) — a folder destination is refused
+    /// outright, a file destination with the error `move_conflict_message`
+    /// returns so callers can offer the "Confirm Replace" dialog instead.
+    /// Callers that want to pre-empt that error and show the dialog before
+    /// even attempting the move should check `move_conflict` first.
     pub fn move_file(&mut self, src: &Path, dest: &Path) -> Result<(), String> {
-        // If dest is a directory, move file into it keeping the original name.
-        // Otherwise treat dest as the full destination path (allows rename+move).
-        let final_dest = if dest.is_dir() {
-            let file_name = src
-                .file_name()
-                .ok_or_else(|| "Cannot determine file name".to_string())?;
-            dest.join(file_name)
-        } else {
-            let parent = dest
-                .parent()
-                .ok_or_else(|| "Invalid destination path".to_string())?;
-            if !parent.is_dir() {
-                return Err(format!("'{}' is not a directory", parent.display()));
-            }
-            dest.to_path_buf()
-        };
+        let final_dest = Self::resolve_move_destination(src, dest)?;
         // Prevent moving a directory into its own subtree.
         if src.is_dir() {
             let canon_src = src.canonicalize().unwrap_or_else(|_| src.to_path_buf());
@@ -2944,6 +3067,14 @@ impl Engine {
                 })
         {
             return Ok(());
+        }
+
+        if let Some(is_dir) = Self::move_destination_conflict(src, &final_dest) {
+            return Err(if is_dir {
+                Self::move_folder_conflict_message(&final_dest)
+            } else {
+                Self::move_conflict_message(&final_dest)
+            });
         }
 
         std::fs::rename(src, &final_dest).map_err(|e| format!("Move failed: {}", e))?;

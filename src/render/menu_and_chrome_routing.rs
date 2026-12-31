@@ -765,6 +765,32 @@ pub fn run_pending_platform_action(
             }
             engine.explorer_needs_refresh = true;
         }
+        PendingPlatformAction::ReplaceViaTrash {
+            old_dest,
+            src,
+            dest,
+        } => {
+            match backend.services().move_to_trash(&old_dest) {
+                Ok(()) => match engine.move_file(&src, &dest) {
+                    Ok(()) => {
+                        let name = src
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        // `old_dest` is the resolved destination the trashed
+                        // file occupied — the same path `src` now lands at.
+                        engine.message = format!("Moved '{}' to '{}'", name, old_dest.display());
+                    }
+                    Err(e) => {
+                        engine.message = e;
+                    }
+                },
+                Err(e) => {
+                    engine.message = format!("Could not move file to trash: {e:?}");
+                }
+            }
+            engine.explorer_needs_refresh = true;
+        }
     }
 }
 

@@ -16029,6 +16029,70 @@ fn test_move_file_refuses_silent_overwrite() {
 }
 
 #[test]
+fn test_move_file_refuses_folder_destination() {
+    let base = test_temp_path("vimcode_move_folder_conflict");
+    let dest_dir = base.join("dest");
+    std::fs::create_dir_all(dest_dir.join("samename")).unwrap();
+    let src = base.join("samename");
+    std::fs::create_dir_all(&src).unwrap();
+
+    let mut engine = Engine::new();
+    let result = engine.move_file(&src, &dest_dir);
+    assert!(result.is_err(), "a folder destination must be refused");
+    assert!(
+        result.unwrap_err().contains("folder"),
+        "the error must explain it's a folder destination"
+    );
+    assert!(src.exists(), "source folder must still exist");
+    assert!(
+        dest_dir.join("samename").exists(),
+        "existing destination folder must be untouched"
+    );
+
+    // Cleanup
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_move_conflict_distinguishes_file_and_folder() {
+    let base = test_temp_path("vimcode_move_conflict_kind");
+    let dest_dir = base.join("dest");
+    std::fs::create_dir_all(&dest_dir).unwrap();
+
+    let file_src = base.join("f.txt");
+    std::fs::write(&file_src, "x").unwrap();
+    std::fs::write(dest_dir.join("f.txt"), "y").unwrap();
+    assert!(
+        matches!(
+            Engine::move_conflict(&file_src, &dest_dir),
+            Some(super::buffers::MoveConflict::File(_))
+        ),
+        "an occupied file destination must report a File conflict"
+    );
+
+    let dir_src = base.join("d");
+    std::fs::create_dir_all(&dir_src).unwrap();
+    std::fs::create_dir_all(dest_dir.join("d")).unwrap();
+    assert!(
+        matches!(
+            Engine::move_conflict(&dir_src, &dest_dir),
+            Some(super::buffers::MoveConflict::Folder(_))
+        ),
+        "an occupied folder destination must report a Folder conflict"
+    );
+
+    let clear_src = base.join("clear.txt");
+    std::fs::write(&clear_src, "z").unwrap();
+    assert!(
+        Engine::move_conflict(&clear_src, &dest_dir).is_none(),
+        "an unoccupied destination must report no conflict"
+    );
+
+    // Cleanup
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
 fn test_move_directory_basic() {
     let base = test_temp_path("vimcode_move_dir");
     let src = base.join("src_dir");

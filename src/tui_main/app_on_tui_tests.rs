@@ -12748,6 +12748,361 @@ mod tests {
     }
 
     // ─────────────────────────────────────────────────────────────────────────
+    // Move-onto-existing-name: the "Confirm Replace" dialog, replacing via
+    // trash. `Engine::move_file` refuses a silent overwrite using the same
+    // entry-identity check `rename_destination_occupied` uses for renames
+    // (the sibling slice above); the "Confirm Move"/"Move file" dialog
+    // handlers and drag-and-drop (`sidebar_dispatch::apply_explorer_drop`)
+    // all funnel a file conflict into the "Confirm Replace" dialog, which
+    // trashes the existing destination (the same
+    // `PendingPlatformAction::MoveToTrash` queue the delete flow uses)
+    // before moving. A folder destination is refused outright, never
+    // offered Replace.
+    // ─────────────────────────────────────────────────────────────────────────
+    mod move_replace_conflict_2359 {
+        use super::*;
+
+        /// A scratch directory with `foo.txt` at top level and a `sub/`
+        /// subdirectory already containing its own `foo.txt` with
+        /// different content — a move-into-`sub/` conflict.
+        fn scratch_move_conflict(tag: &str) -> std::path::PathBuf {
+            let dir = std::env::temp_dir().join(format!(
+                "vimcode_test_2359_{tag}_{}_{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("sub")).unwrap();
+            std::fs::write(dir.join("foo.txt"), b"src-content").unwrap();
+            std::fs::write(dir.join("sub").join("foo.txt"), b"existing-content").unwrap();
+            dir
+        }
+
+        /// An engine rooted at `dir`, the Explorer open and rebuilt with
+        /// `dir` and `dir/sub` expanded so every row in
+        /// `scratch_move_conflict` paints (needed only by the
+        /// drag-and-drop test, which locates rows by path).
+        fn engine_with_explorer(dir: &std::path::Path) -> crate::core::Engine {
+            let mut engine = plain_engine();
+            engine.cwd = dir.to_path_buf();
+            engine.explorer_expanded.insert(dir.to_path_buf());
+            engine.explorer_expanded.insert(dir.join("sub"));
+            engine.explorer_rebuild_rows();
+            engine.session.explorer_visible = true;
+            engine.app_shell.show_panel(&quadraui::WidgetId::new(
+                crate::core::engine::sidebar::PANEL_EXPLORER,
+            ));
+            engine
+        }
+
+        #[test]
+        fn move_conflict_replace_queues_trash_then_move_via_shell_app() {
+            let dir = scratch_move_conflict("replace");
+            let src = dir.join("foo.txt");
+            let dest_dir = dir.join("sub");
+            let existing = dest_dir.join("foo.txt");
+
+            let mut engine = plain_engine();
+            engine.cwd = dir.clone();
+            engine.confirm_move_file(&src, &dest_dir);
+            let mut h = harness(engine);
+            let driver = &mut h.driver;
+            driver.render();
+            assert!(
+                driver.screen_has("Confirm Move"),
+                "precondition: the move confirmation dialog must paint; screen:\n{}",
+                driver.screen()
+            );
+
+            driver.press_named(quadraui::NamedKey::Enter); // "Yes"
+            driver.render();
+            assert!(
+                driver.screen_has("Confirm Replace"),
+                "a move onto an existing file must open the \"Confirm \
+                 Replace\" dialog instead of silently overwriting it; \
+                 screen:\n{}",
+                driver.screen()
+            );
+            assert!(
+                driver.screen_has("foo.txt"),
+                "the replace dialog must name the conflicting file; \
+                 screen:\n{}",
+                driver.screen()
+            );
+
+            driver.click_text("[R]eplace");
+            driver.render();
+
+            assert!(
+                !driver.screen_has("Confirm Replace"),
+                "confirming Replace must close the dialog; screen:\n{}",
+                driver.screen()
+            );
+            assert!(
+                src.exists() && existing.exists(),
+                "the move must not happen inline -- trashing the old \
+                 destination and the move itself both happen via queued \
+                 platform actions on the next tick"
+            );
+            assert_eq!(
+                std::fs::read(&existing).unwrap(),
+                b"existing-content",
+                "the existing destination must not be touched before the \
+                 queued trash action runs"
+            );
+            let actions = h.engine.borrow().pending_platform_actions.clone();
+            assert!(
+                actions.iter().any(|a| matches!(
+                    a,
+                    crate::core::engine::PendingPlatformAction::ReplaceViaTrash {
+                        old_dest,
+                        src: qsrc,
+                        dest,
+                    } if old_dest == &existing && qsrc == &src && dest == &dest_dir
+                )),
+                "Replace must queue a ReplaceViaTrash action trashing the \
+                 old destination before moving; got {actions:?}"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn move_conflict_cancel_leaves_everything_unchanged_via_shell_app() {
+            let dir = scratch_move_conflict("cancel");
+            let src = dir.join("foo.txt");
+            let dest_dir = dir.join("sub");
+            let existing = dest_dir.join("foo.txt");
+
+            let mut engine = plain_engine();
+            engine.cwd = dir.clone();
+            engine.confirm_move_file(&src, &dest_dir);
+            let mut h = harness(engine);
+            let driver = &mut h.driver;
+            driver.render();
+
+            driver.press_named(quadraui::NamedKey::Enter); // "Yes" -> conflict
+            driver.render();
+            assert!(
+                driver.screen_has("Confirm Replace"),
+                "precondition: the replace dialog must paint; screen:\n{}",
+                driver.screen()
+            );
+
+            // Cancel is the default-selected button, so a plain Enter cancels.
+            driver.press_named(quadraui::NamedKey::Enter);
+            driver.render();
+
+            assert!(
+                !driver.screen_has("Confirm Replace"),
+                "cancelling must close the dialog; screen:\n{}",
+                driver.screen()
+            );
+            assert!(
+                src.exists() && existing.exists(),
+                "cancelling must leave both the source and the existing \
+                 destination in place"
+            );
+            assert_eq!(
+                std::fs::read(&existing).unwrap(),
+                b"existing-content",
+                "cancelling must not touch the existing destination's content"
+            );
+            assert!(
+                h.engine.borrow().pending_platform_actions.is_empty(),
+                "cancelling must not queue a trash/move action"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn drag_and_drop_conflict_opens_confirm_replace_via_shell_app() {
+            let dir = scratch_move_conflict("dragdrop");
+            let src = dir.join("foo.txt");
+            let dest_dir = dir.join("sub");
+            let existing = dest_dir.join("foo.txt");
+
+            let engine = engine_with_explorer(&dir);
+            let src_row = engine
+                .explorer_rows
+                .iter()
+                .position(|r| r.path == src)
+                .expect("foo.txt must have a row");
+            let dest_row = engine
+                .explorer_rows
+                .iter()
+                .position(|r| r.path == dest_dir)
+                .expect("sub/ must have a row");
+
+            let mut h = harness(engine);
+            crate::render::apply_explorer_drop(&mut h.engine.borrow_mut(), src_row, Some(dest_row));
+            let driver = &mut h.driver;
+            driver.render();
+            assert!(
+                driver.screen_has("Confirm Move"),
+                "dropping foo.txt onto sub/ must open the move \
+                 confirmation dialog; screen:\n{}",
+                driver.screen()
+            );
+
+            driver.press_named(quadraui::NamedKey::Enter); // "Yes"
+            driver.render();
+            assert!(
+                driver.screen_has("Confirm Replace"),
+                "a drag-and-drop move onto an existing file must open the \
+                 \"Confirm Replace\" dialog, same as any other move; \
+                 screen:\n{}",
+                driver.screen()
+            );
+
+            driver.click_text("[R]eplace");
+            driver.render();
+
+            assert!(
+                !driver.screen_has("Confirm Replace"),
+                "confirming Replace must close the dialog; screen:\n{}",
+                driver.screen()
+            );
+            let actions = h.engine.borrow().pending_platform_actions.clone();
+            assert!(
+                actions.iter().any(|a| matches!(
+                    a,
+                    crate::core::engine::PendingPlatformAction::ReplaceViaTrash {
+                        old_dest,
+                        ..
+                    } if old_dest == &existing
+                )),
+                "Replace must queue a ReplaceViaTrash action for the \
+                 dragged file's conflict; got {actions:?}"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn move_dialog_conflict_opens_confirm_replace_directly_via_shell_app() {
+            let dir = scratch_move_conflict("movedlg");
+            let src = dir.join("foo.txt");
+            let existing = dir.join("sub").join("foo.txt");
+
+            let mut engine = plain_engine();
+            engine.cwd = dir.clone();
+            engine.start_move_file_dialog(&src, &dir);
+            engine
+                .dialog
+                .as_mut()
+                .and_then(|d| d.input.as_mut())
+                .expect("the move dialog carries a destination input")
+                .value = "sub".to_string();
+            let mut h = harness(engine);
+            let driver = &mut h.driver;
+            driver.render();
+            assert!(
+                driver.screen_has("Move 'foo.txt'"),
+                "precondition: the move-file dialog must paint; screen:\n{}",
+                driver.screen()
+            );
+
+            driver.press_named(quadraui::NamedKey::Enter); // "Move"
+            driver.render();
+            assert!(
+                driver.screen_has("Confirm Replace"),
+                "submitting the move dialog onto an existing file must \
+                 open \"Confirm Replace\" directly, without a plain \
+                 \"Confirm Move\" step first; screen:\n{}",
+                driver.screen()
+            );
+
+            driver.press_named(quadraui::NamedKey::Enter); // Cancel (default)
+            driver.render();
+            assert!(
+                !driver.screen_has("Confirm Replace"),
+                "cancelling must close the dialog; screen:\n{}",
+                driver.screen()
+            );
+            assert!(
+                src.exists() && existing.exists(),
+                "cancelling the replace dialog from the move-file flow \
+                 must leave both files in place"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn folder_destination_is_refused_outright_via_shell_app() {
+            let dir = std::env::temp_dir().join(format!(
+                "vimcode_test_2359_folder_{}_{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("container").join("samefolder")).unwrap();
+            std::fs::create_dir_all(dir.join("samefolder")).unwrap();
+            std::fs::write(
+                dir.join("samefolder").join("marker.txt"),
+                b"source-folder-marker",
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("container").join("samefolder").join("marker.txt"),
+                b"existing-folder-marker",
+            )
+            .unwrap();
+
+            let src = dir.join("samefolder");
+            let dest_dir = dir.join("container");
+            let existing = dest_dir.join("samefolder");
+
+            let mut engine = plain_engine();
+            engine.cwd = dir.clone();
+            engine.confirm_move_file(&src, &dest_dir);
+            let mut h = harness(engine);
+            let driver = &mut h.driver;
+            driver.render();
+            assert!(
+                driver.screen_has("Confirm Move"),
+                "precondition: the move confirmation dialog must paint; \
+                 screen:\n{}",
+                driver.screen()
+            );
+
+            driver.press_named(quadraui::NamedKey::Enter); // "Yes"
+            driver.render();
+
+            assert!(
+                !driver.screen_has("Confirm Replace"),
+                "a folder destination must never be offered Replace; \
+                 screen:\n{}",
+                driver.screen()
+            );
+            assert!(
+                driver.screen_contains("is a folder and cannot be replaced"),
+                "the status line must explain the folder refusal; \
+                 screen:\n{}",
+                driver.screen()
+            );
+            assert_eq!(
+                std::fs::read(existing.join("marker.txt")).unwrap(),
+                b"existing-folder-marker",
+                "the existing destination folder must be untouched"
+            );
+            assert!(
+                src.join("marker.txt").exists(),
+                "the source folder must still exist after a refused move"
+            );
+            assert!(
+                h.engine.borrow().pending_platform_actions.is_empty(),
+                "a refused folder conflict must not queue any platform \
+                 action"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
     // `.` after an insert that contained a cursor key
     // ─────────────────────────────────────────────────────────────────────────
     mod dot_repeat_insert_cursor_key_2293 {
