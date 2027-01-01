@@ -856,7 +856,7 @@ impl Engine {
                 // longer exist. Mirrors the pattern in
                 // `Engine::diff_peek_revert`.
                 if let Some(bid) = self.buffer_manager.find_by_path(path) {
-                    self.reload_buffer_from_disk(bid);
+                    self.reload_discarded_buffer(bid);
                 }
                 self.message = self.discard_result_message(
                     &dir,
@@ -869,27 +869,13 @@ impl Engine {
         self.sc_refresh();
     }
 
-    /// Reload a single buffer's contents from disk — through the undo
-    /// tree like any other reload, so `u` can bring a discarded change
-    /// back instead of it vanishing the moment the watcher or this panel
-    /// notices the file changed — and refresh its git-diff cache.
-    /// Silent no-op if the buffer has no file path or the read fails (the
-    /// caller typically logs its own message).
-    fn reload_buffer_from_disk(&mut self, bid: crate::core::engine::BufferId) {
-        let undoreload = self.settings.undoreload;
-        let local_history = self.local_history_config();
-        let Some(state) = self.buffer_manager.get_mut(bid) else {
-            return;
-        };
-        if state.reload_from_disk(undoreload, &local_history).is_err() {
+    /// Reload one buffer after its file was discarded; `u` can bring the
+    /// discarded change back. Silent no-op if the buffer has no file path or
+    /// the read fails (the caller typically logs its own message).
+    fn reload_discarded_buffer(&mut self, bid: crate::core::engine::BufferId) {
+        if self.reload_buffer_from_disk(bid).is_err() {
             return;
         }
-        self.refresh_git_diff(bid);
-        // Notify the LSP that the buffer contents changed so it updates its
-        // internal model and cached diagnostics. Also send `didSave` since
-        // servers configured with `check on save` won't re-run diagnostics
-        // until they see a save; discarding from disk is effectively a save.
-        self.lsp_dirty_buffers.insert(bid, true);
         // Also send `didSave`: rust-analyzer (and other servers
         // configured with `check on save`) won't re-run diagnostics
         // until they see a save. Discard IS effectively a save
@@ -921,7 +907,7 @@ impl Engine {
                 .iter()
                 .any(|d| d.canonicalize().unwrap_or_else(|_| d.clone()) == canonical);
             if discarded {
-                self.reload_buffer_from_disk(bid);
+                self.reload_discarded_buffer(bid);
             }
         }
     }

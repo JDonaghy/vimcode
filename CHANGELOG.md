@@ -47,6 +47,11 @@ log` for that history).
   differences.
 
 ### Fixed
+- vimcode no longer crashes on the next search after an open file gets shorter
+  on disk, whether another program rewrote it or you discarded changes in
+  Source Control.
+- Saving no longer reports your own file as "reloaded", and no longer asks what
+  to do about an outside change if you resume typing straight away.
 - **Data loss:** reloading a file that changed on disk can be undone with `u`.
   It used to wipe the undo history, so text overwritten by another program could
   not be recovered. This also covers `:e!`, project-wide replace and Source

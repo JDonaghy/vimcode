@@ -1322,17 +1322,8 @@ impl Engine {
                 })
             });
             if let Some(id) = buf_id {
-                // Reload through the undo tree like any other reload —
-                // `BufferState::reload_from_disk` reads `state.file_path`,
-                // which `canonical` above already matched to this same
-                // `modified_path`, so `u` can bring the pre-replace text
-                // back as one ordinary undo step.
-                let undoreload = self.settings.undoreload;
-                let local_history = self.local_history_config();
-                if let Some(state) = self.buffer_manager.get_mut(id) {
-                    let _ = state.reload_from_disk(undoreload, &local_history);
-                }
-                self.refresh_git_diff(id);
+                // `u` brings the pre-replace text back as one undo step.
+                let _ = self.reload_buffer_from_disk(id);
             }
         }
 
