@@ -10,7 +10,20 @@ pub enum ExplorerKeyResult {
     Ignored,
 }
 
+/// Live-refresh state for the explorer tree.
+#[derive(Debug, Default)]
+pub struct ExplorerWatchState {
+    /// Never create OS watches for explorer folders; poll them instead.
+    pub force_poll: bool,
+    /// How many times an external change actually replaced the rows.
+    pub refresh_count: u64,
+}
+
 impl Engine {
+    /// Deliver one filesystem event for `path` as if the OS watcher had
+    /// reported it.
+    pub fn explorer_inject_fs_event(&mut self, _path: &Path) {}
+
     pub fn explorer_rebuild_rows(&mut self) {
         let root = self.cwd.clone();
         self.explorer_rows = build_explorer_rows(

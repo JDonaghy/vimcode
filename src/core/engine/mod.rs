@@ -5216,6 +5216,10 @@ pub struct Engine {
     file_watcher_rx: Option<std::sync::mpsc::Receiver<notify::Result<notify::Event>>>,
     /// Paths that have been reported as modified but not yet handled (avoids duplicate dialogs).
     pub file_watcher_pending: HashSet<PathBuf>,
+    /// Live-refresh state for the explorer tree: which folders are watched
+    /// for external changes, which fall back to polling, and the pending
+    /// rebuild. See [`explorer_ops::ExplorerWatchState`].
+    pub explorer_watch: explorer_ops::ExplorerWatchState,
 
     // ─── Phase B.2: accelerator registry ─────────────────────────────────
     /// Registered accelerators. Backends call [`Engine::match_accelerator`]
@@ -5976,6 +5980,7 @@ impl Engine {
             file_watcher: None,
             file_watcher_rx: None,
             file_watcher_pending: HashSet::new(),
+            explorer_watch: explorer_ops::ExplorerWatchState::default(),
             accelerators: Vec::new(),
             idle_last_file_check: std::time::Instant::now(),
             session_autosave_last_check: std::time::Instant::now(),

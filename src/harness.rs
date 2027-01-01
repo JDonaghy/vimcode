@@ -129,6 +129,11 @@ pub mod plugin_panel;
 #[cfg(test)]
 pub mod rest_client;
 
+/// Driver-tier black-box tests for the explorer noticing files created,
+/// deleted or renamed outside vimcode.
+#[cfg(test)]
+mod explorer_external_changes;
+
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
