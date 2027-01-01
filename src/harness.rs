@@ -134,6 +134,11 @@ pub mod rest_client;
 #[cfg(test)]
 mod explorer_external_changes;
 
+/// Driver-tier scenarios: an open file is overwritten by another program and
+/// the OS file watcher reloads it.
+#[cfg(test)]
+mod open_file_overwritten;
+
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
