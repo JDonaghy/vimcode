@@ -2595,8 +2595,9 @@ impl Engine {
     /// cold start does (`tab_switcher_origin`, `tab_switcher_deadline`),
     /// so the popup this opens behaves identically to one opened by
     /// Ctrl+Tab for every key that can follow it: `Tab`/`Shift-Tab`
-    /// cycle-and-switch through `tab_switcher_cycle`'s already-open
-    /// branch, `Escape` restores `tab_switcher_origin` via
+    /// cycle-and-switch through `tab_switcher_cycle` (the first press
+    /// lands on the highlighted row, since `tab_switcher_landed` is still
+    /// `false`; later presses step on from it), `Escape` restores `tab_switcher_origin` via
     /// `tab_switcher_cancel`, the idle timeout ends it via
     /// `tick_tab_switcher_timeout`, and `Enter` switches to the
     /// highlighted row and commits it via `tab_switcher_goto_selected` +
@@ -2612,6 +2613,7 @@ impl Engine {
         self.tab_switcher_origin = Some((self.active_group, self.active_tab().id));
         self.tab_switcher_open = true;
         self.tab_switcher_selected = 1; // Start on the second item (previous tab)
+        self.tab_switcher_landed = false;
         self.tab_switcher_deadline = Some(std::time::Instant::now() + Self::TAB_SWITCHER_TIMEOUT);
     }
 
@@ -2648,6 +2650,10 @@ impl Engine {
             self.tab_switcher_origin = Some((self.active_group, self.active_tab().id));
             self.tab_switcher_open = true;
             self.tab_switcher_selected = if forward { 1 } else { self.tab_mru.len() - 1 };
+        } else if !self.tab_switcher_landed {
+            // Opened by `open_tab_switcher`, which highlighted a row without
+            // switching: the first cycling key lands on that row rather
+            // than stepping past it.
         } else {
             let len = self.tab_mru.len();
             if len == 0 {
@@ -2664,6 +2670,7 @@ impl Engine {
             }
         }
         self.tab_switcher_goto_selected();
+        self.tab_switcher_landed = true;
         self.tab_switcher_deadline = Some(std::time::Instant::now() + Self::TAB_SWITCHER_TIMEOUT);
     }
 

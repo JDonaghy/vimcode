@@ -3643,6 +3643,11 @@ pub struct Engine {
     /// (`Engine::tab_switcher_cancel`) can snap back to it. `Some` only
     /// while `tab_switcher_open` is `true`.
     pub tab_switcher_origin: Option<(GroupId, TabId)>,
+    /// Whether the editor currently shows the `tab_switcher_selected` row.
+    /// `false` right after `open_tab_switcher` (which highlights a row
+    /// without switching), so the next cycling key lands on that row
+    /// instead of stepping past it; `true` once a cycle has landed.
+    pub tab_switcher_landed: bool,
     /// The instant after which an idle tick ends the cycle with no further
     /// cycling key — `TAB_SWITCHER_TIMEOUT` after the most recent cycling
     /// keystroke. Consulted by `tick_tab_switcher_timeout`. `None` whenever
@@ -5606,6 +5611,7 @@ impl Engine {
             tab_switcher_open: false,
             tab_switcher_selected: 0,
             tab_switcher_origin: None,
+            tab_switcher_landed: false,
             tab_switcher_deadline: None,
             tab_mru: vec![(GroupId(0), TabId(1))],
             tab_nav_history: vec![(GroupId(0), TabId(1))],
