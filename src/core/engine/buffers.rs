@@ -4279,7 +4279,7 @@ impl Engine {
     }
 
     /// Add a file to the watch list.
-    fn watch_file(&mut self, path: &Path) {
+    pub(crate) fn watch_file(&mut self, path: &Path) {
         use notify::{RecursiveMode, Watcher};
 
         if let Some(ref mut watcher) = self.file_watcher {
@@ -4326,26 +4326,46 @@ impl Engine {
         }
     }
 
-    /// Poll the file watcher for external modifications and show reload dialogs.
-    /// Called from the backend's tick function.
-    pub fn tick_file_watcher(&mut self) {
+    /// Poll the file watcher: reload (or offer to reload) open buffers
+    /// changed on disk, and feed entries created, removed or renamed in the
+    /// explorer's folders to its live refresh. Returns `true` when a redraw
+    /// is needed. Called from the backend's tick function.
+    pub fn tick_file_watcher(&mut self) -> bool {
+        use notify::event::ModifyKind;
         use notify::EventKind;
 
-        let Some(ref rx) = self.file_watcher_rx else {
-            return;
-        };
-
         let mut modified_paths: Vec<PathBuf> = Vec::new();
-        while let Ok(Ok(event)) = rx.try_recv() {
-            if matches!(event.kind, EventKind::Modify(_) | EventKind::Create(_)) {
+        let mut listing_changes: Vec<PathBuf> = Vec::new();
+        if let Some(ref rx) = self.file_watcher_rx {
+            while let Ok(event) = rx.try_recv() {
+                let Ok(event) = event else { continue };
+                // Content and metadata changes never alter a folder listing.
+                let lists = !matches!(
+                    event.kind,
+                    EventKind::Access(_)
+                        | EventKind::Modify(ModifyKind::Data(_))
+                        | EventKind::Modify(ModifyKind::Metadata(_))
+                );
+                let reloads = matches!(event.kind, EventKind::Modify(_) | EventKind::Create(_));
                 for path in event.paths {
-                    let canonical = path.canonicalize().unwrap_or(path);
-                    if !self.file_watcher_pending.contains(&canonical) {
-                        modified_paths.push(canonical);
+                    if lists {
+                        listing_changes.push(path.clone());
+                    }
+                    if reloads {
+                        let canonical = path.canonicalize().unwrap_or(path);
+                        if !self.file_watcher_pending.contains(&canonical)
+                            && !modified_paths.contains(&canonical)
+                        {
+                            modified_paths.push(canonical);
+                        }
                     }
                 }
             }
         }
+        for path in &listing_changes {
+            self.explorer_note_fs_change(path);
+        }
+        let mut redraw = false;
 
         for path in modified_paths {
             // Only prompt for files we have open
@@ -4405,7 +4425,10 @@ impl Engine {
                 // Auto-reload non-dirty buffers
                 self.reload_file_from_disk(&path);
             }
+            redraw = true;
         }
+        redraw |= self.explorer_tick_watch();
+        redraw
     }
 
     /// Reload a buffer's content from disk.

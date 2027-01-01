@@ -2023,7 +2023,7 @@ pub struct ContextMenuState {
 }
 
 /// One visible row in the flat explorer file-tree list.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExplorerRow {
     pub depth: usize,
     pub name: String,
@@ -6307,7 +6307,7 @@ impl Engine {
         redraw |= self.tick_syntax_debounce();
         redraw |= self.tick_keymap_timeout();
         self.tick_swap_files();
-        self.tick_file_watcher();
+        redraw |= self.tick_file_watcher();
         redraw |= self.tick_git_branch();
         if self.prune_toasts() {
             redraw = true;

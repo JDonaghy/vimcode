@@ -31,7 +31,11 @@ pub(crate) fn build_tab_bar_for_group_by_id(engine: &Engine, group_id: GroupId) 
             let window_id = tab.active_window;
             let (name, dirty, preview) = if let Some(window) = engine.windows.get(&window_id) {
                 if let Some(state) = engine.buffer_manager.get(window.buffer_id) {
-                    (state.display_name(), state.dirty, state.preview)
+                    let mut name = state.display_name();
+                    if engine.buffer_deleted_on_disk(window.buffer_id) {
+                        name.push_str(" (deleted)");
+                    }
+                    (name, state.dirty, state.preview)
                 } else {
                     ("[No Name]".to_string(), false, false)
                 }

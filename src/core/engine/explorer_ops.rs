@@ -1,6 +1,6 @@
 use super::*;
 use crate::core::settings::ExplorerAction;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExplorerKeyResult {
@@ -10,21 +10,242 @@ pub enum ExplorerKeyResult {
     Ignored,
 }
 
+/// Shortest gap between two rebuilds caused by filesystem events, so a
+/// burst (a branch switch, a build) costs a few rebuilds per second at most.
+const EXPLORER_FS_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// How often folders without an OS watch are re-read.
+const EXPLORER_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How often open buffers are checked for having been deleted on disk when
+/// no filesystem event prompts an earlier check.
+const DELETED_FILE_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Live-refresh state for the explorer tree.
+///
+/// The workspace root and every expanded folder get a non-recursive OS
+/// watch (never a recursive one: large repositories exhaust OS watch
+/// limits). A folder whose watch cannot be created is polled instead.
+/// Events only mark the tree dirty; the rows are rebuilt at most once per
+/// [`EXPLORER_FS_DEBOUNCE`] and replace the painted tree only when they
+/// differ from what is shown.
 #[derive(Debug, Default)]
 pub struct ExplorerWatchState {
     /// Never create OS watches for explorer folders; poll them instead.
     pub force_poll: bool,
     /// How many times an external change actually replaced the rows.
     pub refresh_count: u64,
+    /// Watched folders: the path as it appears in the rows, and its
+    /// canonical form (what OS events report).
+    watched: HashMap<PathBuf, PathBuf>,
+    /// Folders that could not be watched and are polled instead.
+    polled: HashSet<PathBuf>,
+    /// A filesystem event touched a visible folder since the last rebuild.
+    dirty: bool,
+    last_refresh: Option<std::time::Instant>,
+    last_poll: Option<std::time::Instant>,
+    /// Open buffers whose file is missing on disk.
+    deleted_buffers: HashSet<BufferId>,
+    /// A filesystem event arrived; check open buffers for deletion on the
+    /// next tick rather than waiting for the periodic check.
+    deleted_check_pending: bool,
+    last_deleted_check: Option<std::time::Instant>,
+}
+
+impl ExplorerWatchState {
+    /// Whether a change at `path` can alter a watched or polled folder's
+    /// listing: `path` is a direct child of one, or is one.
+    fn covers(&self, path: &Path) -> bool {
+        let known = |p: &Path| {
+            self.watched.contains_key(p)
+                || self.polled.contains(p)
+                || self.watched.values().any(|c| c == p)
+        };
+        if known(path) {
+            return true;
+        }
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        if known(parent) {
+            return true;
+        }
+        parent.canonicalize().is_ok_and(|c| known(&c))
+    }
 }
 
 impl Engine {
     /// Deliver one filesystem event for `path` as if the OS watcher had
-    /// reported it.
-    pub fn explorer_inject_fs_event(&mut self, _path: &Path) {}
+    /// reported it — the same entry point the watcher's own events take.
+    pub fn explorer_inject_fs_event(&mut self, path: &Path) {
+        self.explorer_note_fs_change(path);
+    }
+
+    /// Record that `path` was created, removed or renamed on disk.
+    pub(crate) fn explorer_note_fs_change(&mut self, path: &Path) {
+        self.explorer_watch.deleted_check_pending = true;
+        if let Some(name) = path.file_name() {
+            if explorer_is_excluded(&name.to_string_lossy(), &self.settings.explorer_exclude) {
+                return;
+            }
+        }
+        if self.explorer_watch.covers(path) {
+            self.explorer_watch.dirty = true;
+        }
+    }
+
+    /// Whether the open buffer `id`'s file has been deleted on disk.
+    pub fn buffer_deleted_on_disk(&self, id: BufferId) -> bool {
+        self.explorer_watch.deleted_buffers.contains(&id)
+    }
+
+    /// Add and remove OS watches so that exactly the root and the expanded
+    /// folders currently in the rows are watched (or polled). Run by every
+    /// rebuild, so expanding, collapsing, changing workspace and a watched
+    /// folder disappearing all update the watch set.
+    fn explorer_sync_watches(&mut self) {
+        use notify::{RecursiveMode, Watcher};
+
+        let desired: HashSet<PathBuf> = self
+            .explorer_rows
+            .iter()
+            .filter(|r| r.is_dir && r.is_expanded && !r.is_placeholder)
+            .map(|r| r.path.clone())
+            .collect();
+
+        let stale: Vec<PathBuf> = self
+            .explorer_watch
+            .watched
+            .keys()
+            .filter(|p| !desired.contains(*p))
+            .cloned()
+            .collect();
+        for path in stale {
+            if let Some(canonical) = self.explorer_watch.watched.remove(&path) {
+                if let Some(watcher) = self.file_watcher.as_mut() {
+                    let _ = watcher.unwatch(&canonical);
+                }
+            }
+        }
+        self.explorer_watch.polled.retain(|p| desired.contains(p));
+
+        for path in desired {
+            if self.explorer_watch.watched.contains_key(&path)
+                || self.explorer_watch.polled.contains(&path)
+            {
+                continue;
+            }
+            let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+            let watched = !self.explorer_watch.force_poll
+                && self
+                    .file_watcher
+                    .as_mut()
+                    .is_some_and(|w| w.watch(&canonical, RecursiveMode::NonRecursive).is_ok());
+            if watched {
+                self.explorer_watch.watched.insert(path, canonical);
+                // Anything that changed between reading this folder and
+                // watching it is picked up by one more rebuild.
+                self.explorer_watch.dirty = true;
+            } else {
+                self.explorer_watch.polled.insert(path);
+            }
+        }
+    }
+
+    /// Keep the explorer in step with the filesystem: sync watches, poll
+    /// unwatched folders, and rebuild the rows when something changed.
+    /// Returns `true` when the painted tree or a tab's label changed.
+    pub(crate) fn explorer_tick_watch(&mut self) -> bool {
+        let now = std::time::Instant::now();
+
+        if !self.explorer_watch.polled.is_empty()
+            && self
+                .explorer_watch
+                .last_poll
+                .is_none_or(|t| now.duration_since(t) >= EXPLORER_POLL_INTERVAL)
+        {
+            self.explorer_watch.last_poll = Some(now);
+            self.explorer_watch.dirty = true;
+            self.explorer_watch.deleted_check_pending = true;
+        }
+
+        let mut redraw = self.tick_deleted_buffers(now);
+
+        if self.explorer_watch.dirty
+            && self
+                .explorer_watch
+                .last_refresh
+                .is_none_or(|t| now.duration_since(t) >= EXPLORER_FS_DEBOUNCE)
+        {
+            self.explorer_watch.dirty = false;
+            self.explorer_watch.last_refresh = Some(now);
+            let before = self.explorer_rows.clone();
+            self.explorer_rebuild_rows();
+            if self.explorer_rows != before {
+                self.explorer_watch.refresh_count += 1;
+                redraw = true;
+            }
+        }
+        redraw
+    }
+
+    /// Mark open buffers whose file was deleted on disk, and clear the mark
+    /// when the file reappears. The buffer and its text are never touched.
+    fn tick_deleted_buffers(&mut self, now: std::time::Instant) -> bool {
+        let due = self.explorer_watch.deleted_check_pending
+            || self
+                .explorer_watch
+                .last_deleted_check
+                .is_none_or(|t| now.duration_since(t) >= DELETED_FILE_CHECK_INTERVAL);
+        if !due {
+            return false;
+        }
+        self.explorer_watch.deleted_check_pending = false;
+        self.explorer_watch.last_deleted_check = Some(now);
+
+        let mut changed = false;
+        let mut reappeared: Vec<PathBuf> = Vec::new();
+        let mut live: HashSet<BufferId> = HashSet::new();
+        let candidates: Vec<(BufferId, PathBuf)> = self
+            .buffer_manager
+            .iter()
+            .filter(|(_, s)| s.file_mtime.is_some())
+            .filter_map(|(id, s)| Some((*id, s.file_path.clone()?)))
+            .collect();
+        for (id, path) in candidates {
+            live.insert(id);
+            let missing = matches!(
+                std::fs::symlink_metadata(&path),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            );
+            if missing {
+                changed |= self.explorer_watch.deleted_buffers.insert(id);
+            } else if self.explorer_watch.deleted_buffers.remove(&id) {
+                changed = true;
+                reappeared.push(path);
+            }
+        }
+        self.explorer_watch
+            .deleted_buffers
+            .retain(|id| live.contains(id));
+        for path in reappeared {
+            // A recreated file is a new inode; the old watch died with it.
+            self.watch_file(&path);
+        }
+        changed
+    }
 
     pub fn explorer_rebuild_rows(&mut self) {
+        let old_rows = std::mem::take(&mut self.explorer_rows);
+        let (old_selected, old_scroll) = {
+            let tree = self.explorer_tree.borrow();
+            (
+                tree.selected_path()
+                    .and_then(|p| p.first())
+                    .map(|&i| i as usize),
+                tree.scroll_offset(),
+            )
+        };
         let root = self.cwd.clone();
         self.explorer_rows = build_explorer_rows(
             &root,
@@ -70,8 +291,52 @@ impl Engine {
             }
         }
         self.explorer_resync_edit_path();
+        self.explorer_sync_watches();
+
+        // Keep the selection and the top visible row on the same paths; a
+        // row that is gone resolves to its nearest remaining neighbour.
+        let new_index: HashMap<(&Path, bool), usize> = self
+            .explorer_rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| ((r.path.as_path(), r.is_placeholder), i))
+            .collect();
+        let relocate = |old: usize| -> Option<usize> {
+            let lookup = |i: usize| {
+                old_rows
+                    .get(i)
+                    .and_then(|r| new_index.get(&(r.path.as_path(), r.is_placeholder)))
+                    .copied()
+            };
+            (0..old_rows.len())
+                .find_map(|d| lookup(old + d).or_else(|| lookup(old.checked_sub(d)?)))
+        };
+        let new_selected = old_selected
+            .filter(|&i| i < old_rows.len())
+            .and_then(relocate);
+        let new_scroll = (old_scroll > 0 && old_scroll < old_rows.len())
+            .then(|| relocate(old_scroll))
+            .flatten();
+        drop(new_index);
+
         let mut tree = self.explorer_tree.borrow_mut();
-        match tree.selected_row_index() {
+        if !tree.is_editing() {
+            if let Some(idx) = new_selected {
+                tree.set_selected_path(Some(vec![idx as u16]));
+            }
+        }
+        if let Some(offset) = new_scroll {
+            if offset != old_scroll {
+                tree.set_scroll_offset(offset);
+            }
+        }
+        // Indexed against the rows just built, not the host's copy (which
+        // only catches up at the next paint).
+        let selected = tree
+            .selected_path()
+            .and_then(|p| p.first())
+            .map(|&i| i as usize);
+        match selected {
             Some(idx) if idx >= self.explorer_rows.len() && !self.explorer_rows.is_empty() => {
                 tree.set_selected_path(Some(vec![(self.explorer_rows.len() - 1) as u16]));
             }
