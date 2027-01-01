@@ -686,11 +686,20 @@ impl Engine {
             }
             self.explorer_new_entry_pending = None;
             if is_folder {
-                match std::fs::create_dir_all(&target) {
-                    Ok(_) => self.message = format!("Created folder: {}", new_text),
-                    Err(e) => self.message = format!("Error creating folder: {}", e),
-                }
+                let created = match std::fs::create_dir_all(&target) {
+                    Ok(_) => {
+                        self.message = format!("Created folder: {}", new_text);
+                        true
+                    }
+                    Err(e) => {
+                        self.message = format!("Error creating folder: {}", e);
+                        false
+                    }
+                };
                 self.explorer_rebuild_rows();
+                if created {
+                    self.explorer_select_row_at_path(&target);
+                }
             } else if let Err(e) = target
                 .parent()
                 .map_or(Ok(()), std::fs::create_dir_all)
@@ -701,6 +710,7 @@ impl Engine {
             } else {
                 self.message = format!("Created: {}", new_text);
                 self.explorer_rebuild_rows();
+                self.explorer_select_row_at_path(&target);
                 self.open_file_in_tab(&target);
                 self.explorer_has_focus = false;
             }
@@ -710,6 +720,7 @@ impl Engine {
                     self.explorer_rename_target = None;
                     self.message = format!("Renamed to '{}'", new_text);
                     self.explorer_rebuild_rows();
+                    self.explorer_select_row_at_path(&old_path.with_file_name(new_text));
                 }
                 Err(e) if e == Self::rename_conflict_message(new_text) => {
                     self.message = e;
@@ -735,6 +746,26 @@ impl Engine {
                 }
             }
         }
+    }
+
+    /// Select the row whose path is `path` and scroll it into view. A no-op
+    /// when no row has that path. Rebuilds keep the selection on the same
+    /// path, so an entry that vimcode itself just created or renamed needs
+    /// this to become the selection instead of a neighbour.
+    fn explorer_select_row_at_path(&mut self, path: &Path) {
+        let Some(idx) = self
+            .explorer_rows
+            .iter()
+            .position(|r| !r.is_placeholder && r.path == path)
+        else {
+            return;
+        };
+        let mut tree = self.explorer_tree.borrow_mut();
+        if tree.is_editing() {
+            return;
+        }
+        tree.set_selected_path(Some(vec![idx as u16]));
+        tree.scroll_to_visible(idx, self.explorer_viewport_rows.get());
     }
 
     /// Re-open the inline edit box for a pending New File/Folder at its
