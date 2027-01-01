@@ -146,6 +146,53 @@ both_backends!(
     search_after_shrink
 );
 
+// ── Source Control discard shrinks the open file ────────────────────────
+
+fn open_committed_then_grown(tag: &str) -> Engine {
+    let engine = open_file(tag, "short now\n");
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .current_dir(&engine.cwd)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "open.txt"]);
+    git(&["commit", "-q", "-m", "base"]);
+    let grown = format!("short now\n{}", "line\n".repeat(20));
+    std::fs::write(engine.cwd.join("open.txt"), grown).unwrap();
+    let mut reopened = Engine::new_for_test();
+    reopened.cwd = engine.cwd.clone();
+    reopened.open_file_in_tab(&engine.cwd.join("open.txt"));
+    reopened
+}
+
+fn search_after_discard<D: ConformanceDriver + DrivesIdle>(
+    driver: &mut D,
+    engine: &RefCell<Engine>,
+) {
+    driver.type_text("G");
+    engine.borrow_mut().sc_discard_file("open.txt");
+    driver.type_text("/now");
+    driver.press_named(NamedKey::Enter);
+    driver.type_text("iX");
+    assert!(
+        driver.screen_has("short Xnow"),
+        "the cursor must be back inside the discarded file: {:?}",
+        driver.inventory()
+    );
+}
+
+#[cfg(not(target_os = "windows"))]
+both_backends!(
+    cursor_stays_inside_a_discarded_file,
+    |t: &str| open_committed_then_grown(&format!("discard_{t}")),
+    search_after_discard
+);
+
 // ── vimcode's own save ──────────────────────────────────────────────────
 
 fn own_save_is_silent<D: ConformanceDriver + DrivesIdle>(driver: &mut D, engine: &RefCell<Engine>) {
