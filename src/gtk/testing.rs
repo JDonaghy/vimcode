@@ -23889,6 +23889,178 @@ mod engine_key_from_ui_gtk_tests {
         );
     }
 
+    // Ctrl+Tab / Alt+t immediate-switch cycle
+
+    /// Two file tabs with distinct content (tab b active, tab a is the
+    /// other, most-recently-used-before-b tab) under a short `/tmp` path
+    /// (see `engine_with_many_file_tabs`'s doc for why `std::env::temp_dir()`
+    /// is avoided here), so a test can tell from painted content alone
+    /// which tab is showing.
+    fn engine_with_two_distinct_file_tabs_gtk() -> Engine {
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/vc2366_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_a = dir.join("a2366.txt");
+        let file_b = dir.join("b2366.txt");
+        std::fs::write(&file_a, "AAA2366 content\n").unwrap();
+        std::fs::write(&file_b, "BBB2366 content\n").unwrap();
+
+        let mut engine = Engine::new();
+        engine
+            .open_file_with_mode(&file_a, crate::core::engine::OpenMode::Permanent)
+            .unwrap();
+        engine.new_tab(Some(&file_b));
+        engine
+    }
+
+    fn press_ctrl_tab<A: AppLogic>(h: &mut Harness<A>) {
+        press(
+            h,
+            Key::Named(NamedKey::Tab),
+            Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        );
+    }
+
+    /// The first Ctrl+Tab press must switch the editor to the
+    /// next-most-recently-used tab right away, with the popup painted
+    /// over it, rather than waiting for Enter.
+    #[test]
+    fn ctrl_tab_switches_the_editor_immediately_on_gtk() {
+        let mut h = harness(engine_with_two_distinct_file_tabs_gtk(), 1400, 900);
+        h.driver.render();
+        assert!(
+            h.driver.screen_contains("BBB2366"),
+            "precondition: tab b is active; screen:\n{:?}",
+            h.driver.painted_texts()
+        );
+
+        press_ctrl_tab(&mut h);
+        h.driver.render();
+
+        assert!(
+            h.driver.screen_contains("AAA2366") && h.driver.screen_contains("Open Tabs"),
+            "one Ctrl+Tab must switch to tab a immediately and paint the \
+             switcher popup over it, not wait for Enter; screen:\n{:?}",
+            h.driver.painted_texts()
+        );
+    }
+
+    /// With only two tabs, two Ctrl+Tab presses wrap back to the tab the
+    /// cycle started from; Escape then closes the popup and leaves that
+    /// tab showing (the cycle made no net change).
+    #[test]
+    fn ctrl_tab_wraps_and_escape_restores_the_original_tab_on_gtk() {
+        let mut h = harness(engine_with_two_distinct_file_tabs_gtk(), 1400, 900);
+        h.driver.render();
+
+        press_ctrl_tab(&mut h);
+        press_ctrl_tab(&mut h);
+        h.driver.render();
+        assert!(
+            h.driver.screen_contains("BBB2366"),
+            "two Ctrl+Tab presses with only two tabs must wrap back to b; \
+             screen:\n{:?}",
+            h.driver.painted_texts()
+        );
+
+        press(&mut h, Key::Named(NamedKey::Escape), Modifiers::default());
+        h.driver.render();
+        assert!(
+            !h.driver.screen_contains("Open Tabs") && h.driver.screen_contains("BBB2366"),
+            "Escape must close the popup and leave the wrapped-to tab \
+             showing; screen:\n{:?}",
+            h.driver.painted_texts()
+        );
+    }
+
+    /// A key other than Tab/Escape/Enter ends the cycle but must still act
+    /// normally on the now-landed buffer — not be swallowed confirming the
+    /// switch.
+    #[test]
+    fn ctrl_tab_other_key_ends_the_cycle_and_still_reaches_the_landed_buffer_on_gtk() {
+        let mut h = harness(engine_with_two_distinct_file_tabs_gtk(), 1400, 900);
+        h.driver.render();
+
+        press_ctrl_tab(&mut h);
+        h.driver.render();
+        assert!(h.driver.screen_contains("AAA2366"));
+
+        press(&mut h, Key::Char('x'), Modifiers::default());
+        h.driver.render();
+
+        assert!(
+            !h.driver.screen_contains("Open Tabs"),
+            "typing a non-cycling key must close the popup; screen:\n{:?}",
+            h.driver.painted_texts()
+        );
+        assert!(
+            !h.driver.screen_contains("AAA2366 content")
+                && h.driver.screen_contains("AA2366 content"),
+            "the 'x' must still delete a character from the now-landed \
+             buffer, proving the keystroke reached the editor instead of \
+             only ending the cycle; screen:\n{:?}",
+            h.driver.painted_texts()
+        );
+    }
+
+    /// An idle tick past the deadline ends the cycle (closes the popup)
+    /// with no further cycling key, committing whichever tab is landed on.
+    #[test]
+    fn ctrl_tab_idle_timeout_closes_the_popup_on_gtk() {
+        let mut h = harness(engine_with_two_distinct_file_tabs_gtk(), 1400, 900);
+        h.driver.render();
+
+        press_ctrl_tab(&mut h);
+        h.driver.render();
+        assert!(h.driver.screen_contains("Open Tabs"));
+
+        h.engine.borrow_mut().tab_switcher_deadline =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        h.driver.tick();
+        h.driver.render();
+
+        assert!(
+            !h.driver.screen_contains("Open Tabs") && h.driver.screen_contains("AAA2366"),
+            "an idle tick past the deadline must close the popup and keep \
+             the landed tab active; screen:\n{:?}",
+            h.driver.painted_texts()
+        );
+    }
+
+    /// Alt+t is the terminal-safe alternative to Ctrl+Tab for a pty that
+    /// cannot send that chord; it must cycle the switcher identically and
+    /// must not be swallowed by the "Terminal" menu's `t` mnemonic.
+    #[test]
+    fn alt_t_switches_tabs_like_ctrl_tab_on_gtk() {
+        let mut h = harness(engine_with_two_distinct_file_tabs_gtk(), 1400, 900);
+        h.driver.render();
+        assert!(h.driver.screen_contains("BBB2366"));
+
+        press(
+            &mut h,
+            Key::Char('t'),
+            Modifiers {
+                alt: true,
+                ..Default::default()
+            },
+        );
+        h.driver.render();
+
+        assert!(
+            h.driver.screen_contains("AAA2366") && h.driver.screen_contains("Open Tabs"),
+            "Alt+t must cycle the tab switcher exactly like Ctrl+Tab, not \
+             reveal or open the Terminal menu; screen:\n{:?}",
+            h.driver.painted_texts()
+        );
+    }
+
     /// `NamedKey::PageDown`/`PageUp` decode to the shared decoder's
     /// `"Page_Down"`/`"Page_Up"` spelling (TUI's spelling).
     /// `Engine::sc_sidebar_navigate`'s nav-key table (`source_control.rs`)

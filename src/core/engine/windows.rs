@@ -2557,6 +2557,11 @@ impl Engine {
     }
 
     /// Open the tab switcher popup, pre-selecting the second MRU entry.
+    /// Ends the tab-switcher cycle once its idle deadline passes (unimplemented stub).
+    pub fn tick_tab_switcher_timeout(&mut self) -> bool {
+        false
+    }
+
     pub fn open_tab_switcher(&mut self) {
         // Opening a modal dismisses passive overlays (LSP hover) so
         // they don't render behind it.
