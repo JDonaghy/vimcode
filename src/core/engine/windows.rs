@@ -961,6 +961,68 @@ impl Engine {
         })
     }
 
+    /// Remove `tab_idx` from `group_id` for a cross-group move (drag,
+    /// `:tabm`-style move, or split-out), leaving `group_id`'s `active_tab`
+    /// pointing at the right remaining tab.
+    ///
+    /// Mirrors `close_tab`'s successor policy: if the removed tab was the
+    /// group's active one, the group falls back to its most-recently-used
+    /// remaining tab (`successor_tab_after_close`), or positional adjacency
+    /// if the MRU has nothing usable. If the removed tab was **not** active,
+    /// the active index is shifted left by one when the removed tab sat to
+    /// its left, and left untouched otherwise — so the group keeps showing
+    /// the same tab regardless of where the removed one sat.
+    ///
+    /// Does not touch `tab_mru` / `tab_nav_history` — the moved tab keeps
+    /// its entries there, which callers rekey to the destination group via
+    /// `rekey_tab_group` once the tab lands. Panics if `tab_idx` is out of
+    /// bounds or `group_id` doesn't exist; callers must check first.
+    fn remove_tab_for_move(&mut self, group_id: GroupId, tab_idx: usize) -> Tab {
+        let group = self
+            .editor_groups
+            .get(&group_id)
+            .expect("remove_tab_for_move: group must exist");
+        let was_active = tab_idx == group.active_tab;
+        let removed_tab_id = group.tabs[tab_idx].id;
+        let successor = was_active
+            .then(|| self.successor_tab_after_close(group_id, removed_tab_id))
+            .flatten();
+
+        let g = self
+            .editor_groups
+            .get_mut(&group_id)
+            .expect("remove_tab_for_move: group must exist");
+        let tab = g.tabs.remove(tab_idx);
+        let tabs_len = g.tabs.len();
+        if was_active {
+            let new_idx = successor
+                .and_then(|tid| g.tabs.iter().position(|t| t.id == tid))
+                .unwrap_or_else(|| tab_idx.min(tabs_len.saturating_sub(1)));
+            g.active_tab = new_idx;
+        } else if tab_idx < g.active_tab {
+            g.active_tab -= 1;
+        }
+        tab
+    }
+
+    /// Rewrite every `tab_mru` / `tab_nav_history` entry for `tab_id` that
+    /// still names `old_group` so it names `new_group` instead. Called after
+    /// a cross-group tab move so the tab keeps its place in the recent-tabs
+    /// list and in back/forward history under its new group, instead of the
+    /// entry silently going stale.
+    fn rekey_tab_group(&mut self, tab_id: TabId, old_group: GroupId, new_group: GroupId) {
+        for entry in self.tab_mru.iter_mut() {
+            if *entry == (old_group, tab_id) {
+                *entry = (new_group, tab_id);
+            }
+        }
+        for entry in self.tab_nav_history.iter_mut() {
+            if *entry == (old_group, tab_id) {
+                *entry = (new_group, tab_id);
+            }
+        }
+    }
+
     /// Close the current tab. Returns true if closed.
     pub fn close_tab(&mut self) -> bool {
         if self.active_group().tabs.len() <= 1 {
@@ -2602,6 +2664,7 @@ impl Engine {
                 self.active_group = gid;
                 if changed {
                     self.explorer_reveal_active_file();
+                    self.tab_mru_touch();
                 }
                 return;
             }
@@ -2881,6 +2944,7 @@ impl Engine {
             .split_at(self.active_group, direction, new_id, false);
         self.prev_active_group = Some(self.active_group);
         self.active_group = new_id;
+        self.tab_mru_touch();
         self.message = "Editor split".to_string();
     }
 
@@ -2904,6 +2968,7 @@ impl Engine {
         self.editor_groups.remove(&closing);
         self.group_layout.remove(closing);
         self.active_group = self.group_layout.group_ids()[0];
+        self.tab_mru_touch();
         // Ensure the new active group's window state is consistent.
         self.repair_active_window();
     }
@@ -2912,40 +2977,36 @@ impl Engine {
     pub fn focus_other_group(&mut self) {
         if let Some(next) = self.group_layout.next_group(self.active_group) {
             self.active_group = next;
+            self.tab_mru_touch();
         }
     }
 
     /// Move the current tab from the active group to the next group.
     ///
-    /// Any `tab_mru`/`tab_nav_history` entry for this tab still names the
-    /// old group; since both stacks are keyed by `(GroupId, TabId)`,
-    /// such an entry simply stops matching anything (the tab isn't in that
-    /// group anymore) rather than being misread as pointing at whatever tab
-    /// now occupies its old slot. No explicit fixup is required.
+    /// Uses `remove_tab_for_move` for the source-side successor/index
+    /// logic and `rekey_tab_group` to carry the moved tab's `tab_mru` /
+    /// `tab_nav_history` entries to its new group, then marks it as the
+    /// most recently used tab since the move focuses it.
     pub fn move_tab_to_other_group(&mut self) {
         if self.group_layout.is_single_group() {
             return;
         }
+        let src = self.active_group;
         if self.active_group().tabs.len() <= 1 {
             self.message = "Cannot move last tab out of group".to_string();
             return;
         }
         let idx = self.active_group().active_tab;
-        let tab = self.active_group_mut().tabs.remove(idx);
-        // Adjust active tab if needed
-        let tabs_len = self.active_group().tabs.len();
-        if self.active_group().active_tab >= tabs_len && tabs_len > 0 {
-            self.active_group_mut().active_tab = tabs_len - 1;
-        }
-        let other = self
-            .group_layout
-            .next_group(self.active_group)
-            .unwrap_or(self.active_group);
+        let tab = self.remove_tab_for_move(src, idx);
+        let tab_id = tab.id;
+        let other = self.group_layout.next_group(src).unwrap_or(src);
         if let Some(other_group) = self.editor_groups.get_mut(&other) {
             other_group.tabs.push(tab);
             other_group.active_tab = other_group.tabs.len() - 1;
         }
+        self.rekey_tab_group(tab_id, src, other);
         self.active_group = other;
+        self.tab_mru_touch();
     }
 
     /// Adjust the group split ratio of the parent split containing the active group.
@@ -2977,8 +3038,10 @@ impl Engine {
 
     /// Move a tab from one group to another at a specific insertion index.
     ///
-    /// See `move_tab_to_other_group` re: `tab_mru` — stale cross-group
-    /// entries harmlessly stop matching rather than repointing.
+    /// Uses `remove_tab_for_move` for the source-side successor/index
+    /// logic and `rekey_tab_group` to carry the moved tab's `tab_mru` /
+    /// `tab_nav_history` entries to its new group, then marks it as the
+    /// most recently used tab since the move focuses it.
     pub fn move_tab_to_target_group_at(
         &mut self,
         src_group: GroupId,
@@ -2989,23 +3052,24 @@ impl Engine {
         if src_group == target_group {
             return;
         }
-        let tab = match self.editor_groups.get_mut(&src_group) {
-            Some(g) if tab_idx < g.tabs.len() => {
-                let t = g.tabs.remove(tab_idx);
-                if g.active_tab >= g.tabs.len() && !g.tabs.is_empty() {
-                    g.active_tab = g.tabs.len() - 1;
-                }
-                t
-            }
-            _ => return,
-        };
+        if !self
+            .editor_groups
+            .get(&src_group)
+            .is_some_and(|g| tab_idx < g.tabs.len())
+        {
+            return;
+        }
+        let tab = self.remove_tab_for_move(src_group, tab_idx);
+        let tab_id = tab.id;
         // Insert into target
         if let Some(tg) = self.editor_groups.get_mut(&target_group) {
             let idx = insert_at.min(tg.tabs.len());
             tg.tabs.insert(idx, tab);
             tg.active_tab = idx;
         }
+        self.rekey_tab_group(tab_id, src_group, target_group);
         self.active_group = target_group;
+        self.tab_mru_touch();
         // If source group is now empty, close it
         if self
             .editor_groups
@@ -3018,8 +3082,10 @@ impl Engine {
 
     /// Move a tab out of its group into a new split adjacent to `target_group`.
     ///
-    /// See `move_tab_to_other_group` re: `tab_mru` — stale cross-group
-    /// entries harmlessly stop matching rather than repointing.
+    /// Uses `remove_tab_for_move` for the source-side successor/index
+    /// logic and `rekey_tab_group` to carry the moved tab's `tab_mru` /
+    /// `tab_nav_history` entries to its new group, then marks it as the
+    /// most recently used tab since the move focuses it.
     pub fn move_tab_to_new_split(
         &mut self,
         src_group: GroupId,
@@ -3028,24 +3094,25 @@ impl Engine {
         direction: SplitDirection,
         new_first: bool,
     ) {
+        if !self
+            .editor_groups
+            .get(&src_group)
+            .is_some_and(|g| tab_idx < g.tabs.len())
+        {
+            return;
+        }
         // Remove tab from source
-        let tab = match self.editor_groups.get_mut(&src_group) {
-            Some(g) if tab_idx < g.tabs.len() => {
-                let t = g.tabs.remove(tab_idx);
-                if g.active_tab >= g.tabs.len() && !g.tabs.is_empty() {
-                    g.active_tab = g.tabs.len() - 1;
-                }
-                t
-            }
-            _ => return,
-        };
+        let tab = self.remove_tab_for_move(src_group, tab_idx);
+        let tab_id = tab.id;
         // Create new group with the removed tab
         let new_id = self.new_group_id();
         self.editor_groups.insert(new_id, EditorGroup::new(tab));
         self.group_layout
             .split_at(target_group, direction, new_id, new_first);
+        self.rekey_tab_group(tab_id, src_group, new_id);
         self.prev_active_group = Some(self.active_group);
         self.active_group = new_id;
+        self.tab_mru_touch();
         // If source group is now empty, close it
         if self
             .editor_groups
@@ -3133,8 +3200,19 @@ impl Engine {
         }
         self.editor_groups.remove(&group_id);
         self.group_layout.remove(group_id);
+        // Drop any entries still pointing at the removed group. Any tab
+        // that survived the close (e.g. one a caller already moved
+        // elsewhere before closing the now-empty source) is already
+        // rekeyed to its new group, so this only discards entries for
+        // tabs that have no surviving reference anywhere else.
+        self.tab_mru.retain(|&(g, _)| g != group_id);
+        self.tab_nav_history.retain(|&(g, _)| g != group_id);
+        if self.tab_nav_index >= self.tab_nav_history.len() {
+            self.tab_nav_index = self.tab_nav_history.len().saturating_sub(1);
+        }
         if self.active_group == group_id {
             self.active_group = self.group_layout.group_ids()[0];
+            self.tab_mru_touch();
         }
     }
 
