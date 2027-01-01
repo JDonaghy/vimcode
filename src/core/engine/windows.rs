@@ -680,6 +680,7 @@ impl Engine {
                 let old = self.active_window_id();
                 self.prev_active_group = Some(self.active_group);
                 self.active_group = next_group;
+                self.tab_mru_touch();
                 self.fire_win_focus_change(old, self.active_window_id());
             } else {
                 // No adjacent group → signal overflow to TUI/GTK
@@ -705,12 +706,16 @@ impl Engine {
         for (&gid, group) in &self.editor_groups {
             for (ti, tab) in group.tabs.iter().enumerate() {
                 if tab.window_ids().contains(&window_id) {
-                    if gid != self.active_group {
+                    let changed = gid != self.active_group;
+                    if changed {
                         self.prev_active_group = Some(self.active_group);
                     }
                     self.active_group = gid;
                     if let Some(g) = self.editor_groups.get_mut(&gid) {
                         g.active_tab = ti;
+                    }
+                    if changed {
+                        self.tab_mru_touch();
                     }
                     return;
                 }
@@ -2967,6 +2972,18 @@ impl Engine {
         }
         self.editor_groups.remove(&closing);
         self.group_layout.remove(closing);
+
+        // Strip every tab that lived in the closed group from nav history
+        // and the MRU stack, the same way `remove_tab_raw` does per-tab for
+        // `close_tab`/`close_tab_at` — otherwise a stale entry keyed by a
+        // now-gone `(GroupId, TabId)` pair lingers until something else
+        // happens to evict it.
+        self.tab_nav_history.retain(|&(g, _)| g != closing);
+        if self.tab_nav_index >= self.tab_nav_history.len() {
+            self.tab_nav_index = self.tab_nav_history.len().saturating_sub(1);
+        }
+        self.tab_mru.retain(|&(g, _)| g != closing);
+
         self.active_group = self.group_layout.group_ids()[0];
         self.tab_mru_touch();
         // Ensure the new active group's window state is consistent.
@@ -4330,6 +4347,7 @@ impl Engine {
                         let cur = self.active_group;
                         self.active_group = prev;
                         self.prev_active_group = Some(cur);
+                        self.tab_mru_touch();
                     }
                 }
             }
