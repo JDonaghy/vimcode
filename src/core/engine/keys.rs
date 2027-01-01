@@ -239,7 +239,7 @@ impl Engine {
         // Ctrl+Tab / Ctrl+Shift+Tab: open (or continue) the MRU tab-switcher
         // cycle, switching immediately rather than waiting for Enter. Both
         // chords, and every other entry point (plain Tab/Shift-Tab while
-        // already cycling below, Alt+t in `route_alt_key`, and the
+        // already cycling below, and the
         // "Go: Previous/Next Recently Used Tab" palette/Ex commands) share
         // the one `tab_switcher_cycle` implementation.
         if ctrl && key_name == "Tab" {

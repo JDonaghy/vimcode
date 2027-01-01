@@ -2089,7 +2089,7 @@ impl Engine {
 
         // Handle :TabSwitcherNext / :TabSwitcherPrev — the command-palette
         // entry points for "Go: Next/Previous Recently Used Tab", sharing
-        // `Engine::tab_switcher_cycle` with Ctrl+Tab/Ctrl+Shift+Tab/Alt+t.
+        // `Engine::tab_switcher_cycle` with Ctrl+Tab/Ctrl+Shift+Tab.
         if cmd == "TabSwitcherNext" || cmd == "tabswitchernext" {
             self.tab_switcher_cycle(true);
             return EngineAction::None;

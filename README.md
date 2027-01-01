@@ -389,7 +389,6 @@ The tab context menu offers both: "Split Right/Down" creates a Vim window split 
 - `:tabnew` — new tab; `:tabclose` — close tab
 - `gt` / `gT` or `g` + `t` / `T` — next/previous tab; `g<Tab>` — toggle last-accessed tab
 - `Ctrl+Tab` / `Ctrl+Shift+Tab` — MRU tab switcher: switches to the next/previous most-recently-used tab immediately on each press (popup shows the list over the now-active tab); the cycle ends, committing the landed tab, on a ~1s idle timeout, `Enter`, any other key (which still acts on the landed tab), or a mouse click; `Escape` cancels and returns to the tab the cycle started from
-- `Alt+t` / `Alt+Shift+t` — same MRU switcher, for terminals that can't send `Ctrl+Tab`; forward/backward respectively
 - `:TabSwitcherNext` / `:TabSwitcherPrev` — the same cycle from the command palette ("Go: Next/Previous Recently Used Tab")
 
 **Editor Groups / Tab Groups (VSCode-style split panes, recursive)**
@@ -1150,7 +1149,6 @@ Full editor in the terminal via ratatui + crossterm — feature-parity with the 
 | `gt` / `gT` | Next / previous tab |
 | `g<Tab>` | Jump to last-accessed tab (toggle) |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | MRU tab switcher — switches immediately on each press (forward / backward), wraps |
-| `Alt+t` / `Alt+Shift+t` | Same MRU switcher, for terminals without `Ctrl+Tab` (forward / backward) |
 | `Ctrl+Alt+Left` / `Ctrl+Alt+Right` | Navigate back / forward through tab history |
 | `gd` | Go to definition (LSP) |
 | `gr` | Find references (LSP) — multiple results open quickfix |

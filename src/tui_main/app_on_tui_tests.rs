@@ -7691,7 +7691,7 @@ mod tests {
             );
         }
 
-        // Ctrl+Tab / Alt+t immediate-switch cycle
+        // Ctrl+Tab immediate-switch cycle
 
         /// Two file tabs with distinct content (tab b active, a is the
         /// other, most-recently-used-before-b tab) — distinct text, unlike
@@ -7834,36 +7834,6 @@ mod tests {
                         "the key that ended the cycle must still reach the \
                          landed buffer (deleting the leading 'A'); \
                          screen:\n{screen}"
-                    );
-                },
-            );
-        }
-
-        /// Alt+t must open and cycle the same MRU tab switcher as
-        /// Ctrl+Tab, for terminals that cannot send that chord.
-        #[test]
-        fn alt_t_switches_tabs_like_ctrl_tab_via_shell_app() {
-            let mut h = harness_no_sidebar(engine_with_two_distinct_file_tabs());
-            let driver = &mut h.driver;
-
-            known_bug_gate(
-                "app_on_tui::alt_t_switches_tabs_like_ctrl_tab_via_shell_app",
-                || {
-                    driver.dispatch(quadraui::UiEvent::KeyPressed {
-                        key: quadraui::Key::Char('t'),
-                        modifiers: quadraui::Modifiers {
-                            alt: true,
-                            ..quadraui::Modifiers::default()
-                        },
-                        repeat: false,
-                    });
-                    driver.render();
-
-                    let screen = driver.screen();
-                    assert!(
-                        screen.contains("AAA2366") && screen.contains("Open Tabs"),
-                        "Alt+t must open and switch the MRU tab switcher \
-                         exactly like Ctrl+Tab; screen:\n{screen}"
                     );
                 },
             );

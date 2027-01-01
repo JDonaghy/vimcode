@@ -23889,7 +23889,7 @@ mod engine_key_from_ui_gtk_tests {
         );
     }
 
-    // Ctrl+Tab / Alt+t immediate-switch cycle
+    // Ctrl+Tab immediate-switch cycle
 
     /// Two file tabs with distinct content (tab b active, tab a is the
     /// other, most-recently-used-before-b tab) under a short `/tmp` path
@@ -24030,33 +24030,6 @@ mod engine_key_from_ui_gtk_tests {
             !h.driver.screen_contains("Open Tabs") && h.driver.screen_contains("AAA2366"),
             "an idle tick past the deadline must close the popup and keep \
              the landed tab active; screen:\n{:?}",
-            h.driver.painted_texts()
-        );
-    }
-
-    /// Alt+t is the terminal-safe alternative to Ctrl+Tab for a pty that
-    /// cannot send that chord; it must cycle the switcher identically and
-    /// must not be swallowed by the "Terminal" menu's `t` mnemonic.
-    #[test]
-    fn alt_t_switches_tabs_like_ctrl_tab_on_gtk() {
-        let mut h = harness(engine_with_two_distinct_file_tabs_gtk(), 1400, 900);
-        h.driver.render();
-        assert!(h.driver.screen_contains("BBB2366"));
-
-        press(
-            &mut h,
-            Key::Char('t'),
-            Modifiers {
-                alt: true,
-                ..Default::default()
-            },
-        );
-        h.driver.render();
-
-        assert!(
-            h.driver.screen_contains("AAA2366") && h.driver.screen_contains("Open Tabs"),
-            "Alt+t must cycle the tab switcher exactly like Ctrl+Tab, not \
-             reveal or open the Terminal menu; screen:\n{:?}",
             h.driver.painted_texts()
         );
     }

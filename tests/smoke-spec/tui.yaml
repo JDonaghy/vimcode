@@ -3587,20 +3587,17 @@ steps:
     text: 'ins30'
     ms: 3000
 
-  # ── Ctrl+Tab / Alt+t immediate-switch tab cycle ──────────────────────────
+  # ── Ctrl+Tab immediate-switch tab cycle ──────────────────────────
   # The popup switches the active tab right away on every press (not on
   # Enter), freezes MRU ordering until the cycle ends, and Escape cancels
   # back to the tab the cycle started from. `key: 'ctrl+tab'` has no
   # encoding in `tui-pty`'s shared key grammar — a real terminal that
   # hasn't negotiated the Kitty keyboard protocol has no byte sequence for
-  # Ctrl+Tab at all, which is exactly why Alt+t exists as the
-  # terminal-portable alternative. This step sends the Kitty protocol's
+  # Ctrl+Tab at all. This step sends the Kitty protocol's
   # own `CSI 9 ; 5 u` form directly (codepoint 9 is Tab, modifier 5 is
   # Ctrl) — verified against a real `vcd` under a real pty that this
   # reaches the same `tab_switcher_cycle` path a Kitty-protocol terminal's
-  # real Ctrl+Tab keystroke would. Alt+t uses the ordinary `key:` step —
-  # `ESC` + `t`, the universal "meta sends ESC" convention every terminal
-  # supports.
+  # real Ctrl+Tab keystroke would.
   #
   # Fixture files are written via `:e` + Insert mode + `:w` rather than
   # the embedded terminal's `printf` (the pattern the `diff-rows-*-2267`
@@ -3712,18 +3709,16 @@ steps:
     ms: 300
     timeout_ms: 4000
 
-  # Alt+t is the terminal-safe alternative to Ctrl+Tab; it cycles the
-  # same switcher and is not swallowed by the "Terminal" menu's own `t`
-  # mnemonic.
-  - type: key
-    id: 'tab-switcher-2366-alt-t'
-    key: 'alt+t'
+  # A fresh Ctrl+Tab after the cancelled cycle switches again.
+  - type: type_text
+    id: 'tab-switcher-2366-ctrl-tab-again'
+    text: "\x1b[9;5u"
   - type: expect_within
-    id: 'tab-switcher-2366-alt-t-switched'
+    id: 'tab-switcher-2366-ctrl-tab-again-switched'
     text: 'VC2366_A_MARKER'
     ms: 3000
   - type: expect_within
-    id: 'tab-switcher-2366-alt-t-popup'
+    id: 'tab-switcher-2366-ctrl-tab-again-popup'
     text: 'Open Tabs'
     ms: 500
 
