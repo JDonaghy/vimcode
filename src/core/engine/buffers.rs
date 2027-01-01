@@ -1,4 +1,5 @@
 use super::*;
+use crate::core::buffer_manager::ReloadOutcome;
 use crate::core::local_history::{self, LocalHistoryConfig};
 
 /// `(mark char, absolute character offset)` pairs — see
@@ -960,41 +961,53 @@ impl Engine {
                 }
             } else {
                 // Buffer is clean — silently reload.
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let undoreload = self.settings.undoreload;
-                let local_history = self.local_history_config();
-                if let Some(state) = self.buffer_manager.get_mut(buf_id) {
-                    use crate::core::buffer_manager::ReloadOutcome;
-                    match state.reload_from_disk(undoreload, &local_history) {
-                        // Disk content was byte-identical to the buffer
-                        // (e.g. a bare `touch`) — only `file_mtime` moved.
-                        // No undo step was saved, so no message either.
-                        Ok(ReloadOutcome::Unchanged) => {}
-                        Ok(outcome) => {
-                            self.clamp_views_to_buffer(buf_id);
-                            // Re-sync the buffer with the LSP server so
-                            // semantic_tokens (which override tree-sitter for
-                            // Rust) are refreshed against the new content.
-                            // lsp_flush_changes clears the cached tokens,
-                            // sends notify_did_change, and re-requests them.
-                            self.lsp_dirty_buffers.insert(buf_id, true);
-                            let hint = if outcome == ReloadOutcome::Replaced {
-                                " (u to restore)"
-                            } else {
-                                ""
-                            };
-                            self.message = format!("\"{}\" reloaded from disk{}", name, hint);
-                            any_changed = true;
-                        }
-                        Err(_) => {}
-                    }
-                }
+                any_changed |= self.reload_changed_buffer(buf_id);
             }
         }
         any_changed
+    }
+
+    /// Replace a buffer's text with what is on disk, as one undoable step,
+    /// and bring everything that depends on the text back in line with it:
+    /// cursors and scroll in every window, the git gutter, the LSP server.
+    /// Every reload goes through here, whatever asked for it.
+    pub(crate) fn reload_buffer_from_disk(
+        &mut self,
+        buf_id: BufferId,
+    ) -> std::io::Result<ReloadOutcome> {
+        let undoreload = self.settings.undoreload;
+        let local_history = self.local_history_config();
+        let Some(state) = self.buffer_manager.get_mut(buf_id) else {
+            return Err(std::io::ErrorKind::NotFound.into());
+        };
+        let outcome = state.reload_from_disk(undoreload, &local_history)?;
+        self.clamp_views_to_buffer(buf_id);
+        self.refresh_git_diff(buf_id);
+        // semantic_tokens (which override tree-sitter for Rust) must be
+        // refreshed against the new content. lsp_flush_changes clears the
+        // cached tokens, sends notify_did_change, and re-requests them.
+        self.lsp_dirty_buffers.insert(buf_id, true);
+        Ok(outcome)
+    }
+
+    /// Reload a buffer because something outside vimcode changed its file,
+    /// and say so. Returns `true` if the text changed: when the disk already
+    /// matches the buffer (a bare `touch`, or vimcode's own save) nothing is
+    /// reported.
+    fn reload_changed_buffer(&mut self, buf_id: BufferId) -> bool {
+        let hint = match self.reload_buffer_from_disk(buf_id) {
+            Ok(ReloadOutcome::Replaced) => " (u to restore)",
+            Ok(ReloadOutcome::ReplacedNoUndo) => "",
+            Ok(ReloadOutcome::Unchanged) | Err(_) => return false,
+        };
+        let name = self
+            .buffer_manager
+            .get(buf_id)
+            .and_then(|s| s.file_path.as_deref()?.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.message = format!("\"{}\" reloaded from disk{}", name, hint);
+        true
     }
 
     /// Save the current buffer, optionally requesting LSP formatting first.
@@ -2175,12 +2188,7 @@ impl Engine {
                 // Reload buffer contents from disk, through the undo tree
                 // like any other reload, so `u` can bring the hunk back
                 // rather than swapping `buffer.content` directly.
-                let undoreload = self.settings.undoreload;
-                let local_history = self.local_history_config();
-                if let Some(state) = self.buffer_manager.get_mut(bid) {
-                    let _ = state.reload_from_disk(undoreload, &local_history);
-                }
-                self.refresh_git_diff(bid);
+                let _ = self.reload_buffer_from_disk(bid);
                 self.compute_diff();
                 self.message = "Hunk reverted".to_string();
             }
@@ -4314,6 +4322,18 @@ impl Engine {
         }
     }
 
+    /// Replace the OS file watcher with a channel the test feeds, so an
+    /// outcome does not depend on how quickly the OS delivers events.
+    #[cfg(test)]
+    pub(crate) fn file_watcher_from_channel(
+        &mut self,
+    ) -> std::sync::mpsc::Sender<notify::Result<notify::Event>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.file_watcher = None;
+        self.file_watcher_rx = Some(rx);
+        tx
+    }
+
     /// Add a file to the watch list.
     pub(crate) fn watch_file(&mut self, path: &Path) {
         use notify::{RecursiveMode, Watcher};
@@ -4430,6 +4450,11 @@ impl Engine {
                     .is_some_and(|s| s.dirty)
             });
 
+            if is_dirty && self.disk_matches_last_sync(&path) {
+                // The event is the echo of vimcode's own save, and typing
+                // has already resumed: nothing outside touched the file.
+                continue;
+            }
             if is_dirty {
                 // Mark as pending so we don't show multiple dialogs
                 self.file_watcher_pending.insert(path.clone());
@@ -4467,6 +4492,20 @@ impl Engine {
         redraw
     }
 
+    /// Whether `canonical`'s modification time is still the one recorded
+    /// when its buffer last read or wrote the file.
+    fn disk_matches_last_sync(&self, canonical: &Path) -> bool {
+        let Ok(on_disk) = std::fs::metadata(canonical).and_then(|m| m.modified()) else {
+            return false;
+        };
+        self.buffer_manager.iter().any(|(_, s)| {
+            s.file_mtime == Some(on_disk)
+                && s.file_path
+                    .as_deref()
+                    .is_some_and(|p| p.canonicalize().is_ok_and(|c| c == canonical))
+        })
+    }
+
     /// Reload a buffer's content from disk.
     fn reload_file_from_disk(&mut self, path: &Path) {
         let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
@@ -4481,25 +4520,7 @@ impl Engine {
         });
 
         if let Some(bid) = bid {
-            if let Ok(content) = std::fs::read_to_string(&canonical) {
-                if let Some(state) = self.buffer_manager.get_mut(bid) {
-                    state.buffer = Buffer::from_text(bid, &content);
-                    state.dirty = false;
-                    state.update_syntax();
-                }
-                self.refresh_git_diff(bid);
-                // Re-sync the buffer with the LSP server so
-                // semantic_tokens (which override tree-sitter for Rust)
-                // are refreshed against the new content. lsp_flush_changes
-                // clears the cached tokens, sends notify_did_change, and
-                // re-requests them.
-                self.lsp_dirty_buffers.insert(bid, true);
-                let display = canonical
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| canonical.to_string_lossy().to_string());
-                self.message = format!("\"{}\" reloaded", display);
-            }
+            self.reload_changed_buffer(bid);
         }
         self.file_watcher_pending.remove(&canonical);
     }
