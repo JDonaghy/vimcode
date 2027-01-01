@@ -61,9 +61,13 @@ pub fn route_explorer_tree_event(
     {
         if let Some(&row_idx) = path.first() {
             let idx = row_idx as usize;
+            // Never a context menu for the inline-edit placeholder row — it
+            // isn't a real path, so there is nothing on it to open, delete,
+            // rename or move.
             let target_info = engine
                 .explorer_rows
                 .get(idx)
+                .filter(|row| !row.is_placeholder)
                 .map(|row| (row.path.clone(), row.is_dir));
             if let Some((target, is_dir)) = target_info {
                 let (cx, cy) = context_menu_anchor_cell(*position, cw, lh);
@@ -171,6 +175,13 @@ pub fn apply_explorer_drop(engine: &mut Engine, src_row: usize, target_row: Opti
         return;
     };
     if src_row >= engine.explorer_rows.len() || target_row >= engine.explorer_rows.len() {
+        return;
+    }
+    // Neither end of the move can be the inline-edit placeholder row — it
+    // isn't a real path to move from or into.
+    if engine.explorer_rows[src_row].is_placeholder
+        || engine.explorer_rows[target_row].is_placeholder
+    {
         return;
     }
     let src_path = engine.explorer_rows[src_row].path.clone();

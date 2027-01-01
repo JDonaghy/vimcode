@@ -503,6 +503,9 @@ impl Engine {
         mods: quadraui::Modifiers,
     ) -> bool {
         use quadraui::terminal_engine::TerminalMouseKind;
+        // A real click into the pane is a focus grant away from the
+        // explorer — see `toggle_terminal`'s matching comment.
+        self.explorer_resolve_pending_edit();
         self.terminal_has_focus = true;
         self.terminal_scroll_reset();
         // Try to forward to the child first.  `forward_mouse` checks
@@ -839,6 +842,15 @@ impl Engine {
     /// Also closes the debug output bottom panel if it is the only thing keeping
     /// the bottom panel visible (no terminal running).
     pub fn toggle_terminal(&mut self) {
+        // Every branch below except the first (closing an already-focused
+        // terminal) moves keyboard focus onto the terminal, off the
+        // explorer, exactly as switching sidebar panels does — resolve any
+        // open inline edit first, the same way `clear_sidebar_focus` does
+        // for that case, so the box doesn't sit open and unreachable once
+        // the terminal has focus instead. Calling it unconditionally (even
+        // for the close branch, where no focus changes hands) is harmless:
+        // a no-op when nothing is open.
+        self.explorer_resolve_pending_edit();
         if self.terminal_open && self.terminal_has_focus {
             self.close_terminal();
             // Also close debug output panel if no terminal remains
@@ -3371,5 +3383,119 @@ mod tests {
         // panicked in the `&output[start..]` slice above otherwise), and
         // must be a genuine suffix of the source string.
         assert!("héllo".ends_with(&out));
+    }
+}
+
+#[cfg(test)]
+mod terminal_focus_resolves_explorer_edit_tests {
+    use crate::core::Engine;
+
+    /// Giving the terminal focus through `toggle_terminal` must resolve a
+    /// still-open explorer inline edit first, exactly as switching sidebar
+    /// panels does (`clear_sidebar_focus`) — otherwise the box is left open
+    /// and unreachable once keyboard focus has moved to the terminal.
+    #[test]
+    fn toggle_terminal_resolves_pending_explorer_edit() {
+        let dir = std::env::temp_dir().join(format!(
+            "vimcode_test_2352_terminal_toggle_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut engine = Engine::new_for_test();
+        engine.cwd = dir.clone();
+        engine.explorer_expanded.insert(dir.clone());
+        engine.explorer_rebuild_rows();
+        engine.explorer_new_entry_pending = Some((dir.clone(), false));
+        engine.explorer_rebuild_rows();
+        let idx = engine
+            .explorer_rows
+            .iter()
+            .position(|r| r.is_placeholder)
+            .expect("the pending New File must have inserted a placeholder row");
+        engine.explorer_tree.borrow_mut().start_editing(
+            vec![idx as u16],
+            "fromterminal2352".to_string(),
+            "fromterminal2352".len(),
+            None,
+            None,
+        );
+
+        engine.toggle_terminal();
+
+        assert!(
+            engine.explorer_new_entry_pending.is_none(),
+            "toggling the terminal must resolve the open New File box"
+        );
+        assert!(
+            !engine.explorer_tree.borrow().is_editing(),
+            "the tree host's own edit session must also be closed"
+        );
+        assert!(
+            dir.join("fromterminal2352").is_file(),
+            "the typed name must have been committed to disk, exactly as a \
+             valid Enter would"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A real mouse click into an existing terminal pane
+    /// (`handle_terminal_pane_press`) grants the terminal focus the same
+    /// way `toggle_terminal` does, and must resolve a still-open explorer
+    /// inline edit the same way.
+    #[test]
+    fn terminal_pane_press_resolves_pending_explorer_edit() {
+        let dir = std::env::temp_dir().join(format!(
+            "vimcode_test_2352_terminal_press_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("rnold2352term");
+        std::fs::write(&old, "RN_OLD_2352_TERM").unwrap();
+
+        let mut engine = Engine::new_for_test();
+        engine.cwd = dir.clone();
+        engine.explorer_expanded.insert(dir.clone());
+        engine.explorer_rebuild_rows();
+        engine.explorer_rename_target = Some(old.clone());
+        let idx = engine
+            .explorer_rows
+            .iter()
+            .position(|r| r.path == old)
+            .expect("the renamed-from file must have its own row");
+        engine.explorer_tree.borrow_mut().start_editing(
+            vec![idx as u16],
+            "renamedfromterminal2352".to_string(),
+            "renamedfromterminal2352".len(),
+            None,
+            None,
+        );
+
+        engine.handle_terminal_pane_press(
+            0,
+            0,
+            quadraui::MouseButton::Left,
+            quadraui::Modifiers::default(),
+        );
+
+        assert!(
+            engine.explorer_rename_target.is_none(),
+            "clicking into the terminal pane must resolve the open rename"
+        );
+        assert!(
+            dir.join("renamedfromterminal2352").is_file(),
+            "the typed replacement name must have been committed to disk"
+        );
+        assert!(
+            !old.exists(),
+            "the old name must no longer exist after the committed rename"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
