@@ -758,8 +758,14 @@ pub fn route_alt_key(
             engine.ai_ghost_prev_alt();
             return AltKeyOutcome::Handled;
         }
-        // Alt+T (tab switcher) is claimed by the accelerator tier above this
-        // one on both backends, so it deliberately has no arm here.
+        // Alt+T — MRU tab switcher, the terminal-safe alternative to
+        // Ctrl+Tab for a pty that can't send that chord. Shares
+        // `Engine::tab_switcher_cycle` with Ctrl+Tab/Ctrl+Shift+Tab; Alt+
+        // Shift+T cycles backward, mirroring Ctrl+Shift+Tab.
+        AltBase::Char('t') | AltBase::Char('T') => {
+            engine.tab_switcher_cycle(!shift);
+            return AltKeyOutcome::Handled;
+        }
         _ => {}
     }
 

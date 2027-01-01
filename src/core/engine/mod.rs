@@ -682,6 +682,18 @@ pub static PALETTE_COMMANDS: &[PaletteCommand] = &[
         action: "grep",
     },
     PaletteCommand {
+        label: "Go: Previous Recently Used Tab",
+        shortcut: "Ctrl+Shift+Tab",
+        vscode_shortcut: "",
+        action: "TabSwitcherPrev",
+    },
+    PaletteCommand {
+        label: "Go: Next Recently Used Tab",
+        shortcut: "Ctrl+Tab",
+        vscode_shortcut: "",
+        action: "TabSwitcherNext",
+    },
+    PaletteCommand {
         label: "Search: Word Under Cursor",
         shortcut: "<leader>sw",
         vscode_shortcut: "<leader>sw",
@@ -2489,6 +2501,7 @@ gI                  Insert at column 1
 gf gF               Open file / file:line under cursor
 gx                  Open URL in default application
 gt gT               Next / previous tab
+g<Tab>              Toggle last-accessed tab
 gv                  Reselect last visual selection
 gn gN               Select next / prev search match
 g* g#               Search word (partial match)
@@ -2617,7 +2630,12 @@ F5/F6/F9/F10/F11   Debug: start/pause/BP/step-over/step-into
                                                           :debug/:pause/:brkpt/:stepover/:stepin
 Shift+F5/F11        Debug: stop / step-out                :stop/:stepout
 Alt+M               Toggle Vim ↔ VSCode mode
-Ctrl+Tab            MRU tab switcher
+Ctrl+Tab  Ctrl+Shift+Tab
+                    MRU tab switcher — switches immediately, keeps
+                    cycling on every further press, ends on Enter/any
+                    other key/click/~1s idle                :TabSwitcherNext/:TabSwitcherPrev
+Alt+t               Same MRU tab switcher, for terminals that can't
+                    send Ctrl+Tab (Alt+Shift+t cycles backward)
 
 ── Source Control Panel ────────────────────────────
 s                   Stage / unstage file (on header: bulk)
@@ -2737,7 +2755,12 @@ Ctrl+\\              Split editor right
 Ctrl+1..9           Focus editor group by position
 Alt+E               Focus file explorer
 Alt+F               Focus search panel
-Ctrl+Tab            MRU tab switcher
+Ctrl+Tab  Ctrl+Shift+Tab
+                    MRU tab switcher — switches immediately, keeps
+                    cycling on every further press, ends on Enter/any
+                    other key/click/~1s idle                :TabSwitcherNext/:TabSwitcherPrev
+Alt+t               Same MRU tab switcher, for terminals that can't
+                    send Ctrl+Tab (Alt+Shift+t cycles backward)
 Ctrl+Q              Quit
 
 ── Debug Keys ──────────────────────────────────────────
@@ -3611,13 +3634,20 @@ pub struct Engine {
     pub tab_switcher_open: bool,
     /// Index of the currently highlighted item in the MRU list.
     pub tab_switcher_selected: usize,
-    /// Idle deadline for the tab-switcher cycle (unimplemented stub).
-    pub tab_switcher_deadline: Option<std::time::Instant>,
     /// MRU-ordered list of (group_id, tab_id) pairs.
     /// Most recently used is at index 0. Keyed by `TabId` (not a positional
     /// index) so reordering or moving tabs between groups can never silently
     /// repoint an entry at the wrong tab.
     pub tab_mru: Vec<(GroupId, TabId)>,
+    /// The (group, tab) a cycle started from, so `Escape`
+    /// (`Engine::tab_switcher_cancel`) can snap back to it. `Some` only
+    /// while `tab_switcher_open` is `true`.
+    pub tab_switcher_origin: Option<(GroupId, TabId)>,
+    /// The instant after which an idle tick ends the cycle with no further
+    /// cycling key — `TAB_SWITCHER_TIMEOUT` after the most recent cycling
+    /// keystroke. Consulted by `tick_tab_switcher_timeout`. `None` whenever
+    /// `tab_switcher_open` is `false`.
+    pub tab_switcher_deadline: Option<std::time::Instant>,
 
     /// Back/forward tab navigation history.
     /// Each entry is (GroupId, TabId) at the time of the switch.
@@ -5575,6 +5605,7 @@ impl Engine {
             cwd,
             tab_switcher_open: false,
             tab_switcher_selected: 0,
+            tab_switcher_origin: None,
             tab_switcher_deadline: None,
             tab_mru: vec![(GroupId(0), TabId(1))],
             tab_nav_history: vec![(GroupId(0), TabId(1))],
@@ -6263,11 +6294,6 @@ impl Engine {
     /// - `post_draw_apply_widths` — paint-time, not idle-time; both backends
     ///   call it once per tick anyway (see that method's own doc for exactly
     ///   where)
-    /// - `tab_switcher_confirm`'s hold-to-cycle auto-confirm timer — both
-    ///   backends *call* it from `tick`, but neither backend ever arms the
-    ///   deadline it checks. Not a tick asymmetry to converge: it is equally
-    ///   dead on both backends today, and wiring the real hold-to-cycle
-    ///   gesture is separate feature work.
     pub fn poll_idle(&mut self) -> bool {
         let mut redraw = false;
         // Catch-all for edits that bypass `handle_key` / `execute_command`
@@ -6309,6 +6335,7 @@ impl Engine {
         self.ai_mention_tick();
         redraw |= self.tick_syntax_debounce();
         redraw |= self.tick_keymap_timeout();
+        redraw |= self.tick_tab_switcher_timeout();
         self.tick_swap_files();
         redraw |= self.tick_file_watcher();
         redraw |= self.tick_git_branch();
