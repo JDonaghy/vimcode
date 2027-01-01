@@ -851,6 +851,8 @@ impl App {
         key_name: String,
         unicode: Option<char>,
         ctrl: bool,
+        shift: bool,
+        alt: bool,
     ) {
         // The explorer-ctx-menu intercept and dialog patch-up that used to open
         // this function are gone — both were local re-statements that
@@ -887,7 +889,7 @@ impl App {
         let result = self
             .engine
             .borrow_mut()
-            .dispatch_explorer_key(&key_name, unicode, ctrl);
+            .dispatch_explorer_key(&key_name, unicode, ctrl, shift, alt);
 
         match result {
             ExplorerKeyResult::Unfocused => {

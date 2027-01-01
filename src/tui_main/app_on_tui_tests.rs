@@ -11334,14 +11334,19 @@ mod tests {
     mod explorer_context_menu {
         use super::*;
 
-        /// Build an engine with one folder (`root`, containing `marker.txt`)
-        /// already shown in an open, populated explorer sidebar, with its
-        /// context menu already open and `selected_idx` already highlighted —
-        /// same fixed folder-menu order
-        /// `crate::harness::issue_1418_explorer_context_menu`'s own
-        /// `engine_with_folder_ctx_menu` builds (0 new_file, 1 new_folder,
-        /// 2 reveal, 3 open_terminal, 4 find_in_folder, 5 copy_path,
-        /// 6 copy_relative_path, 7 rename, 8 delete).
+        /// Build an engine with one folder (`sub`, containing `marker.txt`,
+        /// nested one level under the workspace root) already shown in an
+        /// open, populated explorer sidebar, with `sub`'s own context menu
+        /// already open and `selected_idx` already highlighted — same fixed
+        /// folder-menu order `crate::harness::issue_1418_explorer_context_
+        /// menu`'s own `engine_with_folder_ctx_menu` builds (0 new_file,
+        /// 1 new_folder, 2 reveal, 3 open_terminal, 4 find_in_folder,
+        /// 5 copy_path, 6 copy_relative_path, 7 rename, 8 delete).
+        ///
+        /// The menu is opened on `sub`, not the workspace root itself — the
+        /// root's own menu omits Rename/Delete (#2354 item 4), which would
+        /// leave `selected_idx` 7/8 pointing at nothing for the
+        /// `delete`/`rename` callers below.
         fn engine_with_folder_ctx_menu(tag: &str, selected_idx: usize) -> crate::core::Engine {
             let dir = std::env::temp_dir().join(format!(
                 "vimcode_test_1425_ctxmenu_{tag}_{}_{:?}",
@@ -11350,10 +11355,13 @@ mod tests {
             ));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join("marker.txt"), "hello").unwrap();
+            let sub = dir.join("sub");
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join("marker.txt"), "hello").unwrap();
 
             let mut engine = plain_engine();
             engine.cwd = dir.clone();
+            engine.explorer_expanded.insert(dir.clone());
             engine.explorer_rebuild_rows();
             engine.session.explorer_visible = true;
             // `session.explorer_visible` alone leaves the shadow
@@ -11367,7 +11375,7 @@ mod tests {
             engine.app_shell.show_panel(&quadraui::WidgetId::new(
                 crate::core::engine::sidebar::PANEL_EXPLORER,
             ));
-            engine.open_explorer_context_menu(dir, true, 5, 5);
+            engine.open_explorer_context_menu(sub, true, 5, 5);
             engine.context_menu.as_mut().unwrap().selected = selected_idx;
             engine
         }
@@ -11508,11 +11516,17 @@ mod tests {
             ));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
-            let inner = dir.join("note.txt");
+            // The folder being deleted is `sub`, nested one level under the
+            // workspace root, not the root itself — the root's own context
+            // menu offers no Delete (#2354 item 4).
+            let sub = dir.join("sub");
+            std::fs::create_dir_all(&sub).unwrap();
+            let inner = sub.join("note.txt");
             std::fs::write(&inner, "hello\n").unwrap();
 
             let mut engine = plain_engine();
             engine.cwd = dir.clone();
+            engine.explorer_expanded.insert(dir.clone());
             engine.explorer_rebuild_rows();
             engine.session.explorer_visible = true;
             engine.app_shell.show_panel(&quadraui::WidgetId::new(
@@ -11525,7 +11539,7 @@ mod tests {
 
             // Same fixed folder-menu order as `engine_with_folder_ctx_menu`
             // above (index 8 == Delete).
-            engine.open_explorer_context_menu(dir.clone(), true, 5, 5);
+            engine.open_explorer_context_menu(sub.clone(), true, 5, 5);
             engine.context_menu.as_mut().unwrap().selected = 8;
 
             let mut h = harness(engine);
@@ -11557,7 +11571,7 @@ mod tests {
                 driver.screen()
             );
             assert!(
-                dir.exists(),
+                sub.exists(),
                 "the folder must still exist on disk right after \
                  confirming — the move happens via a queued \
                  MoveToTrash action on the next tick, not inline"
@@ -11577,7 +11591,7 @@ mod tests {
                 actions.iter().any(|a| matches!(
                     a,
                     crate::core::engine::PendingPlatformAction::MoveToTrash { path, is_dir }
-                        if path == &dir && *is_dir
+                        if path == &sub && *is_dir
                 )),
                 "confirming must queue a MoveToTrash action for the \
                  folder; got {actions:?}"
@@ -11601,20 +11615,21 @@ mod tests {
             known_bug_gate(
                 "app_on_tui::context_menu_new_file_starts_inline_edit",
                 || {
-                    // "file name" rather than the full "New file name..." — at
+                    // "ew file nam" rather than the full "New file name..." — at
                     // this module's narrower `(80, 24)` sidebar width the trailing
                     // ellipsis itself can fall past the column budget even when
                     // the placeholder text is painted (confirmed by hand), same
                     // truncation-tolerance reasoning `crate::harness`'s own mirror
                     // of this scenario applies to the leading "N" (eaten by the
-                    // inline-edit cursor block).
+                    // inline-edit cursor block) and trailing "e..." (`sub`'s own
+                    // extra indentation level eating one more column).
                     assert!(
-                        !driver.screen_has("file name"),
+                        !driver.screen_has("ew file"),
                         "precondition: nothing is being edited yet"
                     );
                     driver.press_named(quadraui::NamedKey::Enter);
                     assert!(
-                        driver.screen_has("file name"),
+                        driver.screen_has("ew file"),
                         "confirming 'New File...' must start the tree's inline-edit \
                  placeholder; screen:\n{}",
                         driver.screen()
@@ -11663,7 +11678,7 @@ mod tests {
             // Confirm "New File..." (idx 0) in the already-open context menu.
             driver.press_named(quadraui::NamedKey::Enter);
             assert!(
-                driver.screen_has("file name"),
+                driver.screen_has("ew file"),
                 "confirming 'New File...' must start the tree's inline-edit \
                  placeholder even with explorer_has_focus starting false; \
                  screen:\n{}",

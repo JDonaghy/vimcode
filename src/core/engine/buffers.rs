@@ -2948,7 +2948,7 @@ impl Engine {
         let is_dir = path.is_dir();
         let item_type = if is_dir { "folder" } else { "file" };
         self.pending_delete = Some(path.to_path_buf());
-        let mut body = vec![format!("Delete {} '{}'?", item_type, name)];
+        let mut body = vec![format!("Move {} '{}' to trash?", item_type, name)];
         if is_dir {
             let affected: Vec<(String, bool)> = self
                 .buffer_manager

@@ -566,9 +566,10 @@ For full details on adapters, launch.json, conditional breakpoints, and the debu
 - `a` — create file; `A` — create folder; `D` — delete
 - **Root folder entry** — project root shown at top of tree (like VSCode); select it to create files at the top level
 - **Auto-refresh** — filesystem changes are detected automatically (no manual refresh needed)
-- **Rename:** `F2` (GTK inline) / `r` (TUI prompt) — rename file or folder in-place
+- **Rename:** `F2` (also `r` via `explorer_keys.rename`) — rename file or folder in-place; no-op on the workspace root row
 - **Move:** Drag-and-drop (GTK) / `M` key prompt (TUI) — move to another folder; full path pre-filled with cursor key editing (Left/Right/Home/End/Delete)
 - **Right-click context menu:** New File, New Folder, Rename, Delete, Copy Path, Copy Relative Path, Open to Side, Open to Side (vsplit), Select for Compare / Compare with Selected (opens diff view), Reveal in File Manager; tab bar: Close, Close Others, Close to Right, Close Saved, Split Right/Down; editor area: Go to Definition, Go to References, Rename Symbol, Open Changes, Cut, Copy, Paste, Open to Side (vsplit), Command Palette
+- **Keyboard equivalents of the context menu** — work the same whether the explorer tree has keyboard focus or its right-click menu is open: `F2` Rename, `Delete` Delete (both no-ops on the workspace root row), `Ctrl+Enter` Open to the Side, `Ctrl+Alt+R` Open Containing Folder, `Shift+Alt+F` Find in Folder, `Ctrl+Alt+C` Copy Path, `Ctrl+Shift+Alt+C` Copy Relative Path
 - **Preview mode:**
   - Single-click → preview tab (italic/dimmed, replaced by next single-click)
   - Double-click → permanent tab
