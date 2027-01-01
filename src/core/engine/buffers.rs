@@ -4322,6 +4322,18 @@ impl Engine {
         }
     }
 
+    /// Replace the OS file watcher with a channel the test feeds, so an
+    /// outcome does not depend on how quickly the OS delivers events.
+    #[cfg(test)]
+    pub(crate) fn file_watcher_from_channel(
+        &mut self,
+    ) -> std::sync::mpsc::Sender<notify::Result<notify::Event>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.file_watcher = None;
+        self.file_watcher_rx = Some(rx);
+        tx
+    }
+
     /// Add a file to the watch list.
     pub(crate) fn watch_file(&mut self, path: &Path) {
         use notify::{RecursiveMode, Watcher};

@@ -1,23 +1,19 @@
-//! Driver-tier black-box tests: a file that is open in the editor is
-//! overwritten by another program, and the OS file watcher delivers the
-//! change.
+//! Driver-tier black-box tests: a file that is open in the editor changes on
+//! disk, and the file watcher (or a discard) brings the change in.
 //!
-//! `Engine::check_file_changes` polls for the same thing every two seconds.
-//! Each scenario lets that poll run once up front and then finishes waiting
-//! well inside its interval, so the watcher is what reloads the buffer.
+//! Each scenario delivers the watcher's event itself, through the channel
+//! the OS watcher would use, and expects the very next idle tick to act on
+//! it. `Engine::check_file_changes` polls for the same thing every two
+//! seconds; running one tick up front puts its next turn out of reach.
 
 use std::cell::RefCell;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
 
 use quadraui::testing::ConformanceDriver;
 use quadraui::NamedKey;
 
 use crate::core::Engine;
 use crate::harness::rest_client::DrivesIdle;
-
-/// Shorter than the poll's two-second interval.
-const WATCHER_WAIT: Duration = Duration::from_millis(1700);
 
 fn open_file(tag: &str, text: &str) -> Engine {
     let dir = crate::harness::scratch_dir(&format!("vimcode_test_overwritten_{tag}"));
@@ -35,25 +31,28 @@ fn open_path(engine: &RefCell<Engine>) -> PathBuf {
     engine.borrow().cwd.join("open.txt")
 }
 
-fn wait_for<D: ConformanceDriver + DrivesIdle>(
+type FileEvents = std::sync::mpsc::Sender<notify::Result<notify::Event>>;
+
+/// Run one idle tick, then swap the OS watcher for a channel.
+fn take_over_watcher<D: ConformanceDriver + DrivesIdle>(
     driver: &mut D,
     engine: &RefCell<Engine>,
-    what: &str,
-    cond: impl Fn(&D) -> bool,
+) -> FileEvents {
+    driver.drive_idle_once(engine);
+    engine.borrow_mut().file_watcher_from_channel()
+}
+
+/// Report the open file as modified and run the idle tick that sees it.
+fn announce<D: ConformanceDriver + DrivesIdle>(
+    driver: &mut D,
+    engine: &RefCell<Engine>,
+    events: &FileEvents,
 ) {
-    let deadline = Instant::now() + WATCHER_WAIT;
-    loop {
-        driver.drive_idle_once(engine);
-        if cond(driver) {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for: {what}\nframe: {:?}",
-            driver.inventory()
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    use notify::event::{DataChange, EventKind, ModifyKind};
+    let kind = EventKind::Modify(ModifyKind::Data(DataChange::Content));
+    let event = notify::Event::new(kind).add_path(open_path(engine));
+    events.send(Ok(event)).unwrap();
+    driver.drive_idle_once(engine);
 }
 
 fn ex<D: ConformanceDriver>(driver: &mut D, command: &str) {
@@ -88,16 +87,19 @@ fn undo_restores_the_overwritten_text<D: ConformanceDriver + DrivesIdle>(
     driver: &mut D,
     engine: &RefCell<Engine>,
 ) {
-    driver.drive_idle_once(engine);
+    let events = take_over_watcher(driver, engine);
     driver.type_text("iTYPED ");
     driver.press_named(NamedKey::Escape);
     ex(driver, ":w");
     assert!(driver.screen_has("TYPED original"), "precondition");
 
     std::fs::write(open_path(engine), "outside text\n").unwrap();
-    wait_for(driver, engine, "the overwritten text", |d| {
-        d.screen_has("outside text")
-    });
+    announce(driver, engine, &events);
+    assert!(
+        driver.screen_has("outside text"),
+        "{:?}",
+        driver.inventory()
+    );
     assert!(
         driver.screen_has("u to restore"),
         "the message must say the reload can be undone: {:?}",
@@ -124,12 +126,11 @@ fn search_after_shrink<D: ConformanceDriver + DrivesIdle>(
     driver: &mut D,
     engine: &RefCell<Engine>,
 ) {
-    driver.drive_idle_once(engine);
+    let events = take_over_watcher(driver, engine);
     driver.type_text("G");
     std::fs::write(open_path(engine), "short now\n").unwrap();
-    wait_for(driver, engine, "the shorter text", |d| {
-        d.screen_has("short now")
-    });
+    announce(driver, engine, &events);
+    assert!(driver.screen_has("short now"), "{:?}", driver.inventory());
     driver.type_text("/now");
     driver.press_named(NamedKey::Enter);
     driver.type_text("iX");
@@ -196,7 +197,7 @@ both_backends!(
 // ── vimcode's own save ──────────────────────────────────────────────────
 
 fn own_save_is_silent<D: ConformanceDriver + DrivesIdle>(driver: &mut D, engine: &RefCell<Engine>) {
-    driver.drive_idle_once(engine);
+    let events = take_over_watcher(driver, engine);
     driver.type_text("iTYPED ");
     driver.press_named(NamedKey::Escape);
     ex(driver, ":w");
@@ -204,16 +205,12 @@ fn own_save_is_silent<D: ConformanceDriver + DrivesIdle>(driver: &mut D, engine:
     // dialog about the save itself.
     driver.type_text("iMORE ");
     driver.press_named(NamedKey::Escape);
-    let deadline = Instant::now() + Duration::from_millis(600);
-    while Instant::now() < deadline {
-        driver.drive_idle_once(engine);
-        assert!(
-            !driver.screen_has("reloaded") && engine.borrow().dialog.is_none(),
-            "a save made by vimcode is not an outside change: {:?}",
-            driver.inventory()
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    announce(driver, engine, &events);
+    assert!(
+        !driver.screen_has("reloaded") && engine.borrow().dialog.is_none(),
+        "a save made by vimcode is not an outside change: {:?}",
+        driver.inventory()
+    );
 }
 
 both_backends!(
@@ -231,14 +228,17 @@ fn dialog_reload_of_unsaved_edits_can_be_undone_tui() {
     let mut h =
         crate::tui_main::testing::conformance_harness(open_file("dialog", "original\n"), 100, 30);
     let (driver, engine) = (&mut h.driver, &h.engine);
-    driver.drive_idle_once(engine);
+    let events = take_over_watcher(driver, engine);
     driver.type_text("iUNSAVED ");
     driver.press_named(NamedKey::Escape);
 
     std::fs::write(open_path(engine), "outside text\n").unwrap();
-    wait_for(driver, engine, "the File Changed dialog", |d| {
-        d.screen_has("File Changed")
-    });
+    announce(driver, engine, &events);
+    assert!(
+        driver.screen_has("File Changed"),
+        "{:?}",
+        driver.inventory()
+    );
     driver.type_text("r");
     assert!(
         driver.screen_has("outside text"),
