@@ -2611,7 +2611,7 @@ impl Engine {
     /// and immediately switch the editor to land on it.
     ///
     /// The single implementation behind every entry point that cycles the
-    /// MRU list: Ctrl+Tab/Ctrl+Shift+Tab, Alt+t, and the "Go: Previous/Next
+    /// MRU list: Ctrl+Tab/Ctrl+Shift+Tab and the "Go: Previous/Next
     /// Recently Used Tab" palette commands/Ex commands.
     ///
     /// Landing is provisional while the popup stays open: it switches
@@ -2624,7 +2624,7 @@ impl Engine {
     /// via `tab_switcher_end_cycle`. `Escape` instead discards the cycle
     /// via `tab_switcher_cancel`, snapping back to `tab_switcher_origin`.
     ///
-    /// `forward`: true = next (Ctrl+Tab, Alt+t), false = previous
+    /// `forward`: true = next (Ctrl+Tab), false = previous
     /// (Ctrl+Shift+Tab).
     pub fn tab_switcher_cycle(&mut self, forward: bool) {
         if !self.tab_switcher_open {

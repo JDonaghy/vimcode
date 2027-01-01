@@ -495,29 +495,6 @@ fn closing_the_origin_tab_mid_cycle_does_not_panic_on_escape() {
 }
 
 #[test]
-fn alt_t_cycles_the_tab_switcher_via_route_alt_key() {
-    let mut e = engine_with("a\n");
-    exec(&mut e, "tabnew"); // tab 1 (active)
-
-    let outcome = vimcode_core::render::route_alt_key(&mut e, "t", Some('t'), false, false, true);
-    assert_eq!(
-        outcome,
-        vimcode_core::render::AltKeyOutcome::Handled,
-        "Alt+t must be claimed by the shared Alt rung"
-    );
-    assert!(e.tab_switcher_open, "Alt+t must open the tab switcher");
-    assert_eq!(
-        e.active_group().active_tab,
-        0,
-        "Alt+t must switch immediately, exactly like Ctrl+Tab"
-    );
-
-    // Alt+Shift+T cycles backward.
-    let outcome = vimcode_core::render::route_alt_key(&mut e, "T", Some('T'), true, false, true);
-    assert_eq!(outcome, vimcode_core::render::AltKeyOutcome::Handled);
-}
-
-#[test]
 fn palette_ex_commands_cycle_the_tab_switcher() {
     let mut e = engine_with("a\n");
     exec(&mut e, "tabnew"); // tab 1 (active)
