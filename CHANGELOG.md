@@ -7,6 +7,8 @@ This file starts with v0.15.1; earlier releases are not backfilled (see `git
 log` for that history).
 
 `## [Unreleased]
+
+## [0.19.0] - 2027-01-01
 ### Added
 - Local history: vimcode keeps timestamped copies of a file each time you save
   it, and before it is reloaded from disk or discarded. `:LocalHistory` (**File:
