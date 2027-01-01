@@ -1217,11 +1217,7 @@ pub fn shadow_key(
         "End" => Some((NamedKey::End, "End")),
         _ => None,
     };
-    let mods = Modifiers {
-        ctrl,
-        shift,
-        ..Modifiers::default()
-    };
+    let mods = Modifiers::NONE.with_ctrl(ctrl).with_shift(shift);
     if let Some((key, label)) = named {
         let prefix = match (ctrl, shift) {
             (true, true) => "C-S-",
