@@ -5,13 +5,7 @@
 
 # Also listed in quadraui/ins.txt: shared-engine gaps already tracked
 # against Neovim there.
-ins:BS over indent (nvim smarttab)
-ins:BS mid indent
-ins:Tab uses softtabstop not tabstop
-ins:BS over softtabstop removes a whole soft-tab
 ins:C-o :s
-ins:C-e
-ins:C-y
 ins:C-Left word back
 ins:C-Right word fwd
 ins:C-Right last word
@@ -21,14 +15,12 @@ ins:C-Left wraps line
 ins:C-Left then dot
 ins:C-Left in macro
 ins:C-r with tab in register
-ins:BS join with autoindent
 
 # Shadow-only: an intermediate state or an unasserted register differs
 # (e.g. the built-in engine leaves "0 unset after a text-object yank, "1
 # unset after a multi-line delete, or a register charwise where Neovim
 # makes it linewise), or the key needs a host hook the shared engine
 # has no equivalent of yet (folds, `<C-o>` mode reporting, macro replay).
-ins:Tab at start (smarttab)
 ins:0 C-d twice
 ins:C-o dw
 ins:C-o $ then type

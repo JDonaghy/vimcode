@@ -150,12 +150,10 @@ fn vscode_key(
         "Page_Down" => Some(NamedKey::PageDown),
         _ => None,
     };
-    let mods = Modifiers {
-        shift,
-        ctrl,
-        alt,
-        cmd: false,
-    };
+    let mods = Modifiers::NONE
+        .with_shift(shift)
+        .with_ctrl(ctrl)
+        .with_alt(alt);
     if let Some(key) = named {
         return Some((Key::Named(key), mods, key_name.to_string()));
     }
@@ -175,10 +173,7 @@ fn vscode_key(
     // e.g. `Ctrl+Shift+L` (select-all-occurrences) isn't mistranslated as
     // the plain `Ctrl+l` (select-line) this engine's own `Key::Char('l') |
     // Key::Char('L')` arm would otherwise run for either case.
-    let char_mods = Modifiers {
-        shift: mods.shift || (ctrl && c.is_uppercase()),
-        ..mods
-    };
+    let char_mods = mods.with_shift(mods.shift || (ctrl && c.is_uppercase()));
     let label = if ctrl {
         format!("C-{c}")
     } else {

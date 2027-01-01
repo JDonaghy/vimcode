@@ -11449,8 +11449,11 @@ second line here
             // ── Ctrl+R discards it ───────────────────────────────────────
             h.driver.ctrl_char('r');
             h.driver.render();
+            // The transcript wraps at the panel's width, so the label can land
+            // on the row below the turn's text.
             assert!(
-                h.driver.screen_contains("(queued) second (discarded)"),
+                h.driver.screen_contains("(queued) second")
+                    && h.driver.screen_contains("(discarded)"),
                 "Ctrl+R must relabel the queued turn as discarded, not \
                  remove it outright; painted: {:?}",
                 h.driver.painted_texts()

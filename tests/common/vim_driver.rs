@@ -526,13 +526,7 @@ fn quadraui_key(unit: KeyUnit) -> (quadraui_text::Key, quadraui_text::Modifiers)
             ),
         },
         KeyUnit::Ctrl('[') => (Key::Named(NamedKey::Escape), Modifiers::default()),
-        KeyUnit::Ctrl(c) => (
-            Key::Char(c),
-            Modifiers {
-                ctrl: true,
-                ..Modifiers::default()
-            },
-        ),
+        KeyUnit::Ctrl(c) => (Key::Char(c), Modifiers::CTRL),
         KeyUnit::ModifiedSpecial { name, ctrl } => {
             let (shift, base) = match name.strip_prefix("Shift_") {
                 Some(base) => (true, base),
@@ -541,11 +535,7 @@ fn quadraui_key(unit: KeyUnit) -> (quadraui_text::Key, quadraui_text::Modifiers)
             let key = named(base).unwrap_or(NamedKey::Left);
             (
                 Key::Named(key),
-                Modifiers {
-                    ctrl,
-                    shift,
-                    ..Modifiers::default()
-                },
+                Modifiers::NONE.with_ctrl(ctrl).with_shift(shift),
             )
         }
     }

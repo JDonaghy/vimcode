@@ -14,6 +14,14 @@ no matching section fails the release job before anything is published (see
 `scripts/release_notes.py`).
 
 ## [Unreleased]
+### Changed
+- quadraui and quadraui-lua bumped from 0.26 to 0.27. In the terminal, the
+  theme's background now fills every cell, including on terminals set to be
+  transparent. AI chat messages in the GUI are indented under their sender's
+  name.
+- `:set vim_engine=shadow` now passes `textwidth`, `autoindent`, `smarttab`
+  and `softtabstop` to the shared engine, so it reports fewer false
+  differences.
 
 ## [0.18.0] - 2026-12-29
 ### Added
