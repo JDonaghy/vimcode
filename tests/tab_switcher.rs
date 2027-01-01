@@ -22,21 +22,30 @@ fn tab_switcher_opens_with_multiple_tabs() {
 }
 
 #[test]
-fn tab_switcher_confirm_switches_tab() {
+fn tab_switcher_switches_immediately_without_waiting_for_enter() {
     let mut e = engine_with("first\n");
     exec(&mut e, "tabnew");
     // We're on tab 1 (the new tab). Tab 0 has "first\n".
     let tab1_idx = e.active_group().active_tab;
     assert_eq!(tab1_idx, 1);
 
-    // Ctrl+Tab opens, selected=1 (the previous tab, tab 0)
+    // The very first Ctrl+Tab press opens the popup AND switches the
+    // editor to the previous tab right away — no Enter needed.
     e.handle_key("Tab", None, true);
     assert!(e.tab_switcher_open);
+    assert_eq!(
+        e.active_group().active_tab,
+        0,
+        "the first Ctrl+Tab press must switch immediately"
+    );
 
-    // Return confirms the selection
+    // Enter just ends the cycle; the tab already landed on stays active.
     press_key(&mut e, "Return");
-    assert!(!e.tab_switcher_open, "should close after confirm");
-    assert_eq!(e.active_group().active_tab, 0, "should switch to tab 0");
+    assert!(
+        !e.tab_switcher_open,
+        "should close after Enter ends the cycle"
+    );
+    assert_eq!(e.active_group().active_tab, 0);
 }
 
 #[test]
@@ -160,25 +169,33 @@ fn tab_switcher_handles_closed_tabs_gracefully() {
 fn tab_switcher_confirm_then_reopen_has_correct_mru() {
     let mut e = engine_with("a\n");
     exec(&mut e, "tabnew"); // tab 1
-    exec(&mut e, "tabnew"); // tab 2
+    exec(&mut e, "tabnew"); // tab 2 (active)
+    let left_behind_id = e.active_tab().id; // tab 2, about to be left behind
 
-    // Ctrl+Tab + Return → switch to tab 1 (second MRU entry)
+    // Ctrl+Tab switches immediately to tab 1 (the second MRU entry); Return
+    // ends the cycle, committing it to the front of the MRU.
     e.handle_key("Tab", None, true);
     press_key(&mut e, "Return");
     let switched_to_id = e.active_tab().id;
+    assert_ne!(switched_to_id, left_behind_id);
+    assert_eq!(
+        e.tab_mru[0].1, switched_to_id,
+        "the committed tab must be at the front of the MRU"
+    );
 
-    // Now open again — the tab we just left (tab 2) should be at MRU[1]
+    // Opening a fresh cycle immediately switches again, to the second MRU
+    // entry — the tab left behind by the first cycle.
     e.handle_key("Tab", None, true);
     assert!(e.tab_switcher_open);
-    let second_entry = e.tab_mru[1];
-    // The second entry should NOT be the same as where we are now
-    assert_ne!(
-        second_entry.1,
+    assert_eq!(
         e.active_tab().id,
-        "second MRU entry should be the previous tab"
+        left_behind_id,
+        "the second Ctrl+Tab press must land on the tab the first cycle left behind"
     );
-    // It should be the tab we just left
-    assert_ne!(second_entry.1, switched_to_id);
+    assert_eq!(
+        e.tab_mru[0].1, switched_to_id,
+        "a tab switch still in progress must not have touched the MRU again"
+    );
 }
 
 // ── Cross-group tab moves keep MRU / nav-history consistent ─────────────────
@@ -287,5 +304,241 @@ fn moving_the_last_tab_out_of_a_group_leaves_no_stale_mru_or_nav_history_entries
     assert!(
         e.tab_mru.iter().any(|&(g, t)| g == right && t == bb_id),
         "bb's tab_mru entry must have been rekeyed to `right`, not dropped"
+    );
+}
+
+// ── Immediate-switch cycle ──────────────────────────────────────────
+
+#[test]
+fn cycling_through_several_tabs_never_marks_the_ones_passed_over_as_used() {
+    let mut e = engine_with("a\n");
+    exec(&mut e, "tabnew"); // tab 1
+    exec(&mut e, "tabnew"); // tab 2 (active)
+    let mru_before = e.tab_mru.clone();
+    let nav_history_before = e.tab_nav_history.clone();
+
+    // Cycle all the way around and back without ever ending the cycle.
+    e.handle_key("Tab", None, true); // -> tab 1
+    e.handle_key("Tab", None, true); // -> tab 0
+    e.handle_key("Tab", None, true); // -> tab 2 (wrapped)
+    assert!(e.tab_switcher_open);
+
+    assert_eq!(
+        e.tab_mru, mru_before,
+        "no tab passed over mid-cycle may touch the MRU order"
+    );
+    assert_eq!(
+        e.tab_nav_history, nav_history_before,
+        "no tab passed over mid-cycle may push navigation history"
+    );
+
+    press_key(&mut e, "Escape");
+    assert_eq!(
+        e.tab_mru, mru_before,
+        "Escape must leave the MRU order exactly as it was before the cycle"
+    );
+}
+
+#[test]
+fn idle_timeout_ends_the_cycle_and_commits_the_landed_tab() {
+    let mut e = engine_with("a\n");
+    exec(&mut e, "tabnew"); // tab 1 (active)
+
+    e.handle_key("Tab", None, true); // opens, switches to tab 0
+    assert!(e.tab_switcher_open);
+    assert_eq!(e.active_group().active_tab, 0);
+
+    // Force the idle deadline into the past instead of sleeping.
+    e.tab_switcher_deadline = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+    let redraw = e.tick_tab_switcher_timeout();
+
+    assert!(redraw, "ending the cycle must request a redraw");
+    assert!(
+        !e.tab_switcher_open,
+        "the idle timeout must close the popup"
+    );
+    assert_eq!(
+        e.active_group().active_tab,
+        0,
+        "the tab the cycle had landed on stays active after the timeout"
+    );
+    assert_eq!(
+        e.tab_mru[0].1,
+        e.active_tab().id,
+        "the idle timeout must commit the landed tab to the front of the MRU"
+    );
+}
+
+#[test]
+fn tick_tab_switcher_timeout_is_a_no_op_before_the_deadline_or_when_closed() {
+    let mut e = engine_with("a\n");
+    exec(&mut e, "tabnew");
+
+    // Switcher closed: nothing to do regardless of a stale deadline field.
+    assert!(!e.tick_tab_switcher_timeout());
+
+    e.handle_key("Tab", None, true);
+    assert!(e.tab_switcher_open);
+    // Deadline still in the future — must not fire yet.
+    e.tab_switcher_deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+    assert!(!e.tick_tab_switcher_timeout());
+    assert!(
+        e.tab_switcher_open,
+        "an unexpired deadline must not end the cycle"
+    );
+}
+
+#[test]
+fn a_single_ctrl_tab_flips_between_two_files_once_each_cycle_ends() {
+    let mut e = engine_with("a\n");
+    exec(&mut e, "tabnew"); // tab 1 (active)
+    let tab1_id = e.active_tab().id;
+
+    e.handle_key("Tab", None, true); // -> tab 0
+    let tab0_id = e.active_tab().id;
+    assert_ne!(tab0_id, tab1_id);
+    press_key(&mut e, "Return"); // end the cycle, committing tab 0
+
+    // A single Ctrl+Tab now flips straight back to tab 1.
+    e.handle_key("Tab", None, true);
+    assert_eq!(
+        e.active_tab().id,
+        tab1_id,
+        "after a cycle ends, the very next Ctrl+Tab must return to the tab \
+         it started from"
+    );
+    press_key(&mut e, "Return");
+
+    // And back again.
+    e.handle_key("Tab", None, true);
+    assert_eq!(e.active_tab().id, tab0_id);
+}
+
+#[test]
+fn any_other_key_ends_the_cycle_but_still_acts_on_the_landed_tab() {
+    let mut e = engine_with("first\n");
+    exec(&mut e, "tabnew"); // tab 1 (active, empty)
+
+    e.handle_key("Tab", None, true); // -> tab 0 ("first\n")
+    assert_eq!(e.active_group().active_tab, 0);
+    assert!(e.tab_switcher_open);
+
+    // 'x' (delete char under cursor) is not a switcher key: it must end
+    // the cycle *and* still execute normally against the tab the cycle
+    // landed on, rather than being swallowed.
+    press(&mut e, 'x');
+    assert!(!e.tab_switcher_open, "any other key must end the cycle");
+    assert_eq!(
+        e.buffer().to_string(),
+        "irst\n",
+        "the key that ended the cycle must still reach the landed buffer"
+    );
+}
+
+#[test]
+fn modifier_only_keys_do_not_end_the_cycle() {
+    let mut e = engine_with("a\n");
+    exec(&mut e, "tabnew");
+
+    e.handle_key("Tab", None, true);
+    assert!(e.tab_switcher_open);
+
+    e.handle_key("Control_L", None, false);
+    e.handle_key("Shift_L", None, false);
+    assert!(
+        e.tab_switcher_open,
+        "a bare modifier key release must not end the cycle"
+    );
+}
+
+#[test]
+fn escape_restores_the_original_group_after_cycling_across_groups() {
+    let mut e = engine_with("aa\n");
+    exec(&mut e, "tabnew"); // bb
+    let left = e.active_group;
+
+    e.open_editor_group(vimcode_core::core::window::SplitDirection::Vertical);
+    let right = e.active_group;
+    assert_ne!(left, right);
+
+    // Cycle from `right`'s own tab over into `left`'s.
+    e.handle_key("Tab", None, true);
+    assert!(e.tab_switcher_open);
+    assert_eq!(
+        e.active_group, left,
+        "cycling must be able to land on another group's tab"
+    );
+
+    press_key(&mut e, "Escape");
+    assert_eq!(
+        e.active_group, right,
+        "Escape must restore the group the cycle started from"
+    );
+}
+
+#[test]
+fn closing_the_origin_tab_mid_cycle_does_not_panic_on_escape() {
+    let mut e = engine_with("aa\n");
+    exec(&mut e, "tabnew"); // bb (active)
+    exec(&mut e, "tabnew"); // cc (active)
+
+    e.handle_key("Tab", None, true); // -> bb
+    assert!(e.tab_switcher_open);
+
+    // Close every tab except the one the cycle landed on (bb) — including
+    // cc, the cycle's own origin tab — by other means mid-cycle.
+    e.close_other_tabs();
+
+    // Escape must neither panic nor resurrect the closed origin tab.
+    press_key(&mut e, "Escape");
+    assert!(!e.tab_switcher_open);
+}
+
+#[test]
+fn alt_t_cycles_the_tab_switcher_via_route_alt_key() {
+    let mut e = engine_with("a\n");
+    exec(&mut e, "tabnew"); // tab 1 (active)
+
+    let outcome = vimcode_core::render::route_alt_key(&mut e, "t", Some('t'), false, false, true);
+    assert_eq!(
+        outcome,
+        vimcode_core::render::AltKeyOutcome::Handled,
+        "Alt+t must be claimed by the shared Alt rung"
+    );
+    assert!(e.tab_switcher_open, "Alt+t must open the tab switcher");
+    assert_eq!(
+        e.active_group().active_tab,
+        0,
+        "Alt+t must switch immediately, exactly like Ctrl+Tab"
+    );
+
+    // Alt+Shift+T cycles backward.
+    let outcome = vimcode_core::render::route_alt_key(&mut e, "T", Some('T'), true, false, true);
+    assert_eq!(outcome, vimcode_core::render::AltKeyOutcome::Handled);
+}
+
+#[test]
+fn palette_ex_commands_cycle_the_tab_switcher() {
+    let mut e = engine_with("a\n");
+    exec(&mut e, "tabnew"); // tab 1 (active)
+
+    exec(&mut e, "TabSwitcherNext");
+    assert!(e.tab_switcher_open);
+    assert_eq!(e.active_group().active_tab, 0);
+
+    exec(&mut e, "TabSwitcherPrev");
+    assert_eq!(e.active_group().active_tab, 1);
+
+    assert!(
+        vimcode_core::core::engine::PALETTE_COMMANDS
+            .iter()
+            .any(|c| c.action == "TabSwitcherNext" && c.label.contains("Next Recently Used Tab")),
+        "the palette must expose a 'Go: Next Recently Used Tab' entry"
+    );
+    assert!(
+        vimcode_core::core::engine::PALETTE_COMMANDS.iter().any(
+            |c| c.action == "TabSwitcherPrev" && c.label.contains("Previous Recently Used Tab")
+        ),
+        "the palette must expose a 'Go: Previous Recently Used Tab' entry"
     );
 }

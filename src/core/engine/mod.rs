@@ -3611,6 +3611,8 @@ pub struct Engine {
     pub tab_switcher_open: bool,
     /// Index of the currently highlighted item in the MRU list.
     pub tab_switcher_selected: usize,
+    /// Idle deadline for the tab-switcher cycle (unimplemented stub).
+    pub tab_switcher_deadline: Option<std::time::Instant>,
     /// MRU-ordered list of (group_id, tab_id) pairs.
     /// Most recently used is at index 0. Keyed by `TabId` (not a positional
     /// index) so reordering or moving tabs between groups can never silently
@@ -5573,6 +5575,7 @@ impl Engine {
             cwd,
             tab_switcher_open: false,
             tab_switcher_selected: 0,
+            tab_switcher_deadline: None,
             tab_mru: vec![(GroupId(0), TabId(1))],
             tab_nav_history: vec![(GroupId(0), TabId(1))],
             tab_nav_index: 0,
