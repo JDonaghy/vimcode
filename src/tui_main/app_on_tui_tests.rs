@@ -1260,6 +1260,96 @@ mod tests {
             );
         }
 
+        /// `vscode_engine = "quadraui"` (the live `quadraui_edit::EditEngine`
+        /// wiring, `Engine::vscode_live_key` in
+        /// `src/core/vscode_bridge.rs`) actually drives the buffer instead
+        /// of only comparing against it the way `"shadow"` (just above)
+        /// does: typing `{` then `<CR>` inside the resulting empty pair
+        /// splits it across three lines with the inner line indented (VS
+        /// Code's own `IndentAction::IndentOutdent`) — `builtin` only ever
+        /// breaks the line once, leaving `}` at column 0 (see
+        /// `shadow_records_a_real_difference`,
+        /// `src/core/vscode_bridge.rs`, which documents that same gap).
+        /// `Ctrl+Z` undoing back to `{}` on one line afterward proves the
+        /// live edits landed through `builtin`'s own
+        /// `insert_with_undo`/`delete_with_undo` undo tree, not a separate
+        /// history the shared engine would have to keep itself (it keeps
+        /// none — see this module's own top doc).
+        ///
+        /// Fails on unfixed `develop`, where `vscode_engine = "quadraui"`
+        /// is an unknown `:set` option (painting an error on the command
+        /// line) and the brace pair only ever breaks onto two lines.
+        #[test]
+        fn render_content_paints_a_live_quadraui_engine_edit_via_shell_app() {
+            let mut engine = plain_engine();
+            engine.settings.editor_mode = crate::core::settings::EditorMode::Vscode;
+            engine.mode = crate::core::Mode::Insert;
+            let mut h = harness_no_sidebar(engine);
+            let driver = &mut h.driver;
+
+            let ctrl_g = quadraui::UiEvent::KeyPressed {
+                key: quadraui::Key::Char('g'),
+                modifiers: quadraui::Modifiers {
+                    ctrl: true,
+                    ..quadraui::Modifiers::default()
+                },
+                repeat: false,
+            };
+            driver.dispatch(ctrl_g);
+            for c in "set vscode_engine=quadraui".chars() {
+                driver.type_char(c);
+            }
+            driver.press_named(quadraui::NamedKey::Enter);
+
+            // Back in VS Code mode's own Insert state.
+            driver.type_char('{');
+            driver.press_named(quadraui::NamedKey::Enter);
+
+            let screen = driver.screen();
+            // Three lines, gutter-numbered `1`/`2`/`3`: the opening brace
+            // alone, a blank (indented) middle line the cursor now sits on,
+            // and the closing brace alone — `builtin` only ever produces
+            // two (`{` then `}`, no middle line).
+            assert!(
+                screen.lines().any(|l| l.trim_end().ends_with("1 {")),
+                "line 1 should hold only the opening brace; screen:\n{screen}"
+            );
+            assert!(
+                screen.lines().any(|l| l.trim_end().ends_with("3 }")),
+                "the closing brace should paint on its own line 3 (a \
+                 `builtin`-only split leaves it on line 2); screen:\n{screen}"
+            );
+            // `Col 5`: the cursor landed after 4 leading spaces on the
+            // blank middle line — VS Code's own indent-one-level-deeper
+            // `IndentAction::IndentOutdent`, not `builtin`'s un-indented
+            // line break.
+            assert!(
+                screen.contains("Ln 2, Col 5"),
+                "the cursor should land indented on the new middle line; \
+                 screen:\n{screen}"
+            );
+
+            let ctrl_z = quadraui::UiEvent::KeyPressed {
+                key: quadraui::Key::Char('z'),
+                modifiers: quadraui::Modifiers {
+                    ctrl: true,
+                    ..quadraui::Modifiers::default()
+                },
+                repeat: false,
+            };
+            // One undo step per `handle_vscode_key`'s own undo grouping
+            // (the `<CR>` above was its own one-shot group) — one `Ctrl+Z`
+            // suffices to collapse the three lines back to one.
+            driver.dispatch(ctrl_z);
+
+            let screen = driver.screen();
+            assert!(
+                screen.lines().any(|l| l.trim_end().ends_with("1 {}")),
+                "Ctrl+Z should undo the live split back to `{{}}` on one \
+                 line; screen:\n{screen}"
+            );
+        }
+
         /// Editing the changed line of a diff pane to equal the other side
         /// must repaint with no diff highlight left: the diff is recomputed
         /// from the edited text, not kept from `:diffsplit` time.

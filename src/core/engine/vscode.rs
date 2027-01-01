@@ -1190,554 +1190,378 @@ impl Engine {
             self.start_undo_group();
         }
 
-        // ── Ctrl+K chord: second key dispatch ────────────────────────────
-        if self.vscode_pending_ctrl_k && self.vscode_ctrl_k_dispatch(key_name, ctrl, &mut changed) {
-            if changed {
-                self.finish_undo_group();
-                self.set_dirty(true);
-                self.update_syntax();
-                let active_id = self.active_buffer_id();
-                self.lsp_dirty_buffers.insert(active_id, true);
-                self.swap_mark_dirty();
-            }
-            self.ensure_cursor_visible();
-            self.fire_cursor_move_hook();
-            return EngineAction::None;
-        }
+        // ── `vscode_engine = "quadraui"`: let the shared engine drive this
+        // key live, before any of this file's own dispatch below sees it.
+        // `vscode_live_key` returns `None` — leaving `live_handled` false —
+        // for every key its own grammar declines (a workbench chord,
+        // completion, multi-cursor, clipboard, an overlay being open, …),
+        // which then falls through to this file's own dispatch exactly as
+        // `vscode_engine = "builtin"` would; see that function's own doc
+        // (`src/core/vscode_bridge.rs`) for the full boundary.
+        let live_handled = self.settings.vscode_engine
+            == crate::core::settings::VscodeEngineKind::Quadraui
+            && self
+                .vscode_live_key(key_name, unicode, ctrl, &mut changed)
+                .is_some();
 
-        // ── Alt-encoded keys (sent from backends when in VSCode mode) ────
-        if key_name.starts_with("Alt_") {
-            match key_name {
-                // `ctrl` now flows through from `render::route_alt_key`
-                // instead of being hardcoded `false`, so Ctrl+Alt+Up/Down —
-                // VS Code's real `insertCursorAbove`/`insertCursorBelow` —
-                // can finally be told apart from plain Alt+Up/Down's
-                // move-line. These guarded arms must stay above the
-                // unguarded ones below, or the `ctrl` distinction is lost.
-                "Alt_Up" if ctrl => self.vscode_add_cursor_above(),
-                "Alt_Down" if ctrl => self.vscode_add_cursor_below(),
-                "Alt_Up" => self.vscode_move_line_up(&mut changed),
-                "Alt_Down" => self.vscode_move_line_down(&mut changed),
-                // Shift+Alt+Up/Down is VS Code's `copyLinesUpAction`/
-                // `copyLinesDownAction` (duplicate the line), not add-cursor.
-                "Alt_Shift_Up" => self.vscode_copy_line_up(&mut changed),
-                "Alt_Shift_Down" => self.vscode_copy_line_down(&mut changed),
-                // VS Code's `workbench.action.navigateBack`/
-                // `navigateForward`, the same jump-list mechanism Vim mode's
-                // Ctrl-O/Ctrl-I already use.
-                "Alt_Left" => self.jump_list_back(),
-                "Alt_Right" => self.jump_list_forward(),
-                "Alt_z" => {
-                    self.settings.wrap = !self.settings.wrap;
-                    self.message = format!(
-                        "Word wrap {}",
-                        if self.settings.wrap { "on" } else { "off" }
-                    );
+        if !live_handled {
+            // ── Ctrl+K chord: second key dispatch ────────────────────────────
+            if self.vscode_pending_ctrl_k
+                && self.vscode_ctrl_k_dispatch(key_name, ctrl, &mut changed)
+            {
+                if changed {
+                    self.finish_undo_group();
+                    self.set_dirty(true);
+                    self.update_syntax();
+                    let active_id = self.active_buffer_id();
+                    self.lsp_dirty_buffers.insert(active_id, true);
+                    self.swap_mark_dirty();
                 }
-                _ => {}
+                self.ensure_cursor_visible();
+                self.fire_cursor_move_hook();
+                return EngineAction::None;
             }
-            if changed {
-                self.finish_undo_group();
-                self.set_dirty(true);
-                self.update_syntax();
-                let active_id = self.active_buffer_id();
-                self.preview_tab_promote(active_id);
-                self.lsp_dirty_buffers.insert(active_id, true);
-                self.swap_mark_dirty();
-                if !self.search_matches.is_empty() {
-                    self.run_search();
-                }
-            }
-            self.ensure_cursor_visible();
-            self.sync_scroll_binds();
-            self.update_bracket_match();
-            self.fire_cursor_move_hook();
-            return EngineAction::None;
-        }
 
-        if ctrl {
-            match key_name {
-                "z" => {
-                    self.vscode_clear_selection();
-                    self.undo();
-                    self.refresh_md_previews();
-                }
-                "y" => {
-                    self.vscode_clear_selection();
-                    self.redo();
-                    self.refresh_md_previews();
-                }
-                "a" => {
-                    self.vscode_select_all();
-                }
-                "c" => {
-                    self.vscode_copy();
-                }
-                "x" => {
-                    self.vscode_cut(&mut changed);
-                }
-                "v" => {
-                    self.vscode_paste(&mut changed);
-                }
-                "Right" => {
-                    self.vscode_clear_selection();
-                    self.move_word_forward();
-                }
-                "Left" => {
-                    self.vscode_clear_selection();
-                    self.move_word_backward();
-                }
-                "Home" => {
-                    self.vscode_clear_selection();
-                    self.view_mut().cursor = Cursor { line: 0, col: 0 };
-                }
-                "End" => {
-                    self.vscode_clear_selection();
-                    self.vscode_do_move("DocEnd");
-                }
-                "Shift_Right" => {
-                    self.vscode_extend_selection("WordForward");
-                }
-                "Shift_Left" => {
-                    self.vscode_extend_selection("WordBackward");
-                }
-                "Shift_Home" => {
-                    self.vscode_extend_selection("DocStart");
-                }
-                "Shift_End" => {
-                    self.vscode_extend_selection("DocEnd");
-                }
-                "Delete" => {
-                    self.vscode_delete_word_forward(&mut changed);
-                }
-                "BackSpace" => {
-                    self.vscode_delete_word_backward(&mut changed);
-                }
-                "q" => {
-                    // Ctrl+Q: quit (like VSCode)
-                    self.finish_undo_group();
-                    return self.execute_command("quit_menu");
-                }
-                "/" | "slash" => {
-                    // Toggle line comment using unified comment system
-                    let (start_line, end_line) = if self.visual_anchor.is_some() {
-                        match self.get_visual_selection_range() {
-                            Some((start, end)) => (start.line, end.line),
-                            None => {
-                                let l = self.view().cursor.line;
-                                (l, l)
-                            }
-                        }
-                    } else {
-                        let l = self.view().cursor.line;
-                        (l, l)
-                    };
-                    self.toggle_comment(start_line + 1, end_line + 1);
-                    changed = true;
-                }
-                // Phase 1: Ctrl+Shift+K → delete line
-                "K" => {
-                    self.vscode_delete_line(&mut changed);
-                }
-                // Phase 1: Ctrl+Enter → insert blank line below
-                "Return" => {
-                    self.vscode_insert_line_below(&mut changed);
-                }
-                // Phase 1: Ctrl+Shift+Enter → insert blank line above
-                "Shift_Return" => {
-                    self.vscode_insert_line_above(&mut changed);
-                }
-                // Phase 1: Ctrl+L → select line
-                "l" => {
-                    self.vscode_select_line();
-                }
-                // Phase 2: Ctrl+D → select word / add next occurrence
-                "d" => {
-                    self.vscode_ctrl_d();
-                }
-                // Phase 2: Ctrl+Shift+L → select all occurrences
-                "L" => {
-                    self.vscode_select_all_occurrences();
-                }
-                // Phase 2: Ctrl+] → indent
-                "bracketright" | "]" => {
-                    self.vscode_indent(&mut changed);
-                }
-                // Phase 2: Ctrl+[ → outdent
-                "bracketleft" | "[" => {
-                    self.vscode_outdent(&mut changed);
-                }
-                // Phase 3: Ctrl+G → go to line
-                "g" => {
-                    self.finish_undo_group();
-                    return self.vscode_goto_line();
-                }
-                // Phase 3: Ctrl+P → quick file open (unified picker)
-                "p" => {
-                    self.open_picker(PickerSource::Files);
-                }
-                // Phase 3: Ctrl+Shift+P → command palette
-                "P" => {
-                    self.open_picker(PickerSource::Commands);
-                }
-                // Find/Replace: Ctrl+F → find, Ctrl+H → find & replace
-                "f" => {
-                    self.open_find_replace();
-                }
-                "h" => {
-                    self.open_find_replace();
-                    self.find_replace_show_replace = true;
-                }
-                // Phase 3: Ctrl+B → toggle sidebar
-                "b" => {
-                    self.finish_undo_group();
-                    return EngineAction::ToggleSidebar;
-                }
-                // Phase 3: Ctrl+J → toggle bottom panel (terminal)
-                "j" => {
-                    if self.terminal_panes.is_empty() {
-                        return EngineAction::OpenTerminal;
+            // ── Alt-encoded keys (sent from backends when in VSCode mode) ────
+            if key_name.starts_with("Alt_") {
+                match key_name {
+                    // `ctrl` now flows through from `render::route_alt_key`
+                    // instead of being hardcoded `false`, so Ctrl+Alt+Up/Down —
+                    // VS Code's real `insertCursorAbove`/`insertCursorBelow` —
+                    // can finally be told apart from plain Alt+Up/Down's
+                    // move-line. These guarded arms must stay above the
+                    // unguarded ones below, or the `ctrl` distinction is lost.
+                    "Alt_Up" if ctrl => self.vscode_add_cursor_above(),
+                    "Alt_Down" if ctrl => self.vscode_add_cursor_below(),
+                    "Alt_Up" => self.vscode_move_line_up(&mut changed),
+                    "Alt_Down" => self.vscode_move_line_down(&mut changed),
+                    // Shift+Alt+Up/Down is VS Code's `copyLinesUpAction`/
+                    // `copyLinesDownAction` (duplicate the line), not add-cursor.
+                    "Alt_Shift_Up" => self.vscode_copy_line_up(&mut changed),
+                    "Alt_Shift_Down" => self.vscode_copy_line_down(&mut changed),
+                    // VS Code's `workbench.action.navigateBack`/
+                    // `navigateForward`, the same jump-list mechanism Vim mode's
+                    // Ctrl-O/Ctrl-I already use.
+                    "Alt_Left" => self.jump_list_back(),
+                    "Alt_Right" => self.jump_list_forward(),
+                    "Alt_z" => {
+                        self.settings.wrap = !self.settings.wrap;
+                        self.message = format!(
+                            "Word wrap {}",
+                            if self.settings.wrap { "on" } else { "off" }
+                        );
                     }
-                    self.toggle_terminal();
+                    _ => {}
                 }
-                // Phase 3: Ctrl+` (backtick) → toggle terminal
-                "grave" | "`" => {
-                    if self.terminal_panes.is_empty() {
-                        return EngineAction::OpenTerminal;
+                if changed {
+                    self.finish_undo_group();
+                    self.set_dirty(true);
+                    self.update_syntax();
+                    let active_id = self.active_buffer_id();
+                    self.preview_tab_promote(active_id);
+                    self.lsp_dirty_buffers.insert(active_id, true);
+                    self.swap_mark_dirty();
+                    if !self.search_matches.is_empty() {
+                        self.run_search();
                     }
-                    self.toggle_terminal();
                 }
-                // Phase 3: Ctrl+, → open settings
-                "comma" | "," => {
-                    self.settings_has_focus = true;
-                }
-                // Phase 3: Ctrl+K → chord prefix
-                "k" => {
-                    self.vscode_pending_ctrl_k = true;
-                    self.message = "Ctrl+K ...".to_string();
-                }
-                // Phase 4: Ctrl+Shift+[ → fold region (progressive — repeated
-                // presses fold increasingly larger parent blocks)
-                "Shift_bracketleft" => {
-                    self.cmd_fold_close_progressive();
-                }
-                // Phase 4: Ctrl+Shift+] → unfold region (progressive — repeated
-                // presses unfold nested folds)
-                "Shift_bracketright" => {
-                    self.cmd_fold_open_progressive();
-                }
-                // Ctrl+Shift+\ → jump to matching bracket (VS Code's
-                // `editor.action.jumpToBracket`), the same underlying search
-                // Vim mode's `%` already uses. `"|"` is the literal shifted
-                // glyph most surfaces deliver instead of an explicit Shift
-                // bit — `App::handle_dispatch`'s `Key::Char` arm
-                // (`src/app.rs`) forwards it unchanged via `c.to_string()`;
-                // `"Shift_backslash"` is that same match's own special case
-                // for the one shape ('\\' + an explicit Shift bit) that
-                // isn't already a distinct glyph.
-                "Shift_backslash" | "|" => {
-                    self.move_to_matching_bracket();
-                }
-                _ => {}
+                self.ensure_cursor_visible();
+                self.sync_scroll_binds();
+                self.update_bracket_match();
+                self.fire_cursor_move_hook();
+                return EngineAction::None;
             }
-        } else if key_name.starts_with("Shift_") {
-            // Shift+Arrow selection extension (no ctrl).
-            match key_name {
-                "Shift_Right" => self.vscode_extend_selection("Right"),
-                "Shift_Left" => self.vscode_extend_selection("Left"),
-                "Shift_Up" => self.vscode_extend_selection("Up"),
-                "Shift_Down" => self.vscode_extend_selection("Down"),
-                "Shift_Home" => self.vscode_extend_selection("SmartHome"),
-                "Shift_End" => self.vscode_extend_selection("LineEnd"),
-                _ => {}
-            }
-        } else {
-            // Regular (non-ctrl, non-shift) key.
-            match key_name {
-                "Escape" => {
-                    // Dismiss completion popup if open
-                    if self.completion_idx.is_some() {
-                        self.dismiss_completion();
-                    } else if self.lsp_completion_active {
-                        self.lsp_completion_active = false;
-                    } else if !self.view().extra_cursors.is_empty() {
-                        // Clear multi-cursors
-                        self.view_mut().extra_cursors.clear();
-                    } else {
+
+            if ctrl {
+                match key_name {
+                    "z" => {
                         self.vscode_clear_selection();
+                        self.undo();
+                        self.refresh_md_previews();
                     }
-                }
-                "Right" => {
-                    self.vscode_clear_selection();
-                    self.move_right_insert();
-                }
-                "Left" => {
-                    self.vscode_clear_selection();
-                    self.move_left();
-                }
-                "Up" => {
-                    self.vscode_clear_selection();
-                    self.vscode_do_move("Up");
-                }
-                "Down" => {
-                    self.vscode_clear_selection();
-                    self.vscode_do_move("Down");
-                }
-                "Home" => {
-                    self.vscode_clear_selection();
-                    self.vscode_smart_home();
-                }
-                "End" => {
-                    self.vscode_clear_selection();
-                    let line = self.view().cursor.line;
-                    let max = self.get_line_len_for_insert(line);
-                    self.view_mut().cursor.col = max;
-                }
-                "Page_Up" => {
-                    self.vscode_clear_selection();
-                    let amount = self.viewport_lines();
-                    self.view_mut().cursor.line = self.view().cursor.line.saturating_sub(amount);
-                    self.clamp_cursor_col_insert();
-                }
-                "Page_Down" => {
-                    self.vscode_clear_selection();
-                    let amount = self.viewport_lines();
-                    let max_line = self.buffer().len_lines().saturating_sub(1);
-                    self.view_mut().cursor.line = (self.view().cursor.line + amount).min(max_line);
-                    self.clamp_cursor_col_insert();
-                }
-                "F1" => {
-                    // F1 opens the command palette (matches VSCode).
-                    self.open_picker(PickerSource::Commands);
-                }
-                "F10" => {
-                    // Toggle menu bar visibility
-                    self.toggle_menu_bar();
-                }
-                "BackSpace" => {
-                    if self.visual_anchor.is_some() && !self.view().extra_cursors.is_empty() {
-                        // Multi-cursor with selection (Ctrl+D): delete selected word
-                        // at every cursor position.
-                        self.vscode_mc_delete_selections(&mut changed);
-                    } else if self.visual_anchor.is_some() {
-                        self.vscode_delete_selection(&mut changed);
-                    } else if !self.view().extra_cursors.is_empty() {
-                        // Multi-cursor backspace: delete one char before each cursor.
-                        // Use char indices for correct same-line handling.
-                        let primary = *self.cursor();
-                        let extras = self.view().extra_cursors.clone();
-                        let primary_ci = self.buffer().line_to_char(primary.line) + primary.col;
-                        let mut char_indices: Vec<usize> = Vec::new();
-                        char_indices.push(primary_ci);
-                        for ec in &extras {
-                            char_indices.push(self.buffer().line_to_char(ec.line) + ec.col);
-                        }
-                        // Filter out col==0 cursors and sort descending
-                        char_indices.retain(|&ci| ci > 0);
-                        char_indices.sort_unstable_by(|a, b| b.cmp(a));
-                        for &ci in &char_indices {
-                            self.delete_with_undo(ci - 1, ci);
-                        }
-                        // Recompute positions
-                        char_indices.sort_unstable();
-                        let mut new_extras: Vec<Cursor> = Vec::new();
-                        for (i, &ci) in char_indices.iter().enumerate() {
-                            let adjusted = ci - 1 - i; // each prior deletion shifts by 1
-                            let line = self.buffer().content.char_to_line(adjusted);
-                            let line_start = self.buffer().line_to_char(line);
-                            let col = adjusted - line_start;
-                            let cur = Cursor { line, col };
-                            if ci == primary_ci {
-                                self.view_mut().cursor = cur;
-                            } else {
-                                new_extras.push(cur);
+                    "y" => {
+                        self.vscode_clear_selection();
+                        self.redo();
+                        self.refresh_md_previews();
+                    }
+                    "a" => {
+                        self.vscode_select_all();
+                    }
+                    "c" => {
+                        self.vscode_copy();
+                    }
+                    "x" => {
+                        self.vscode_cut(&mut changed);
+                    }
+                    "v" => {
+                        self.vscode_paste(&mut changed);
+                    }
+                    "Right" => {
+                        self.vscode_clear_selection();
+                        self.move_word_forward();
+                    }
+                    "Left" => {
+                        self.vscode_clear_selection();
+                        self.move_word_backward();
+                    }
+                    "Home" => {
+                        self.vscode_clear_selection();
+                        self.view_mut().cursor = Cursor { line: 0, col: 0 };
+                    }
+                    "End" => {
+                        self.vscode_clear_selection();
+                        self.vscode_do_move("DocEnd");
+                    }
+                    "Shift_Right" => {
+                        self.vscode_extend_selection("WordForward");
+                    }
+                    "Shift_Left" => {
+                        self.vscode_extend_selection("WordBackward");
+                    }
+                    "Shift_Home" => {
+                        self.vscode_extend_selection("DocStart");
+                    }
+                    "Shift_End" => {
+                        self.vscode_extend_selection("DocEnd");
+                    }
+                    "Delete" => {
+                        self.vscode_delete_word_forward(&mut changed);
+                    }
+                    "BackSpace" => {
+                        self.vscode_delete_word_backward(&mut changed);
+                    }
+                    "q" => {
+                        // Ctrl+Q: quit (like VSCode)
+                        self.finish_undo_group();
+                        return self.execute_command("quit_menu");
+                    }
+                    "/" | "slash" => {
+                        // Toggle line comment using unified comment system
+                        let (start_line, end_line) = if self.visual_anchor.is_some() {
+                            match self.get_visual_selection_range() {
+                                Some((start, end)) => (start.line, end.line),
+                                None => {
+                                    let l = self.view().cursor.line;
+                                    (l, l)
+                                }
                             }
-                        }
-                        self.view_mut().extra_cursors = new_extras;
+                        } else {
+                            let l = self.view().cursor.line;
+                            (l, l)
+                        };
+                        self.toggle_comment(start_line + 1, end_line + 1);
                         changed = true;
-                    } else {
-                        let line = self.view().cursor.line;
-                        let col = self.view().cursor.col;
-                        let char_idx = self.buffer().line_to_char(line) + col;
-                        if col > 0 {
-                            // Auto-pair backspace: delete both opener and closer
-                            let prev_char = self.buffer().content.char(char_idx - 1);
-                            let next_char_matches = if self.settings.auto_pairs()
-                                && char_idx < self.buffer().len_chars()
-                            {
-                                let next = self.buffer().content.char(char_idx);
-                                auto_pair_closer(prev_char) == Some(next)
-                            } else {
-                                false
-                            };
-                            if next_char_matches {
-                                self.delete_with_undo(char_idx - 1, char_idx + 1);
-                            } else {
-                                self.delete_with_undo(char_idx - 1, char_idx);
-                            }
-                            self.view_mut().cursor.col -= 1;
-                            changed = true;
-                        } else if line > 0 {
-                            let prev_len = self.buffer().line_len_chars(line - 1);
-                            let new_col = if prev_len > 0 { prev_len - 1 } else { 0 };
-                            self.delete_with_undo(char_idx - 1, char_idx);
-                            self.view_mut().cursor.line -= 1;
-                            self.view_mut().cursor.col = new_col;
-                            changed = true;
+                    }
+                    // Phase 1: Ctrl+Shift+K → delete line
+                    "K" => {
+                        self.vscode_delete_line(&mut changed);
+                    }
+                    // Phase 1: Ctrl+Enter → insert blank line below
+                    "Return" => {
+                        self.vscode_insert_line_below(&mut changed);
+                    }
+                    // Phase 1: Ctrl+Shift+Enter → insert blank line above
+                    "Shift_Return" => {
+                        self.vscode_insert_line_above(&mut changed);
+                    }
+                    // Phase 1: Ctrl+L → select line
+                    "l" => {
+                        self.vscode_select_line();
+                    }
+                    // Phase 2: Ctrl+D → select word / add next occurrence
+                    "d" => {
+                        self.vscode_ctrl_d();
+                    }
+                    // Phase 2: Ctrl+Shift+L → select all occurrences
+                    "L" => {
+                        self.vscode_select_all_occurrences();
+                    }
+                    // Phase 2: Ctrl+] → indent
+                    "bracketright" | "]" => {
+                        self.vscode_indent(&mut changed);
+                    }
+                    // Phase 2: Ctrl+[ → outdent
+                    "bracketleft" | "[" => {
+                        self.vscode_outdent(&mut changed);
+                    }
+                    // Phase 3: Ctrl+G → go to line
+                    "g" => {
+                        self.finish_undo_group();
+                        return self.vscode_goto_line();
+                    }
+                    // Phase 3: Ctrl+P → quick file open (unified picker)
+                    "p" => {
+                        self.open_picker(PickerSource::Files);
+                    }
+                    // Phase 3: Ctrl+Shift+P → command palette
+                    "P" => {
+                        self.open_picker(PickerSource::Commands);
+                    }
+                    // Find/Replace: Ctrl+F → find, Ctrl+H → find & replace
+                    "f" => {
+                        self.open_find_replace();
+                    }
+                    "h" => {
+                        self.open_find_replace();
+                        self.find_replace_show_replace = true;
+                    }
+                    // Phase 3: Ctrl+B → toggle sidebar
+                    "b" => {
+                        self.finish_undo_group();
+                        return EngineAction::ToggleSidebar;
+                    }
+                    // Phase 3: Ctrl+J → toggle bottom panel (terminal)
+                    "j" => {
+                        if self.terminal_panes.is_empty() {
+                            return EngineAction::OpenTerminal;
                         }
-                        if changed {
-                            self.trigger_completion(false);
+                        self.toggle_terminal();
+                    }
+                    // Phase 3: Ctrl+` (backtick) → toggle terminal
+                    "grave" | "`" => {
+                        if self.terminal_panes.is_empty() {
+                            return EngineAction::OpenTerminal;
                         }
+                        self.toggle_terminal();
                     }
-                }
-                "Delete" => {
-                    if self.visual_anchor.is_some() {
-                        self.vscode_delete_selection(&mut changed);
-                    } else {
-                        let line = self.view().cursor.line;
-                        let col = self.view().cursor.col;
-                        let char_idx = self.buffer().line_to_char(line) + col;
-                        if char_idx < self.buffer().len_chars() {
-                            self.delete_with_undo(char_idx, char_idx + 1);
-                            changed = true;
-                        }
+                    // Phase 3: Ctrl+, → open settings
+                    "comma" | "," => {
+                        self.settings_has_focus = true;
                     }
-                }
-                "Return" => {
-                    if self.visual_anchor.is_some() {
-                        self.vscode_delete_selection(&mut changed);
+                    // Phase 3: Ctrl+K → chord prefix
+                    "k" => {
+                        self.vscode_pending_ctrl_k = true;
+                        self.message = "Ctrl+K ...".to_string();
                     }
-                    let line = self.view().cursor.line;
-                    let col = self.view().cursor.col;
-                    let char_idx = self.buffer().line_to_char(line) + col;
-                    let indent = self.smart_indent_for_newline(line);
-                    let indent_len = indent.len();
-                    let text = format!("\n{}", indent);
-                    self.insert_with_undo(char_idx, &text);
-                    self.view_mut().cursor.line += 1;
-                    self.view_mut().cursor.col = indent_len;
-                    changed = true;
-                }
-                "Tab" => {
-                    if self.visual_anchor.is_some() {
-                        self.vscode_delete_selection(&mut changed);
+                    // Phase 4: Ctrl+Shift+[ → fold region (progressive — repeated
+                    // presses fold increasingly larger parent blocks)
+                    "Shift_bracketleft" => {
+                        self.cmd_fold_close_progressive();
                     }
-                    let line = self.view().cursor.line;
-                    let col = self.view().cursor.col;
-                    let char_idx = self.buffer().line_to_char(line) + col;
-                    if self.settings.expand_tab {
-                        let n = self.settings.tabstop as usize;
-                        let spaces = " ".repeat(n);
-                        self.insert_with_undo(char_idx, &spaces);
-                        self.view_mut().cursor.col += n;
-                    } else {
-                        self.insert_with_undo(char_idx, "\t");
-                        self.view_mut().cursor.col += 1;
+                    // Phase 4: Ctrl+Shift+] → unfold region (progressive — repeated
+                    // presses unfold nested folds)
+                    "Shift_bracketright" => {
+                        self.cmd_fold_open_progressive();
                     }
-                    changed = true;
+                    // Ctrl+Shift+\ → jump to matching bracket (VS Code's
+                    // `editor.action.jumpToBracket`), the same underlying search
+                    // Vim mode's `%` already uses. `"|"` is the literal shifted
+                    // glyph most surfaces deliver instead of an explicit Shift
+                    // bit — `App::handle_dispatch`'s `Key::Char` arm
+                    // (`src/app.rs`) forwards it unchanged via `c.to_string()`;
+                    // `"Shift_backslash"` is that same match's own special case
+                    // for the one shape ('\\' + an explicit Shift bit) that
+                    // isn't already a distinct glyph.
+                    "Shift_backslash" | "|" => {
+                        self.move_to_matching_bracket();
+                    }
+                    _ => {}
                 }
-                // Phase 2: Shift+Tab → outdent
-                "ISO_Left_Tab" => {
-                    self.vscode_outdent(&mut changed);
+            } else if key_name.starts_with("Shift_") {
+                // Shift+Arrow selection extension (no ctrl).
+                match key_name {
+                    "Shift_Right" => self.vscode_extend_selection("Right"),
+                    "Shift_Left" => self.vscode_extend_selection("Left"),
+                    "Shift_Up" => self.vscode_extend_selection("Up"),
+                    "Shift_Down" => self.vscode_extend_selection("Down"),
+                    "Shift_Home" => self.vscode_extend_selection("SmartHome"),
+                    "Shift_End" => self.vscode_extend_selection("LineEnd"),
+                    _ => {}
                 }
-                _ => {
-                    if let Some(ch) = unicode {
-                        if self.visual_anchor.is_some() && !self.view().extra_cursors.is_empty() {
-                            // Multi-cursor with selection (Ctrl+D/Ctrl+Shift+L):
-                            // delete selected word at every cursor, then insert typed char.
-                            // Uses char indices sorted descending so edits don't shift
-                            // positions of earlier occurrences (critical for same-line matches).
-                            let anchor = self.visual_anchor.unwrap();
-                            let cursor = self.view().cursor;
-                            let (sel_start, sel_end) =
-                                if (anchor.line, anchor.col) <= (cursor.line, cursor.col) {
-                                    (anchor, cursor)
-                                } else {
-                                    (cursor, anchor)
-                                };
-                            let sel_start_ci =
-                                self.buffer().line_to_char(sel_start.line) + sel_start.col;
-                            let sel_end_ci =
-                                self.buffer().line_to_char(sel_end.line) + sel_end.col + 1;
-                            let sel_len = sel_end_ci - sel_start_ci;
-
-                            // Collect char indices for start of each selection
-                            let extras = self.view().extra_cursors.clone();
-                            let mut char_indices: Vec<usize> = Vec::new();
-                            char_indices.push(sel_start_ci);
-                            for ec in &extras {
-                                let ec_start_col = ec.col + 1 - sel_len;
-                                let ci = self.buffer().line_to_char(ec.line) + ec_start_col;
-                                char_indices.push(ci);
-                            }
-                            // Sort descending — process rightmost/bottommost first
-                            char_indices.sort_unstable_by(|a, b| b.cmp(a));
-
-                            let mut buf = [0u8; 4];
-                            let s = ch.encode_utf8(&mut buf);
-                            let insert_len = s.len();
-                            for &ci in &char_indices {
-                                self.delete_with_undo(ci, ci + sel_len);
-                                self.insert_with_undo(ci, s);
-                            }
-
-                            // Recompute cursor positions after all edits.
-                            // Each replacement changes length by (insert_len - sel_len).
-                            // Sort ascending to compute cumulative offset.
-                            char_indices.sort_unstable();
-                            let delta = insert_len as isize - sel_len as isize;
-                            let mut new_cursors: Vec<Cursor> = Vec::new();
-                            for (i, &ci) in char_indices.iter().enumerate() {
-                                // After i replacements before this one, offset is i * delta
-                                let adjusted_ci =
-                                    (ci as isize + i as isize * delta) as usize + insert_len;
-                                let line = self.buffer().content.char_to_line(adjusted_ci);
-                                let line_start = self.buffer().line_to_char(line);
-                                let col = adjusted_ci - line_start;
-                                new_cursors.push(Cursor { line, col });
-                            }
-                            // First cursor is the primary
-                            self.view_mut().cursor = new_cursors[0];
-                            self.view_mut().extra_cursors = new_cursors[1..].to_vec();
-                            self.visual_anchor = None;
-                            self.mode = Mode::Insert;
-                            changed = true;
-                        } else if self.visual_anchor.is_some() {
-                            // Single-cursor selection: delete then fall through to insert
-                            self.vscode_delete_selection(&mut changed);
-                            // Fall through to single-cursor insert below
-                            let line = self.view().cursor.line;
-                            let col = self.view().cursor.col;
-                            let char_idx = self.buffer().line_to_char(line) + col;
-                            let mut buf = [0u8; 4];
-                            let s = ch.encode_utf8(&mut buf);
-                            self.insert_with_undo(char_idx, s);
-                            self.view_mut().cursor.col += 1;
-                            changed = true;
+            } else {
+                // Regular (non-ctrl, non-shift) key.
+                match key_name {
+                    "Escape" => {
+                        // Dismiss completion popup if open
+                        if self.completion_idx.is_some() {
+                            self.dismiss_completion();
+                        } else if self.lsp_completion_active {
+                            self.lsp_completion_active = false;
                         } else if !self.view().extra_cursors.is_empty() {
-                            // Multi-cursor without selection: insert at all positions.
-                            // Use char indices to handle same-line shifts correctly.
+                            // Clear multi-cursors
+                            self.view_mut().extra_cursors.clear();
+                        } else {
+                            self.vscode_clear_selection();
+                        }
+                    }
+                    "Right" => {
+                        self.vscode_clear_selection();
+                        self.move_right_insert();
+                    }
+                    "Left" => {
+                        self.vscode_clear_selection();
+                        self.move_left();
+                    }
+                    "Up" => {
+                        self.vscode_clear_selection();
+                        self.vscode_do_move("Up");
+                    }
+                    "Down" => {
+                        self.vscode_clear_selection();
+                        self.vscode_do_move("Down");
+                    }
+                    "Home" => {
+                        self.vscode_clear_selection();
+                        self.vscode_smart_home();
+                    }
+                    "End" => {
+                        self.vscode_clear_selection();
+                        let line = self.view().cursor.line;
+                        let max = self.get_line_len_for_insert(line);
+                        self.view_mut().cursor.col = max;
+                    }
+                    "Page_Up" => {
+                        self.vscode_clear_selection();
+                        let amount = self.viewport_lines();
+                        self.view_mut().cursor.line =
+                            self.view().cursor.line.saturating_sub(amount);
+                        self.clamp_cursor_col_insert();
+                    }
+                    "Page_Down" => {
+                        self.vscode_clear_selection();
+                        let amount = self.viewport_lines();
+                        let max_line = self.buffer().len_lines().saturating_sub(1);
+                        self.view_mut().cursor.line =
+                            (self.view().cursor.line + amount).min(max_line);
+                        self.clamp_cursor_col_insert();
+                    }
+                    "F1" => {
+                        // F1 opens the command palette (matches VSCode).
+                        self.open_picker(PickerSource::Commands);
+                    }
+                    "F10" => {
+                        // Toggle menu bar visibility
+                        self.toggle_menu_bar();
+                    }
+                    "BackSpace" => {
+                        if self.visual_anchor.is_some() && !self.view().extra_cursors.is_empty() {
+                            // Multi-cursor with selection (Ctrl+D): delete selected word
+                            // at every cursor position.
+                            self.vscode_mc_delete_selections(&mut changed);
+                        } else if self.visual_anchor.is_some() {
+                            self.vscode_delete_selection(&mut changed);
+                        } else if !self.view().extra_cursors.is_empty() {
+                            // Multi-cursor backspace: delete one char before each cursor.
+                            // Use char indices for correct same-line handling.
                             let primary = *self.cursor();
                             let extras = self.view().extra_cursors.clone();
+                            let primary_ci = self.buffer().line_to_char(primary.line) + primary.col;
                             let mut char_indices: Vec<usize> = Vec::new();
-                            char_indices
-                                .push(self.buffer().line_to_char(primary.line) + primary.col);
+                            char_indices.push(primary_ci);
                             for ec in &extras {
                                 char_indices.push(self.buffer().line_to_char(ec.line) + ec.col);
                             }
+                            // Filter out col==0 cursors and sort descending
+                            char_indices.retain(|&ci| ci > 0);
                             char_indices.sort_unstable_by(|a, b| b.cmp(a));
-                            let mut buf = [0u8; 4];
-                            let s = ch.encode_utf8(&mut buf);
-                            let insert_len = s.len();
                             for &ci in &char_indices {
-                                self.insert_with_undo(ci, s);
+                                self.delete_with_undo(ci - 1, ci);
                             }
-                            // Recompute positions accounting for cumulative shifts
+                            // Recompute positions
                             char_indices.sort_unstable();
-                            let primary_ci = self.buffer().line_to_char(primary.line) + primary.col;
                             let mut new_extras: Vec<Cursor> = Vec::new();
                             for (i, &ci) in char_indices.iter().enumerate() {
-                                let adjusted = ci + (i + 1) * insert_len;
+                                let adjusted = ci - 1 - i; // each prior deletion shifts by 1
                                 let line = self.buffer().content.char_to_line(adjusted);
                                 let line_start = self.buffer().line_to_char(line);
                                 let col = adjusted - line_start;
@@ -1751,40 +1575,244 @@ impl Engine {
                             self.view_mut().extra_cursors = new_extras;
                             changed = true;
                         } else {
-                            // Single cursor: full auto-pairs support.
                             let line = self.view().cursor.line;
                             let col = self.view().cursor.col;
                             let char_idx = self.buffer().line_to_char(line) + col;
-                            let closing_pair = auto_pair_closer(ch);
-                            if self.settings.auto_pairs()
-                                && is_closing_pair(ch)
-                                && char_idx < self.buffer().len_chars()
-                                && self.buffer().content.char(char_idx) == ch
+                            if col > 0 {
+                                // Auto-pair backspace: delete both opener and closer
+                                let prev_char = self.buffer().content.char(char_idx - 1);
+                                let next_char_matches = if self.settings.auto_pairs()
+                                    && char_idx < self.buffer().len_chars()
+                                {
+                                    let next = self.buffer().content.char(char_idx);
+                                    auto_pair_closer(prev_char) == Some(next)
+                                } else {
+                                    false
+                                };
+                                if next_char_matches {
+                                    self.delete_with_undo(char_idx - 1, char_idx + 1);
+                                } else {
+                                    self.delete_with_undo(char_idx - 1, char_idx);
+                                }
+                                self.view_mut().cursor.col -= 1;
+                                changed = true;
+                            } else if line > 0 {
+                                let prev_len = self.buffer().line_len_chars(line - 1);
+                                let new_col = if prev_len > 0 { prev_len - 1 } else { 0 };
+                                self.delete_with_undo(char_idx - 1, char_idx);
+                                self.view_mut().cursor.line -= 1;
+                                self.view_mut().cursor.col = new_col;
+                                changed = true;
+                            }
+                            if changed {
+                                self.trigger_completion(false);
+                            }
+                        }
+                    }
+                    "Delete" => {
+                        if self.visual_anchor.is_some() {
+                            self.vscode_delete_selection(&mut changed);
+                        } else {
+                            let line = self.view().cursor.line;
+                            let col = self.view().cursor.col;
+                            let char_idx = self.buffer().line_to_char(line) + col;
+                            if char_idx < self.buffer().len_chars() {
+                                self.delete_with_undo(char_idx, char_idx + 1);
+                                changed = true;
+                            }
+                        }
+                    }
+                    "Return" => {
+                        if self.visual_anchor.is_some() {
+                            self.vscode_delete_selection(&mut changed);
+                        }
+                        let line = self.view().cursor.line;
+                        let col = self.view().cursor.col;
+                        let char_idx = self.buffer().line_to_char(line) + col;
+                        let indent = self.smart_indent_for_newline(line);
+                        let indent_len = indent.len();
+                        let text = format!("\n{}", indent);
+                        self.insert_with_undo(char_idx, &text);
+                        self.view_mut().cursor.line += 1;
+                        self.view_mut().cursor.col = indent_len;
+                        changed = true;
+                    }
+                    "Tab" => {
+                        if self.visual_anchor.is_some() {
+                            self.vscode_delete_selection(&mut changed);
+                        }
+                        let line = self.view().cursor.line;
+                        let col = self.view().cursor.col;
+                        let char_idx = self.buffer().line_to_char(line) + col;
+                        if self.settings.expand_tab {
+                            let n = self.settings.tabstop as usize;
+                            let spaces = " ".repeat(n);
+                            self.insert_with_undo(char_idx, &spaces);
+                            self.view_mut().cursor.col += n;
+                        } else {
+                            self.insert_with_undo(char_idx, "\t");
+                            self.view_mut().cursor.col += 1;
+                        }
+                        changed = true;
+                    }
+                    // Phase 2: Shift+Tab → outdent
+                    "ISO_Left_Tab" => {
+                        self.vscode_outdent(&mut changed);
+                    }
+                    _ => {
+                        if let Some(ch) = unicode {
+                            if self.visual_anchor.is_some() && !self.view().extra_cursors.is_empty()
                             {
+                                // Multi-cursor with selection (Ctrl+D/Ctrl+Shift+L):
+                                // delete selected word at every cursor, then insert typed char.
+                                // Uses char indices sorted descending so edits don't shift
+                                // positions of earlier occurrences (critical for same-line matches).
+                                let anchor = self.visual_anchor.unwrap();
+                                let cursor = self.view().cursor;
+                                let (sel_start, sel_end) =
+                                    if (anchor.line, anchor.col) <= (cursor.line, cursor.col) {
+                                        (anchor, cursor)
+                                    } else {
+                                        (cursor, anchor)
+                                    };
+                                let sel_start_ci =
+                                    self.buffer().line_to_char(sel_start.line) + sel_start.col;
+                                let sel_end_ci =
+                                    self.buffer().line_to_char(sel_end.line) + sel_end.col + 1;
+                                let sel_len = sel_end_ci - sel_start_ci;
+
+                                // Collect char indices for start of each selection
+                                let extras = self.view().extra_cursors.clone();
+                                let mut char_indices: Vec<usize> = Vec::new();
+                                char_indices.push(sel_start_ci);
+                                for ec in &extras {
+                                    let ec_start_col = ec.col + 1 - sel_len;
+                                    let ci = self.buffer().line_to_char(ec.line) + ec_start_col;
+                                    char_indices.push(ci);
+                                }
+                                // Sort descending — process rightmost/bottommost first
+                                char_indices.sort_unstable_by(|a, b| b.cmp(a));
+
+                                let mut buf = [0u8; 4];
+                                let s = ch.encode_utf8(&mut buf);
+                                let insert_len = s.len();
+                                for &ci in &char_indices {
+                                    self.delete_with_undo(ci, ci + sel_len);
+                                    self.insert_with_undo(ci, s);
+                                }
+
+                                // Recompute cursor positions after all edits.
+                                // Each replacement changes length by (insert_len - sel_len).
+                                // Sort ascending to compute cumulative offset.
+                                char_indices.sort_unstable();
+                                let delta = insert_len as isize - sel_len as isize;
+                                let mut new_cursors: Vec<Cursor> = Vec::new();
+                                for (i, &ci) in char_indices.iter().enumerate() {
+                                    // After i replacements before this one, offset is i * delta
+                                    let adjusted_ci =
+                                        (ci as isize + i as isize * delta) as usize + insert_len;
+                                    let line = self.buffer().content.char_to_line(adjusted_ci);
+                                    let line_start = self.buffer().line_to_char(line);
+                                    let col = adjusted_ci - line_start;
+                                    new_cursors.push(Cursor { line, col });
+                                }
+                                // First cursor is the primary
+                                self.view_mut().cursor = new_cursors[0];
+                                self.view_mut().extra_cursors = new_cursors[1..].to_vec();
+                                self.visual_anchor = None;
+                                self.mode = Mode::Insert;
+                                changed = true;
+                            } else if self.visual_anchor.is_some() {
+                                // Single-cursor selection: delete then fall through to insert
+                                self.vscode_delete_selection(&mut changed);
+                                // Fall through to single-cursor insert below
+                                let line = self.view().cursor.line;
+                                let col = self.view().cursor.col;
+                                let char_idx = self.buffer().line_to_char(line) + col;
+                                let mut buf = [0u8; 4];
+                                let s = ch.encode_utf8(&mut buf);
+                                self.insert_with_undo(char_idx, s);
                                 self.view_mut().cursor.col += 1;
                                 changed = true;
-                            } else if self.settings.auto_pairs() && closing_pair.is_some() {
-                                let closer = closing_pair.unwrap();
-                                let should_pair = if is_quote_char(ch) {
-                                    if char_idx == 0 {
-                                        true
+                            } else if !self.view().extra_cursors.is_empty() {
+                                // Multi-cursor without selection: insert at all positions.
+                                // Use char indices to handle same-line shifts correctly.
+                                let primary = *self.cursor();
+                                let extras = self.view().extra_cursors.clone();
+                                let mut char_indices: Vec<usize> = Vec::new();
+                                char_indices
+                                    .push(self.buffer().line_to_char(primary.line) + primary.col);
+                                for ec in &extras {
+                                    char_indices.push(self.buffer().line_to_char(ec.line) + ec.col);
+                                }
+                                char_indices.sort_unstable_by(|a, b| b.cmp(a));
+                                let mut buf = [0u8; 4];
+                                let s = ch.encode_utf8(&mut buf);
+                                let insert_len = s.len();
+                                for &ci in &char_indices {
+                                    self.insert_with_undo(ci, s);
+                                }
+                                // Recompute positions accounting for cumulative shifts
+                                char_indices.sort_unstable();
+                                let primary_ci =
+                                    self.buffer().line_to_char(primary.line) + primary.col;
+                                let mut new_extras: Vec<Cursor> = Vec::new();
+                                for (i, &ci) in char_indices.iter().enumerate() {
+                                    let adjusted = ci + (i + 1) * insert_len;
+                                    let line = self.buffer().content.char_to_line(adjusted);
+                                    let line_start = self.buffer().line_to_char(line);
+                                    let col = adjusted - line_start;
+                                    let cur = Cursor { line, col };
+                                    if ci == primary_ci {
+                                        self.view_mut().cursor = cur;
                                     } else {
-                                        let prev = self.buffer().content.char(char_idx - 1);
-                                        prev.is_whitespace()
-                                            || matches!(prev, '(' | '[' | '{' | ',' | ';' | ':')
+                                        new_extras.push(cur);
                                     }
-                                } else {
-                                    true
-                                };
-                                if should_pair {
-                                    let mut buf = [0u8; 4];
-                                    let open_s = ch.encode_utf8(&mut buf).to_string();
-                                    let mut buf2 = [0u8; 4];
-                                    let close_s = closer.encode_utf8(&mut buf2).to_string();
-                                    let pair = format!("{}{}", open_s, close_s);
-                                    self.insert_with_undo(char_idx, &pair);
+                                }
+                                self.view_mut().extra_cursors = new_extras;
+                                changed = true;
+                            } else {
+                                // Single cursor: full auto-pairs support.
+                                let line = self.view().cursor.line;
+                                let col = self.view().cursor.col;
+                                let char_idx = self.buffer().line_to_char(line) + col;
+                                let closing_pair = auto_pair_closer(ch);
+                                if self.settings.auto_pairs()
+                                    && is_closing_pair(ch)
+                                    && char_idx < self.buffer().len_chars()
+                                    && self.buffer().content.char(char_idx) == ch
+                                {
                                     self.view_mut().cursor.col += 1;
                                     changed = true;
+                                } else if self.settings.auto_pairs() && closing_pair.is_some() {
+                                    let closer = closing_pair.unwrap();
+                                    let should_pair = if is_quote_char(ch) {
+                                        if char_idx == 0 {
+                                            true
+                                        } else {
+                                            let prev = self.buffer().content.char(char_idx - 1);
+                                            prev.is_whitespace()
+                                                || matches!(prev, '(' | '[' | '{' | ',' | ';' | ':')
+                                        }
+                                    } else {
+                                        true
+                                    };
+                                    if should_pair {
+                                        let mut buf = [0u8; 4];
+                                        let open_s = ch.encode_utf8(&mut buf).to_string();
+                                        let mut buf2 = [0u8; 4];
+                                        let close_s = closer.encode_utf8(&mut buf2).to_string();
+                                        let pair = format!("{}{}", open_s, close_s);
+                                        self.insert_with_undo(char_idx, &pair);
+                                        self.view_mut().cursor.col += 1;
+                                        changed = true;
+                                    } else {
+                                        let mut buf = [0u8; 4];
+                                        let s = ch.encode_utf8(&mut buf);
+                                        self.insert_with_undo(char_idx, s);
+                                        self.view_mut().cursor.col += 1;
+                                        changed = true;
+                                    }
                                 } else {
                                     let mut buf = [0u8; 4];
                                     let s = ch.encode_utf8(&mut buf);
@@ -1792,19 +1820,13 @@ impl Engine {
                                     self.view_mut().cursor.col += 1;
                                     changed = true;
                                 }
-                            } else {
-                                let mut buf = [0u8; 4];
-                                let s = ch.encode_utf8(&mut buf);
-                                self.insert_with_undo(char_idx, s);
-                                self.view_mut().cursor.col += 1;
-                                changed = true;
                             }
+                            self.trigger_completion(false);
                         }
-                        self.trigger_completion(false);
                     }
                 }
             }
-        }
+        } // !live_handled
 
         if changed {
             // For plain character insertions keep the undo group open so the

@@ -4980,6 +4980,15 @@ pub struct Engine {
     /// detect external cursor moves (mouse click, etc.) that should break the
     /// undo group even though the next key is a character.
     pub vscode_undo_cursor: (usize, usize),
+    /// `settings.vscode_engine = "quadraui"` state: the
+    /// `quadraui_edit::EditEngine` that actually drives keystrokes live (see
+    /// `crate::core::vscode_bridge::Engine::vscode_live_key`), kept across
+    /// keys so its own goal-column/multi-cursor-history state survives
+    /// between calls — unlike `vscode_shadow` this is never `None` once
+    /// constructed, since running a key through it does not depend on the
+    /// setting (`handle_vscode_key` checks the setting itself before
+    /// calling in).
+    pub(crate) vscode_live: quadraui_edit::EditEngine,
 
     // --- Extension panels ---
     /// Registered extension panels (name → registration).
@@ -5628,6 +5637,7 @@ impl Engine {
             clipboard_write: None,
             vim_shadow: None,
             vscode_shadow: None,
+            vscode_live: quadraui_edit::EditEngine::new(),
             clipboard_read_image: None,
             mouse_drag_active: false,
             mouse_drag_origin_window: None,
