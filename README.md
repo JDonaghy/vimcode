@@ -1245,7 +1245,7 @@ All ex commands support Vim-style abbreviations (e.g., `:j` for `:join`, `:y` fo
 | `:LocalHistory [path]` | Browse stored versions of the current file (or `path`, even if deleted) and restore one as an undoable, unsaved change (see **Local History**) |
 | `:split` / `:vsplit` | Horizontal / vertical split |
 | `:tabnew` / `:tabclose` | New tab / close tab |
-| `:tabs` / `:TabSwitcher` | Open MRU tab switcher popup, highlighting the second-most-recent tab; `Tab`/`Shift-Tab` cycle-and-switch immediately like `Ctrl+Tab`, `Enter` switches to the highlighted row and commits it, `Escape` cancels back to the tab it was opened from |
+| `:tabs` / `:TabSwitcher` | Open MRU tab switcher popup, highlighting the second-most-recent tab; the first `Tab`/`Shift-Tab`/`Ctrl+Tab` switches to the highlighted row and later presses cycle-and-switch from there, `Enter` switches to the highlighted row and commits it, `Escape` cancels back to the tab it was opened from |
 | `:TabSwitcherNext` / `:TabSwitcherPrev` | Cycle the MRU tab switcher forward / backward (same as `Ctrl+Tab` / `Ctrl+Shift+Tab`) |
 | `:bn` / `:bp` / `:b#` | Buffer next / prev / alternate |
 | `:ls` / `:bd` | List buffers / delete buffer |
