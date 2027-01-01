@@ -389,6 +389,7 @@ The tab context menu offers both: "Split Right/Down" creates a Vim window split 
 - `:tabnew` — new tab; `:tabclose` — close tab
 - `gt` / `gT` or `g` + `t` / `T` — next/previous tab; `g<Tab>` — toggle last-accessed tab
 - `Ctrl+Tab` / `Ctrl+Shift+Tab` — MRU tab switcher: switches to the next/previous most-recently-used tab immediately on each press (popup shows the list over the now-active tab); the cycle ends, committing the landed tab, on a ~1s idle timeout, `Enter`, any other key (which still acts on the landed tab), or a mouse click; `Escape` cancels and returns to the tab the cycle started from
+- `Alt+t` / `Alt+Shift+t` — continue an already-open MRU switcher cycle, for terminals that can't send `Ctrl+Tab`; forward/backward respectively. Cannot open the switcher cold: Alt+T is also the "Terminal" menu's mnemonic, so while the switcher is closed it opens that menu instead
 - `:TabSwitcherNext` / `:TabSwitcherPrev` — the same cycle from the command palette ("Go: Next/Previous Recently Used Tab")
 
 **Editor Groups / Tab Groups (VSCode-style split panes, recursive)**
@@ -1149,6 +1150,7 @@ Full editor in the terminal via ratatui + crossterm — feature-parity with the 
 | `gt` / `gT` | Next / previous tab |
 | `g<Tab>` | Jump to last-accessed tab (toggle) |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | MRU tab switcher — switches immediately on each press (forward / backward), wraps |
+| `Alt+t` / `Alt+Shift+t` | Continue an already-open MRU switcher cycle (forward / backward); cannot open it cold — Alt+T opens the Terminal menu while the switcher is closed |
 | `Ctrl+Alt+Left` / `Ctrl+Alt+Right` | Navigate back / forward through tab history |
 | `gd` | Go to definition (LSP) |
 | `gr` | Find references (LSP) — multiple results open quickfix |
@@ -1243,7 +1245,7 @@ All ex commands support Vim-style abbreviations (e.g., `:j` for `:join`, `:y` fo
 | `:LocalHistory [path]` | Browse stored versions of the current file (or `path`, even if deleted) and restore one as an undoable, unsaved change (see **Local History**) |
 | `:split` / `:vsplit` | Horizontal / vertical split |
 | `:tabnew` / `:tabclose` | New tab / close tab |
-| `:tabs` / `:TabSwitcher` | Open MRU tab switcher popup (highlight only, does not switch) |
+| `:tabs` / `:TabSwitcher` | Open MRU tab switcher popup, highlighting the second-most-recent tab; `Tab`/`Shift-Tab` cycle-and-switch immediately like `Ctrl+Tab`, `Enter` switches to the highlighted row and commits it, `Escape` cancels back to the tab it was opened from |
 | `:TabSwitcherNext` / `:TabSwitcherPrev` | Cycle the MRU tab switcher forward / backward (same as `Ctrl+Tab` / `Ctrl+Shift+Tab`) |
 | `:bn` / `:bp` / `:b#` | Buffer next / prev / alternate |
 | `:ls` / `:bd` | List buffers / delete buffer |

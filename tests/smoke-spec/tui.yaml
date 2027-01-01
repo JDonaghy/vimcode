@@ -3722,6 +3722,35 @@ steps:
     text: 'Open Tabs'
     ms: 500
 
+  # Alt+t continues the already-open cycle exactly like Ctrl+Tab — the
+  # one case it CAN be used on a real terminal that can't send Ctrl+Tab:
+  # continuing a cycle something else already opened, not opening one
+  # cold (Alt+T is also the "Terminal" menu's own mnemonic, so a *closed*
+  # switcher's Alt+T falls through to that menu instead — see
+  # `render::tab_switcher_claims_alt_chord`'s own doc). Two presses wrap
+  # back to the tab the cycle already landed on — the same
+  # even-press-count-cancels-out property `tab-switcher-2366-ctrl-tab`'s
+  # own wrap step demonstrates for Ctrl+Tab — so every assertion below
+  # this step is unaffected.
+  - type: key
+    id: 'tab-switcher-2366-alt-t-1'
+    key: 'alt+t'
+  - type: expect_within
+    id: 'tab-switcher-2366-alt-t-1-switched'
+    text: 'VC2366_B_MARKER'
+    ms: 3000
+  - type: key
+    id: 'tab-switcher-2366-alt-t-2'
+    key: 'alt+t'
+  - type: expect_within
+    id: 'tab-switcher-2366-alt-t-2-switched'
+    text: 'VC2366_A_MARKER'
+    ms: 3000
+  - type: expect_within
+    id: 'tab-switcher-2366-alt-t-popup'
+    text: 'Open Tabs'
+    ms: 500
+
   # Enter commits the landed tab and closes the popup.
   - type: key
     id: 'tab-switcher-2366-enter'

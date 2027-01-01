@@ -24034,6 +24034,72 @@ mod engine_key_from_ui_gtk_tests {
         );
     }
 
+    fn press_alt_t<A: AppLogic>(h: &mut Harness<A>, shift: bool) {
+        press(
+            h,
+            Key::Char(if shift { 'T' } else { 't' }),
+            Modifiers {
+                alt: true,
+                shift,
+                ..Default::default()
+            },
+        );
+    }
+
+    /// Alt+t continues an already-open MRU cycle exactly like Ctrl+Tab,
+    /// through the full `App::handle_dispatch` stack — not just
+    /// `route_alt_key` in isolation — proving `render::
+    /// tab_switcher_claims_alt_chord` actually pre-empts the menu-bar
+    /// reveal shim and `AppMenu` intercept ahead of it while the switcher
+    /// is open.
+    #[test]
+    fn alt_t_continues_an_open_cycle_like_ctrl_tab_on_gtk() {
+        let mut h = harness(engine_with_two_distinct_file_tabs_gtk(), 1400, 900);
+        h.driver.render();
+
+        press_ctrl_tab(&mut h); // open the cycle, land on a
+        h.driver.render();
+        assert!(h.driver.screen_contains("AAA2366"));
+
+        press_alt_t(&mut h, false); // continue forward, wraps back to b
+        h.driver.render();
+        assert!(
+            h.driver.screen_contains("BBB2366") && h.driver.screen_contains("Open Tabs"),
+            "Alt+t must continue the already-open cycle exactly like \
+             Ctrl+Tab, not be swallowed by the Terminal menu's own Alt+T \
+             mnemonic; screen:\n{:?}",
+            h.driver.painted_texts()
+        );
+
+        press_alt_t(&mut h, true); // Alt+Shift+t cycles backward
+        h.driver.render();
+        assert!(
+            h.driver.screen_contains("AAA2366"),
+            "Alt+Shift+t must cycle backward; screen:\n{:?}",
+            h.driver.painted_texts()
+        );
+    }
+
+    /// With the switcher closed, Alt+T must still reveal and open the
+    /// "Terminal" menu — the one case `tab_switcher_claims_alt_chord`
+    /// must NOT pre-empt, since there is no cycle yet to continue.
+    #[test]
+    fn alt_t_opens_the_terminal_menu_while_the_switcher_is_closed_on_gtk() {
+        let mut h = harness(engine_with_two_distinct_file_tabs_gtk(), 1400, 900);
+        h.driver.render();
+        assert!(!h.driver.screen_contains("Open Tabs"));
+
+        press_alt_t(&mut h, false);
+        h.driver.render();
+
+        assert!(
+            h.driver.screen_contains("New Terminal") && !h.driver.screen_contains("Open Tabs"),
+            "Alt+T with the switcher closed must open the Terminal menu, \
+             not the tab switcher; screen:\n{:?}",
+            h.driver.painted_texts()
+        );
+    }
+
     /// `NamedKey::PageDown`/`PageUp` decode to the shared decoder's
     /// `"Page_Down"`/`"Page_Up"` spelling (TUI's spelling).
     /// `Engine::sc_sidebar_navigate`'s nav-key table (`source_control.rs`)

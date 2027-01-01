@@ -2586,15 +2586,21 @@ impl Engine {
         }
     }
 
-    /// Open the tab switcher popup, pre-selecting the second MRU entry.
+    /// Open the tab switcher popup, pre-selecting the second MRU entry,
+    /// without switching the active tab yet — the `:TabSwitcher`/`:tabs`
+    /// Ex commands' entry point, which highlights a row rather than
+    /// landing on it immediately the way Ctrl+Tab does.
     ///
-    /// This does not switch the active tab or arm the cycle-end
-    /// bookkeeping (`tab_switcher_origin`/`tab_switcher_deadline`) — it is
-    /// a side-effect-free popup opener for the `:TabSwitcher`/`:tabs` Ex
-    /// commands and for tests that only want the popup on screen. The
-    /// "press immediately switches, and keeps cycling on every further
-    /// press" behaviour real key bindings use lives in
-    /// `tab_switcher_cycle`.
+    /// Still arms the same cycle-end bookkeeping `tab_switcher_cycle`'s
+    /// cold start does (`tab_switcher_origin`, `tab_switcher_deadline`),
+    /// so the popup this opens behaves identically to one opened by
+    /// Ctrl+Tab for every key that can follow it: `Tab`/`Shift-Tab`
+    /// cycle-and-switch through `tab_switcher_cycle`'s already-open
+    /// branch, `Escape` restores `tab_switcher_origin` via
+    /// `tab_switcher_cancel`, the idle timeout ends it via
+    /// `tick_tab_switcher_timeout`, and `Enter` switches to the
+    /// highlighted row and commits it via `tab_switcher_goto_selected` +
+    /// `tab_switcher_end_cycle` (`keys.rs`'s `"Return"` arm).
     pub fn open_tab_switcher(&mut self) {
         // Opening a modal dismisses passive overlays (LSP hover) so
         // they don't render behind it.
@@ -2603,16 +2609,22 @@ impl Engine {
         if self.tab_mru.len() <= 1 {
             return; // Nothing to switch to
         }
+        self.tab_switcher_origin = Some((self.active_group, self.active_tab().id));
         self.tab_switcher_open = true;
         self.tab_switcher_selected = 1; // Start on the second item (previous tab)
+        self.tab_switcher_deadline = Some(std::time::Instant::now() + Self::TAB_SWITCHER_TIMEOUT);
     }
 
     /// Open the tab switcher if not already open, then cycle the selection
     /// and immediately switch the editor to land on it.
     ///
     /// The single implementation behind every entry point that cycles the
-    /// MRU list: Ctrl+Tab/Ctrl+Shift+Tab and the "Go: Previous/Next
-    /// Recently Used Tab" palette commands/Ex commands.
+    /// MRU list: Ctrl+Tab/Ctrl+Shift+Tab, Alt+t/Alt+Shift+t while the
+    /// switcher is already open (`render::route_alt_key`'s own
+    /// `AltBase::Char('t')` arm — Alt+T is also the "Terminal" menu
+    /// mnemonic, so it can only continue a cycle something else started,
+    /// never open one cold), and the "Go: Previous/Next Recently Used
+    /// Tab" palette commands/Ex commands.
     ///
     /// Landing is provisional while the popup stays open: it switches
     /// `active_group`/the group's `active_tab` so the editor underneath the
@@ -2624,8 +2636,8 @@ impl Engine {
     /// via `tab_switcher_end_cycle`. `Escape` instead discards the cycle
     /// via `tab_switcher_cancel`, snapping back to `tab_switcher_origin`.
     ///
-    /// `forward`: true = next (Ctrl+Tab), false = previous
-    /// (Ctrl+Shift+Tab).
+    /// `forward`: true = next (Ctrl+Tab, Alt+t), false = previous
+    /// (Ctrl+Shift+Tab, Alt+Shift+t).
     pub fn tab_switcher_cycle(&mut self, forward: bool) {
         if !self.tab_switcher_open {
             self.dismiss_editor_hover();
@@ -2660,7 +2672,11 @@ impl Engine {
     /// `tab_nav_history` — the tabs a cycle passes over must never be
     /// recorded as used. A selected entry whose tab was closed by other
     /// means mid-cycle is a silent no-op rather than a panic.
-    fn tab_switcher_goto_selected(&mut self) {
+    ///
+    /// `pub`, not private: `keys.rs`'s `"Return"`/catch-all arms and
+    /// `app::mouse_tabs`'s click-anywhere-ends-the-cycle arm call this
+    /// directly before ending the cycle — see their own docs for why.
+    pub fn tab_switcher_goto_selected(&mut self) {
         let idx = self.tab_switcher_selected;
         let Some(&(group_id, tab_id)) = self.tab_mru.get(idx) else {
             return;
@@ -2672,6 +2688,15 @@ impl Engine {
         else {
             return;
         };
+        if group_id != self.active_group || tab_idx != self.active_group().active_tab {
+            // Switching tabs moves the active buffer out from under any
+            // open Insert session — end it first, the same cleanup `Esc`
+            // performs, mirroring `goto_tab`'s own call. Without this,
+            // Ctrl+Tab mid-Insert switched buffers on every press while
+            // leaving the engine in `Mode::Insert`, now pointed at a
+            // buffer the session never started typing into.
+            self.escape_to_normal();
+        }
         self.active_group = group_id;
         self.active_group_mut().active_tab = tab_idx;
         self.line_annotations.clear();
