@@ -388,8 +388,9 @@ The tab context menu offers both: "Split Right/Down" creates a Vim window split 
 **Tabs**
 - `:tabnew` — new tab; `:tabclose` — close tab
 - `gt` / `gT` or `g` + `t` / `T` — next/previous tab; `g<Tab>` — toggle last-accessed tab
-- `Ctrl+Tab` / `Ctrl+Shift+Tab` — MRU tab switcher popup (cycles most-recently-used tabs; Enter confirms, Escape cancels); release modifier to auto-confirm (GTK)
-- `Alt+t` — MRU tab switcher (works in both TUI and GTK; hold Alt and press `t` to cycle; release Alt or wait 500ms to confirm in TUI)
+- `Ctrl+Tab` / `Ctrl+Shift+Tab` — MRU tab switcher: switches to the next/previous most-recently-used tab immediately on each press (popup shows the list over the now-active tab); the cycle ends, committing the landed tab, on a ~1s idle timeout, `Enter`, any other key (which still acts on the landed tab), or a mouse click; `Escape` cancels and returns to the tab the cycle started from
+- `Alt+t` / `Alt+Shift+t` — same MRU switcher, for terminals that can't send `Ctrl+Tab`; forward/backward respectively
+- `:TabSwitcherNext` / `:TabSwitcherPrev` — the same cycle from the command palette ("Go: Next/Previous Recently Used Tab")
 
 **Editor Groups / Tab Groups (VSCode-style split panes, recursive)**
 - `Ctrl+\` — split editor right (any group can be split again for nested layouts)
@@ -1148,8 +1149,8 @@ Full editor in the terminal via ratatui + crossterm — feature-parity with the 
 | `q/` / `q?` | Open search history window (Enter searches, `q` closes) |
 | `gt` / `gT` | Next / previous tab |
 | `g<Tab>` | Jump to last-accessed tab (toggle) |
-| `Ctrl+Tab` / `Ctrl+Shift+Tab` | MRU tab switcher (forward / backward) |
-| `Alt+t` | MRU tab switcher (TUI + GTK compatible) |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | MRU tab switcher — switches immediately on each press (forward / backward), wraps |
+| `Alt+t` / `Alt+Shift+t` | Same MRU switcher, for terminals without `Ctrl+Tab` (forward / backward) |
 | `Ctrl+Alt+Left` / `Ctrl+Alt+Right` | Navigate back / forward through tab history |
 | `gd` | Go to definition (LSP) |
 | `gr` | Find references (LSP) — multiple results open quickfix |
@@ -1244,7 +1245,8 @@ All ex commands support Vim-style abbreviations (e.g., `:j` for `:join`, `:y` fo
 | `:LocalHistory [path]` | Browse stored versions of the current file (or `path`, even if deleted) and restore one as an undoable, unsaved change (see **Local History**) |
 | `:split` / `:vsplit` | Horizontal / vertical split |
 | `:tabnew` / `:tabclose` | New tab / close tab |
-| `:tabs` / `:TabSwitcher` | Open MRU tab switcher popup |
+| `:tabs` / `:TabSwitcher` | Open MRU tab switcher popup (highlight only, does not switch) |
+| `:TabSwitcherNext` / `:TabSwitcherPrev` | Cycle the MRU tab switcher forward / backward (same as `Ctrl+Tab` / `Ctrl+Shift+Tab`) |
 | `:bn` / `:bp` / `:b#` | Buffer next / prev / alternate |
 | `:ls` / `:bd` | List buffers / delete buffer |
 | `:s/pat/rep/[gi]` | Substitute on line |

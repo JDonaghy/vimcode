@@ -141,6 +141,12 @@ fn min_raw_extent(direction: SplitDirection) -> f64 {
 }
 
 impl Engine {
+    /// How long the tab switcher stays open with no cycling keystroke
+    /// before an idle tick (`Engine::tick_tab_switcher_timeout`) ends the
+    /// cycle and closes it — named so every call site and test reads the
+    /// same duration instead of a bare literal.
+    pub const TAB_SWITCHER_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1000);
+
     // =======================================================================
     // Window operations
     // =======================================================================
@@ -2556,30 +2562,21 @@ impl Engine {
         }
     }
 
-    /// Open the tab switcher popup, pre-selecting the second MRU entry.
-    /// Ends the tab-switcher cycle once its idle deadline passes (unimplemented stub).
-    pub fn tick_tab_switcher_timeout(&mut self) -> bool {
-        false
-    }
-
-    pub fn open_tab_switcher(&mut self) {
-        // Opening a modal dismisses passive overlays (LSP hover) so
-        // they don't render behind it.
-        self.dismiss_editor_hover();
-
-        // Build a clean MRU list: only include entries that still exist
+    /// Build a clean MRU list: only include entries for tabs that still
+    /// exist, force the current tab to the front, and append any tab not
+    /// yet tracked (e.g. from before MRU tracking started). Shared by
+    /// `open_tab_switcher` and `tab_switcher_cycle`'s cold-start.
+    fn rebuild_tab_mru_with_current_first(&mut self) {
         self.tab_mru.retain(|&(g, tid)| {
             self.editor_groups
                 .get(&g)
                 .is_some_and(|grp| grp.tabs.iter().any(|t| t.id == tid))
         });
-        // Ensure the current tab is at index 0
         let current = (self.active_group, self.active_tab().id);
         if self.tab_mru.first() != Some(&current) {
             self.tab_mru.retain(|e| *e != current);
             self.tab_mru.insert(0, current);
         }
-        // Also add any tabs not yet in MRU (e.g. from before MRU tracking started)
         for (&gid, group) in &self.editor_groups {
             for tab in &group.tabs {
                 if !self.tab_mru.contains(&(gid, tab.id)) {
@@ -2587,7 +2584,22 @@ impl Engine {
                 }
             }
         }
+    }
 
+    /// Open the tab switcher popup, pre-selecting the second MRU entry.
+    ///
+    /// This does not switch the active tab or arm the cycle-end
+    /// bookkeeping (`tab_switcher_origin`/`tab_switcher_deadline`) — it is
+    /// a side-effect-free popup opener for the `:TabSwitcher`/`:tabs` Ex
+    /// commands and for tests that only want the popup on screen. The
+    /// "press immediately switches, and keeps cycling on every further
+    /// press" behaviour real key bindings use lives in
+    /// `tab_switcher_cycle`.
+    pub fn open_tab_switcher(&mut self) {
+        // Opening a modal dismisses passive overlays (LSP hover) so
+        // they don't render behind it.
+        self.dismiss_editor_hover();
+        self.rebuild_tab_mru_with_current_first();
         if self.tab_mru.len() <= 1 {
             return; // Nothing to switch to
         }
@@ -2595,51 +2607,115 @@ impl Engine {
         self.tab_switcher_selected = 1; // Start on the second item (previous tab)
     }
 
-    /// Open the tab switcher if not already open, then cycle the selection.
-    /// `forward`: true = next (Alt+t, Ctrl+Tab), false = previous (Shift+Tab).
-    #[allow(dead_code)]
+    /// Open the tab switcher if not already open, then cycle the selection
+    /// and immediately switch the editor to land on it.
+    ///
+    /// The single implementation behind every entry point that cycles the
+    /// MRU list: Ctrl+Tab/Ctrl+Shift+Tab, Alt+t, and the "Go: Previous/Next
+    /// Recently Used Tab" palette commands/Ex commands.
+    ///
+    /// Landing is provisional while the popup stays open: it switches
+    /// `active_group`/the group's `active_tab` so the editor underneath the
+    /// popup always reflects the highlighted row, but it does not touch
+    /// `tab_mru` or `tab_nav_history` — a tab only passed over while
+    /// cycling must never be marked used. The cycle's *end* (`Enter`, any
+    /// other key, a mouse click, or the idle timeout —
+    /// `tick_tab_switcher_timeout`) commits the landed tab exactly once,
+    /// via `tab_switcher_end_cycle`. `Escape` instead discards the cycle
+    /// via `tab_switcher_cancel`, snapping back to `tab_switcher_origin`.
+    ///
+    /// `forward`: true = next (Ctrl+Tab, Alt+t), false = previous
+    /// (Ctrl+Shift+Tab).
     pub fn tab_switcher_cycle(&mut self, forward: bool) {
         if !self.tab_switcher_open {
-            self.open_tab_switcher();
-            if !forward && self.tab_switcher_open {
-                let len = self.tab_mru.len();
-                if len > 0 {
-                    self.tab_switcher_selected = len - 1;
-                }
+            self.dismiss_editor_hover();
+            self.rebuild_tab_mru_with_current_first();
+            if self.tab_mru.len() <= 1 {
+                return; // Nothing to switch to
             }
-            return;
-        }
-        let len = self.tab_mru.len();
-        if len == 0 {
-            return;
-        }
-        if forward {
-            self.tab_switcher_selected = (self.tab_switcher_selected + 1) % len;
+            self.tab_switcher_origin = Some((self.active_group, self.active_tab().id));
+            self.tab_switcher_open = true;
+            self.tab_switcher_selected = if forward { 1 } else { self.tab_mru.len() - 1 };
         } else {
-            self.tab_switcher_selected = if self.tab_switcher_selected == 0 {
-                len - 1
+            let len = self.tab_mru.len();
+            if len == 0 {
+                return;
+            }
+            if forward {
+                self.tab_switcher_selected = (self.tab_switcher_selected + 1) % len;
             } else {
-                self.tab_switcher_selected - 1
-            };
+                self.tab_switcher_selected = if self.tab_switcher_selected == 0 {
+                    len - 1
+                } else {
+                    self.tab_switcher_selected - 1
+                };
+            }
         }
+        self.tab_switcher_goto_selected();
+        self.tab_switcher_deadline = Some(std::time::Instant::now() + Self::TAB_SWITCHER_TIMEOUT);
     }
 
-    /// Confirm the tab switcher selection and close the popup.
-    pub fn tab_switcher_confirm(&mut self) {
+    /// Switch `active_group`/the group's `active_tab` to the current
+    /// `tab_switcher_selected` entry, without touching `tab_mru` or
+    /// `tab_nav_history` — the tabs a cycle passes over must never be
+    /// recorded as used. A selected entry whose tab was closed by other
+    /// means mid-cycle is a silent no-op rather than a panic.
+    fn tab_switcher_goto_selected(&mut self) {
+        let idx = self.tab_switcher_selected;
+        let Some(&(group_id, tab_id)) = self.tab_mru.get(idx) else {
+            return;
+        };
+        let Some(tab_idx) = self
+            .editor_groups
+            .get(&group_id)
+            .and_then(|g| g.tabs.iter().position(|t| t.id == tab_id))
+        else {
+            return;
+        };
+        self.active_group = group_id;
+        self.active_group_mut().active_tab = tab_idx;
+        self.line_annotations.clear();
+        self.blame_annotations_active = false;
+        self.lsp_ensure_active_buffer();
+        self.ensure_active_tab_visible();
+    }
+
+    /// End the tab switcher cycle, committing the tab it landed on: touches
+    /// `tab_mru` and pushes navigation history exactly once, then closes
+    /// the popup. Called by `Enter`, any other key, a mouse click, and the
+    /// idle timeout (`tick_tab_switcher_timeout`) — every way the cycle can
+    /// end other than `Escape`, which calls `tab_switcher_cancel` instead.
+    /// A no-op if the switcher isn't open.
+    pub fn tab_switcher_end_cycle(&mut self) {
         if !self.tab_switcher_open {
             return;
         }
-        let idx = self.tab_switcher_selected;
-        if let Some(&(group_id, tab_id)) = self.tab_mru.get(idx) {
-            let tab_idx = self
+        self.tab_switcher_open = false;
+        self.tab_switcher_deadline = None;
+        self.tab_switcher_origin = None;
+        self.tab_mru_touch();
+        self.tab_nav_push();
+        self.explorer_reveal_active_file();
+    }
+
+    /// Cancel the tab switcher cycle (`Escape`), restoring the tab, group
+    /// and cursor position the cycle started from. The MRU order and
+    /// navigation history are left exactly as they were before the cycle
+    /// opened. A no-op if the switcher isn't open; if the origin tab was
+    /// itself closed mid-cycle, this just closes the popup and leaves the
+    /// editor on wherever the cycle last landed, rather than panicking.
+    pub fn tab_switcher_cancel(&mut self) {
+        if !self.tab_switcher_open {
+            return;
+        }
+        if let Some((group_id, tab_id)) = self.tab_switcher_origin.take() {
+            if let Some(tab_idx) = self
                 .editor_groups
                 .get(&group_id)
-                .and_then(|g| g.tabs.iter().position(|t| t.id == tab_id));
-            if let Some(tab_idx) = tab_idx {
+                .and_then(|g| g.tabs.iter().position(|t| t.id == tab_id))
+            {
                 self.active_group = group_id;
                 self.active_group_mut().active_tab = tab_idx;
-                self.tab_mru_touch();
-                self.tab_nav_push();
                 self.line_annotations.clear();
                 self.blame_annotations_active = false;
                 self.lsp_ensure_active_buffer();
@@ -2647,6 +2723,22 @@ impl Engine {
             }
         }
         self.tab_switcher_open = false;
+        self.tab_switcher_deadline = None;
+    }
+
+    /// Idle-tick companion to [`Self::tab_switcher_cycle`]: if about
+    /// [`Self::TAB_SWITCHER_TIMEOUT`] passes with no further cycling
+    /// keystroke, end the cycle the same way any other key would. Returns
+    /// `true` if a redraw is needed.
+    pub fn tick_tab_switcher_timeout(&mut self) -> bool {
+        let Some(deadline) = self.tab_switcher_deadline else {
+            return false;
+        };
+        if std::time::Instant::now() < deadline {
+            return false;
+        }
+        self.tab_switcher_end_cycle();
+        true
     }
 
     /// Set `active_group` to the group that owns the given window.

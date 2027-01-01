@@ -3586,3 +3586,207 @@ steps:
     id: 'diff-rows-after-ctrl-d-shows-ins30-2267'
     text: 'ins30'
     ms: 3000
+
+  # ── Ctrl+Tab / Alt+t immediate-switch tab cycle ──────────────────────────
+  # The popup switches the active tab right away on every press (not on
+  # Enter), freezes MRU ordering until the cycle ends, and Escape cancels
+  # back to the tab the cycle started from. `key: 'ctrl+tab'` has no
+  # encoding in `tui-pty`'s shared key grammar — a real terminal that
+  # hasn't negotiated the Kitty keyboard protocol has no byte sequence for
+  # Ctrl+Tab at all, which is exactly why Alt+t exists as the
+  # terminal-portable alternative. This step sends the Kitty protocol's
+  # own `CSI 9 ; 5 u` form directly (codepoint 9 is Tab, modifier 5 is
+  # Ctrl) — verified against a real `vcd` under a real pty that this
+  # reaches the same `tab_switcher_cycle` path a Kitty-protocol terminal's
+  # real Ctrl+Tab keystroke would. Alt+t uses the ordinary `key:` step —
+  # `ESC` + `t`, the universal "meta sends ESC" convention every terminal
+  # supports.
+  #
+  # Fixture files are written via `:e` + Insert mode + `:w` rather than
+  # the embedded terminal's `printf` (the pattern the `diff-rows-*-2267`
+  # steps above use): a real `:tabnew` issued in the moment right after
+  # the embedded terminal closes (`ctrl+t`) is intermittently eaten as a
+  # same-tab buffer replace instead of opening a new tab — a focus
+  # hand-back timing gap in the terminal panel itself, unrelated to the
+  # tab switcher this section tests. Writing fixtures through the editor
+  # only (no terminal open/close in between) sidesteps that gap entirely.
+  - type: key
+    id: 'tab-switcher-2366-open-a-colon'
+    key: ':'
+  - type: type_text
+    id: 'tab-switcher-2366-open-a'
+    text: "e /tmp/vc2366_a.txt"
+  - type: key
+    id: 'tab-switcher-2366-open-a-enter'
+    key: 'enter'
+  - type: wait_idle
+    id: 'tab-switcher-2366-open-a-settle'
+    ms: 300
+    timeout_ms: 4000
+  - type: key
+    id: 'tab-switcher-2366-insert-a'
+    key: 'i'
+  - type: type_text
+    id: 'tab-switcher-2366-type-a'
+    text: "VC2366_A_MARKER"
+  - type: key
+    id: 'tab-switcher-2366-esc-a'
+    key: 'esc'
+  - type: key
+    id: 'tab-switcher-2366-write-a-colon'
+    key: ':'
+  - type: type_text
+    id: 'tab-switcher-2366-write-a'
+    text: "w"
+  - type: key
+    id: 'tab-switcher-2366-write-a-enter'
+    key: 'enter'
+  - type: expect_within
+    id: 'tab-switcher-2366-a-written'
+    text: 'VC2366_A_MARKER'
+    ms: 5000
+  - type: key
+    id: 'tab-switcher-2366-open-b-colon'
+    key: ':'
+  - type: type_text
+    id: 'tab-switcher-2366-open-b'
+    text: "tabnew /tmp/vc2366_b.txt"
+  - type: key
+    id: 'tab-switcher-2366-open-b-enter'
+    key: 'enter'
+  - type: wait_idle
+    id: 'tab-switcher-2366-open-b-settle'
+    ms: 300
+    timeout_ms: 4000
+  - type: key
+    id: 'tab-switcher-2366-insert-b'
+    key: 'i'
+  - type: type_text
+    id: 'tab-switcher-2366-type-b'
+    text: "VC2366_B_MARKER"
+  - type: key
+    id: 'tab-switcher-2366-esc-b'
+    key: 'esc'
+  - type: key
+    id: 'tab-switcher-2366-write-b-colon'
+    key: ':'
+  - type: type_text
+    id: 'tab-switcher-2366-write-b'
+    text: "w"
+  - type: key
+    id: 'tab-switcher-2366-write-b-enter'
+    key: 'enter'
+  - type: expect_within
+    id: 'tab-switcher-2366-b-written'
+    text: 'VC2366_B_MARKER'
+    ms: 5000
+  - type: wait_idle
+    id: 'tab-switcher-2366-b-settle'
+    ms: 300
+    timeout_ms: 4000
+
+  # One Ctrl+Tab press switches immediately — no Enter needed — and
+  # paints the popup over the now-active tab.
+  - type: type_text
+    id: 'tab-switcher-2366-ctrl-tab'
+    text: "\x1b[9;5u"
+  - type: expect_within
+    id: 'tab-switcher-2366-ctrl-tab-switched'
+    text: 'VC2366_A_MARKER'
+    ms: 3000
+  - type: expect_within
+    id: 'tab-switcher-2366-ctrl-tab-popup'
+    text: 'Open Tabs'
+    ms: 500
+
+  # Escape cancels the cycle and restores the tab it started from.
+  - type: key
+    id: 'tab-switcher-2366-escape'
+    key: 'esc'
+  - type: expect_within
+    id: 'tab-switcher-2366-escape-restored'
+    text: 'VC2366_B_MARKER'
+    ms: 3000
+  - type: wait_idle
+    id: 'tab-switcher-2366-escape-settle'
+    ms: 300
+    timeout_ms: 4000
+
+  # Alt+t is the terminal-safe alternative to Ctrl+Tab; it cycles the
+  # same switcher and is not swallowed by the "Terminal" menu's own `t`
+  # mnemonic.
+  - type: key
+    id: 'tab-switcher-2366-alt-t'
+    key: 'alt+t'
+  - type: expect_within
+    id: 'tab-switcher-2366-alt-t-switched'
+    text: 'VC2366_A_MARKER'
+    ms: 3000
+  - type: expect_within
+    id: 'tab-switcher-2366-alt-t-popup'
+    text: 'Open Tabs'
+    ms: 500
+
+  # Enter commits the landed tab and closes the popup.
+  - type: key
+    id: 'tab-switcher-2366-enter'
+    key: 'enter'
+  - type: wait_idle
+    id: 'tab-switcher-2366-enter-settle'
+    ms: 300
+    timeout_ms: 4000
+  - type: expect_within
+    id: 'tab-switcher-2366-enter-closed'
+    text: 'VC2366_A_MARKER'
+    ms: 3000
+
+  # With the cycle committed, a single further Ctrl+Tab flips straight
+  # to the other file — two single presses toggle back and forth between
+  # two tabs, each its own one-press cycle.
+  - type: type_text
+    id: 'tab-switcher-2366-ctrl-tab-2'
+    text: "\x1b[9;5u"
+  - type: expect_within
+    id: 'tab-switcher-2366-ctrl-tab-2-switched'
+    text: 'VC2366_B_MARKER'
+    ms: 3000
+  - type: key
+    id: 'tab-switcher-2366-ctrl-tab-2-enter'
+    key: 'enter'
+  - type: wait_idle
+    id: 'tab-switcher-2366-ctrl-tab-2-settle'
+    ms: 300
+    timeout_ms: 4000
+
+  # A key other than Tab/Escape/Enter ends the cycle but must still act
+  # on the landed buffer — `A` both closes the popup and enters insert
+  # mode at end-of-line on the tab just switched to, rather than being
+  # swallowed confirming the switch. `A` rather than `i`: the cursor's
+  # column on the landed tab is wherever it was last left (the end of
+  # the marker text, from typing it originally), not necessarily column
+  # 1, so appending at end-of-line is the one insertion point this step
+  # can assert on without depending on that prior cursor column.
+  - type: type_text
+    id: 'tab-switcher-2366-other-key-ctrl-tab'
+    text: "\x1b[9;5u"
+  - type: expect_within
+    id: 'tab-switcher-2366-other-key-switched'
+    text: 'VC2366_A_MARKER'
+    ms: 3000
+  - type: key
+    id: 'tab-switcher-2366-other-key-a'
+    key: 'A'
+  - type: type_text
+    id: 'tab-switcher-2366-other-key-insert'
+    text: "REACHED"
+  - type: expect_within
+    id: 'tab-switcher-2366-other-key-reached-buffer'
+    text: 'VC2366_A_MARKERREACHED'
+    ms: 3000
+  - type: key
+    id: 'tab-switcher-2366-other-key-esc'
+    key: 'esc'
+  - type: wait_idle
+    id: 'tab-switcher-2366-other-key-settle'
+    ms: 300
+    timeout_ms: 4000
