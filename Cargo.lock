@@ -4505,6 +4505,7 @@ dependencies = [
  "regex",
  "rmpv",
  "ropey",
+ "same-file",
  "semver",
  "serde",
  "serde_json",

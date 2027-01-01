@@ -297,6 +297,13 @@ toml = "0.8"
 # dependency since `extensions.rs` parses/compares with it directly.
 semver = "1.0"
 libc = "0.2"
+# #2369: `Engine::same_filesystem_entry`'s Windows arm compares volume/file-id
+# via `same_file::Handle`, which works on stable Rust — `std::os::windows::fs::
+# MetadataExt::{volume_serial_number,file_index}` are nightly-only
+# (`windows_by_handle`), so they cannot be used on the pinned stable
+# toolchain. Already resolved transitively (via `walkdir`/`ignore`); pinned
+# here as a direct dependency since `buffers.rs` uses it directly.
+same-file = "1.0.6"
 pulldown-cmark = { version = "0.13", default-features = false }
 streaming-iterator = "0.1.9"
 spellbook = "0.4.0"

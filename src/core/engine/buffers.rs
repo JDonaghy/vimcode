@@ -2650,15 +2650,16 @@ impl Engine {
     /// Whether `new_path` is occupied by a filesystem entry distinct from
     /// `old_path`.
     ///
-    /// Compares the *entries* at each path (via `symlink_metadata`, which
-    /// does not follow symlinks) rather than the files they resolve to.
-    /// Canonicalizing both sides would conflate a symlink with the file it
-    /// points at: renaming a symlink onto its own target would then look
-    /// like a case-only rename of "the same file", and `fs::rename` would
-    /// silently replace the target's contents with the symlink. Comparing
-    /// entry identity still lets a case-only rename through on a
-    /// case-insensitive filesystem, because looking up `new_path` there
-    /// resolves to the very same directory entry as `old_path`.
+    /// Compares the *entries* at each path (see `same_filesystem_entry`,
+    /// which never follows symlinks on either platform) rather than the
+    /// files they resolve to. Canonicalizing both sides would conflate a
+    /// symlink with the file it points at: renaming a symlink onto its own
+    /// target would then look like a case-only rename of "the same file",
+    /// and `fs::rename` would silently replace the target's contents with
+    /// the symlink. Comparing entry identity still lets a case-only rename
+    /// through on a case-insensitive filesystem, because looking up
+    /// `new_path` there resolves to the very same directory entry as
+    /// `old_path`.
     ///
     /// Uses `symlink_metadata` rather than `Path::exists` so a broken
     /// symlink at `new_path` is treated as occupied instead of "not there".
@@ -2670,47 +2671,82 @@ impl Engine {
     /// `renameat2(RENAME_NOREPLACE)` or Windows' `MoveFileExW` without
     /// `MOVEFILE_REPLACE_EXISTING`), which this function does not use.
     fn rename_destination_occupied(old_path: &Path, new_path: &Path) -> bool {
-        let new_meta = match new_path.symlink_metadata() {
-            Ok(meta) => meta,
+        if new_path.symlink_metadata().is_err() {
             // No entry at all at `new_path` (not even a broken symlink).
-            Err(_) => return false,
-        };
-        match old_path.symlink_metadata() {
-            Ok(old_meta) => !Self::same_filesystem_entry(&old_meta, &new_meta),
+            return false;
+        }
+        if old_path.symlink_metadata().is_err() {
             // `old_path` vanished underneath us; treat the destination as
             // occupied rather than risk replacing it.
-            Err(_) => true,
+            return true;
+        }
+        !Self::same_filesystem_entry(old_path, new_path)
+    }
+
+    /// Whether `a` and `b` are the same filesystem entry (same device/volume
+    /// and same file id), as opposed to two distinct entries that merely
+    /// point at or contain equal data. Neither side follows symlinks, so a
+    /// symlink is its own entry distinct from whatever it points at. Returns
+    /// `false` (not the same entry) if identity cannot be determined for
+    /// either side, so callers that treat "not the same" as "occupied" never
+    /// replace a file on doubt.
+    #[cfg(unix)]
+    fn same_filesystem_entry(a: &Path, b: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        match (a.symlink_metadata(), b.symlink_metadata()) {
+            (Ok(a_meta), Ok(b_meta)) => {
+                a_meta.dev() == b_meta.dev() && a_meta.ino() == b_meta.ino()
+            }
+            _ => false,
         }
     }
 
-    /// Whether `a` and `b` are metadata for the same filesystem entry
-    /// (same device/volume and same file id), as opposed to two distinct
-    /// entries that merely point at or contain equal data.
-    #[cfg(unix)]
-    fn same_filesystem_entry(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
-        use std::os::unix::fs::MetadataExt;
-        a.dev() == b.dev() && a.ino() == b.ino()
-    }
-
-    /// Windows counterpart of the unix `(dev, ino)` identity check above,
-    /// using the volume serial number and file index instead.
+    /// Windows counterpart of the unix `(dev, ino)` identity check above.
+    ///
+    /// `std::os::windows::fs::MetadataExt::{volume_serial_number,file_index}`
+    /// would give the same (volume, file id) pair directly from `Metadata`,
+    /// but both are gated behind the nightly-only `windows_by_handle`
+    /// feature, unavailable on the stable toolchain `rust-toolchain.toml`
+    /// pins this crate to. `same_file::Handle` gets there on stable by
+    /// opening a `HANDLE` and calling `GetFileInformationByHandle` itself.
+    ///
+    /// `same_file::Handle::from_path`/`is_same_file` follow symlinks, which
+    /// is wrong here (see `rename_destination_occupied`'s doc comment), so
+    /// each path is opened directly via `CreateFile` with
+    /// `FILE_FLAG_BACKUP_SEMANTICS` (required to open a directory at all)
+    /// and `FILE_FLAG_OPEN_REPARSE_POINT` (stops the open itself from
+    /// following a symlink/reparse point), then compared via
+    /// `Handle::from_file`. Both handles are kept open for the comparison;
+    /// closing one and reopening by path would reintroduce a race where the
+    /// entry changes in between.
     #[cfg(windows)]
-    fn same_filesystem_entry(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
-        use std::os::windows::fs::MetadataExt;
-        matches!(
-            (
-                a.volume_serial_number(),
-                a.file_index(),
-                b.volume_serial_number(),
-                b.file_index(),
-            ),
-            (Some(a_vol), Some(a_idx), Some(b_vol), Some(b_idx))
-                if a_vol == b_vol && a_idx == b_idx
-        )
+    fn same_filesystem_entry(a: &Path, b: &Path) -> bool {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+        fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)
+        }
+
+        let (Ok(a_file), Ok(b_file)) = (open_no_follow(a), open_no_follow(b)) else {
+            return false;
+        };
+        match (
+            same_file::Handle::from_file(a_file),
+            same_file::Handle::from_file(b_file),
+        ) {
+            (Ok(a_handle), Ok(b_handle)) => a_handle == b_handle,
+            _ => false,
+        }
     }
 
     #[cfg(not(any(unix, windows)))]
-    fn same_filesystem_entry(_a: &std::fs::Metadata, _b: &std::fs::Metadata) -> bool {
+    fn same_filesystem_entry(_a: &Path, _b: &Path) -> bool {
         false
     }
 
@@ -5268,6 +5304,106 @@ mod sidebar_width_restore_tests {
             42.0,
             "a saved width must also be applied on the no-CLI-argument \
              startup path, not just an explicit open_folder"
+        );
+    }
+}
+
+#[cfg(test)]
+mod same_filesystem_entry_tests {
+    use super::Engine;
+
+    #[test]
+    fn same_path_is_the_same_entry() {
+        let dir = crate::harness::scratch_dir("vc2369_same_path");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "contents").unwrap();
+
+        assert!(
+            Engine::same_filesystem_entry(&file, &file),
+            "a path compared against itself must be the same entry"
+        );
+    }
+
+    #[test]
+    fn two_different_files_with_equal_contents_are_not_the_same_entry() {
+        let dir = crate::harness::scratch_dir("vc2369_equal_contents");
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        std::fs::write(&a, "same contents").unwrap();
+        std::fs::write(&b, "same contents").unwrap();
+
+        assert!(
+            !Engine::same_filesystem_entry(&a, &b),
+            "two distinct files must not be the same entry even when \
+             their contents happen to match"
+        );
+    }
+
+    #[test]
+    fn two_different_directories_are_not_the_same_entry() {
+        let dir = crate::harness::scratch_dir("vc2369_two_dirs");
+        let a = dir.join("a_dir");
+        let b = dir.join("b_dir");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+
+        assert!(
+            !Engine::same_filesystem_entry(&a, &b),
+            "two distinct directories must not be the same entry"
+        );
+    }
+
+    #[test]
+    fn a_directory_is_the_same_entry_as_itself() {
+        let dir = crate::harness::scratch_dir("vc2369_dir_self");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert!(
+            Engine::same_filesystem_entry(&dir, &dir),
+            "a directory compared against itself must be the same entry"
+        );
+    }
+
+    #[test]
+    fn nonexistent_paths_are_not_the_same_entry() {
+        let dir = crate::harness::scratch_dir("vc2369_missing");
+        let missing_a = dir.join("missing_a");
+        let missing_b = dir.join("missing_b");
+
+        assert!(
+            !Engine::same_filesystem_entry(&missing_a, &missing_b),
+            "identity cannot be determined for paths that don't exist, so \
+             this must report false (not the same entry) rather than \
+             guess — callers that treat that as \"occupied\" then refuse \
+             to replace on doubt"
+        );
+    }
+
+    /// A symlink is its own filesystem entry distinct from the file it
+    /// points at, in both directions — renaming a file onto a symlink to
+    /// it (or vice versa) must be refused, not treated as identity.
+    /// Unix-only: symlinks on Windows need `SeCreateSymbolicLinkPrivilege`,
+    /// which isn't available in CI.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_and_a_symlink_to_it_are_not_the_same_entry_either_direction() {
+        let dir = crate::harness::scratch_dir("vc2369_symlink_identity");
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real.txt");
+        std::fs::write(&real, "real-contents").unwrap();
+        let link = dir.join("link.txt");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        assert!(
+            !Engine::same_filesystem_entry(&real, &link),
+            "the real file must not be the same entry as a symlink to it"
+        );
+        assert!(
+            !Engine::same_filesystem_entry(&link, &real),
+            "the comparison must be symmetric: the symlink must not be \
+             the same entry as the file it points at either"
         );
     }
 }
