@@ -1155,10 +1155,10 @@ impl Engine {
                 let viewport = self.explorer_viewport_rows.get();
                 let mut tree = self.explorer_tree.borrow_mut();
                 tree.set_selected_path(Some(tree_path.clone()));
-                // Expanding a previously-collapsed target folder can push
-                // the new placeholder row below the visible viewport —
-                // scroll it into view before focusing the edit box, so a
-                // deep/collapsed target's name box is never off-screen.
+                // Expanding a collapsed target folder can push the new
+                // placeholder row below the visible viewport — scroll it
+                // into view before focusing the edit box, so a deep or
+                // collapsed target's name box is never off-screen.
                 tree.scroll_to_visible(insert_idx, viewport);
                 tree.start_editing(
                     tree_path,

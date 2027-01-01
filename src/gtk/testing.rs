@@ -5976,9 +5976,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         // The menu is opened on `sub`, nested under the workspace root, not
-        // the root itself — the root's own menu omits Delete entirely
-        // (#2354 item 4), which would leave `selected_idx` 8 pointing at
-        // nothing.
+        // the root itself — the root's own menu omits Delete entirely,
+        // which would leave `selected_idx` 8 pointing at nothing.
         let sub = dir.join("sub");
         std::fs::create_dir_all(&sub).unwrap();
         std::fs::write(sub.join("marker.txt"), "hello").unwrap();

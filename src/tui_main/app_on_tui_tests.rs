@@ -11344,9 +11344,9 @@ mod tests {
         /// 5 copy_path, 6 copy_relative_path, 7 rename, 8 delete).
         ///
         /// The menu is opened on `sub`, not the workspace root itself — the
-        /// root's own menu omits Rename/Delete (#2354 item 4), which would
-        /// leave `selected_idx` 7/8 pointing at nothing for the
-        /// `delete`/`rename` callers below.
+        /// root's own menu omits Rename/Delete, which would leave
+        /// `selected_idx` 7/8 pointing at nothing for the `delete`/`rename`
+        /// callers below.
         fn engine_with_folder_ctx_menu(tag: &str, selected_idx: usize) -> crate::core::Engine {
             let dir = std::env::temp_dir().join(format!(
                 "vimcode_test_1425_ctxmenu_{tag}_{}_{:?}",
@@ -11518,7 +11518,7 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             // The folder being deleted is `sub`, nested one level under the
             // workspace root, not the root itself — the root's own context
-            // menu offers no Delete (#2354 item 4).
+            // menu offers no Delete.
             let sub = dir.join("sub");
             std::fs::create_dir_all(&sub).unwrap();
             let inner = sub.join("note.txt");
