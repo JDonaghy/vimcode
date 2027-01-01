@@ -2963,9 +2963,9 @@ checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
 name = "quadraui"
-version = "0.26.0"
+version = "0.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c0a6ac7e4584a6db47b585e20c7327a670e79513a6b392064b939090384e0c0"
+checksum = "42695cd60545fcc087d745a1cff200976eb0fae518e1b2fb3499029027ae8c94"
 dependencies = [
  "arboard",
  "block2",
@@ -3005,9 +3005,9 @@ dependencies = [
 
 [[package]]
 name = "quadraui-binding-core"
-version = "0.26.0"
+version = "0.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "95e88d7bab0cdc6b0f89dda16a4652a266cad06e6d77dbf6e76e9ea4a08693bc"
+checksum = "ca83c97d520d0c473d299d98d3e3e485d57244b00b5df216ed910ad942c232c0"
 dependencies = [
  "quadraui",
  "quadraui-syntax",
@@ -3020,18 +3020,18 @@ dependencies = [
 
 [[package]]
 name = "quadraui-edit"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "54fa3e8541fef5ff314c1659d236660985c66b2a342b73099d5c6fdfdfce60ca"
+checksum = "6ee3c50d4d6355e5d1c60c09022c5a1a612f181ded6679700dea8b0c0a8ca635"
 dependencies = [
  "quadraui-text",
 ]
 
 [[package]]
 name = "quadraui-editor"
-version = "0.1.8"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "548f54a1e0e1799ff5d4fdbd6941a26f36a7ca153b54688a17d23fa1fbe1334b"
+checksum = "9960e817cf3ee3cf0d8f0fb09022ddc8f012466945ed61e1c67da0846a8c85ab"
 dependencies = [
  "quadraui-edit",
  "quadraui-syntax",
@@ -3042,9 +3042,9 @@ dependencies = [
 
 [[package]]
 name = "quadraui-lua"
-version = "0.26.0"
+version = "0.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fda8826c815047d14f987a3e4af5c5b9a566a9fc0eadd32955ae1854e74a2c57"
+checksum = "aa0e5419f867b62eba7db56380441c151c920c7c03721dadc52fc6a13210dc07"
 dependencies = [
  "jsonschema",
  "mlua",
@@ -3055,9 +3055,9 @@ dependencies = [
 
 [[package]]
 name = "quadraui-syntax"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e1cc753b2d976ab2e4d71c1ecd576005cb5149c6cdba21f594c4c384040758f3"
+checksum = "57b909f657cc2f3f9edb323054c531246c8878a0e3b5c5d75bc4a0d2670e6ffe"
 dependencies = [
  "codebook-tree-sitter-latex",
  "quadraui-text",
@@ -3082,22 +3082,23 @@ dependencies = [
  "tree-sitter-toml-ng",
  "tree-sitter-typescript",
  "tree-sitter-yaml",
+ "web-time",
 ]
 
 [[package]]
 name = "quadraui-text"
-version = "0.1.3"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "06028128f11557948a0679d0c54083a4481f877e759a3772ce049237627c0233"
+checksum = "c3283e0c423694bd94215b350c9aebe25a685fdf98a810f02770f6b07db302b3"
 dependencies = [
  "unicode-segmentation",
 ]
 
 [[package]]
 name = "quadraui-vim"
-version = "0.1.4"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "50dec08a850326c5445d27f1c21423d76a1c419df20a8581ab4dff546c586ff3"
+checksum = "9350643238753c1ead46e7ecc5489df93dd01a7752b4be3098a9751c595a6faf"
 dependencies = [
  "fancy-regex 0.11.0",
  "quadraui-text",
@@ -4644,6 +4645,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7ef64dbcc55df09c7e5a46182d181c2cfa3e925f3da937ea764728b4bbb9dcbf"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "web-time"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb"
+dependencies = [
+ "js-sys",
+ "wasm-bindgen",
 ]
 
 [[package]]

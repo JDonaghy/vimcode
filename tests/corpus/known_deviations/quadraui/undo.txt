@@ -7,7 +7,6 @@ undo:2u after insert ×3
 undo:A xyz u cursor
 undo:C-g u splits
 undo:U
-undo:UU
 undo:arrow breaks undo
 undo:g+ crosses a branch abandoned by u then edit
 undo:g- crosses a branch abandoned by u then edit
