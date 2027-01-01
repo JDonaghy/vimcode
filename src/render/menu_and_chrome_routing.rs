@@ -406,6 +406,36 @@ pub fn explorer_focus_claims_alt_chord(engine: &Engine, event: &quadraui::UiEven
         || (!modifiers.ctrl && modifiers.shift && c.eq_ignore_ascii_case(&'f'))
 }
 
+/// Whether `event` is Alt+T/Alt+Shift+T while the MRU tab switcher
+/// (`Engine::tab_switcher_cycle`) is already open.
+///
+/// `T` is also the "Terminal" top-level menu's mnemonic
+/// (`render::MENU_STRUCTURE`), so Alt+T cannot be claimed unconditionally
+/// the way [`explorer_focus_claims_alt_chord`] claims Ctrl+Alt+R/Shift+Alt+F:
+/// doing so stole every plain Alt+T from the menu-bar-reveal shim and the
+/// `AppMenu` intercept, including the very first press that is supposed to
+/// reveal and open the Terminal dropdown while the switcher is closed.
+/// Gating on `tab_switcher_open` keeps that first press going to the menu
+/// as before, and only lets Alt+T continue an MRU cycle that something
+/// else (Ctrl+Tab/Ctrl+Shift+Tab, a palette command) already started —
+/// `route_alt_key`'s own `AltBase::Char('t')` arm is what actually calls
+/// `tab_switcher_cycle` once this is `true`.
+pub fn tab_switcher_claims_alt_chord(engine: &Engine, event: &quadraui::UiEvent) -> bool {
+    if !engine.tab_switcher_open {
+        return false;
+    }
+    let quadraui::UiEvent::KeyPressed { key, modifiers, .. } = event else {
+        return false;
+    };
+    if !modifiers.alt {
+        return false;
+    }
+    let quadraui::Key::Char(c) = key else {
+        return false;
+    };
+    c.eq_ignore_ascii_case(&'t')
+}
+
 /// The Alt+<letter> reveal shim plus the stale-hamburger-corner hide.
 /// Takes `stale_hamburger_corner_click` — the result of
 /// [`consume_hamburger_stale_click_guard`] — as a parameter rather than

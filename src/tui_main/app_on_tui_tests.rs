@@ -7877,6 +7877,87 @@ mod tests {
             );
         }
 
+        fn press_alt_t(
+            driver: &mut quadraui::tui::testing::TuiDriver<impl quadraui::AppLogic>,
+            shift: bool,
+        ) {
+            driver.dispatch(quadraui::UiEvent::KeyPressed {
+                key: quadraui::Key::Char(if shift { 'T' } else { 't' }),
+                modifiers: quadraui::Modifiers {
+                    alt: true,
+                    shift,
+                    ..quadraui::Modifiers::default()
+                },
+                repeat: false,
+            });
+        }
+
+        /// Alt+t continues an already-open MRU cycle exactly like
+        /// Ctrl+Tab, through the full `App::handle_dispatch` stack —
+        /// proving `render::tab_switcher_claims_alt_chord` pre-empts the
+        /// menu-bar reveal shim and `AppMenu` intercept ahead of it while
+        /// the switcher is open, on TUI as well as GTK.
+        #[test]
+        fn alt_t_continues_an_open_cycle_like_ctrl_tab_via_shell_app() {
+            let mut h = harness_no_sidebar(engine_with_two_distinct_file_tabs());
+            let driver = &mut h.driver;
+
+            known_bug_gate(
+                "app_on_tui::alt_t_continues_an_open_cycle_like_ctrl_tab_via_shell_app",
+                || {
+                    press_ctrl_tab(driver); // open the cycle, land on a
+                    driver.render();
+                    assert!(driver.screen_contains("AAA2366"));
+
+                    press_alt_t(driver, false); // continue forward, wraps to b
+                    driver.render();
+                    let screen = driver.screen();
+                    assert!(
+                        screen.contains("BBB2366") && screen.contains("Open Tabs"),
+                        "Alt+t must continue the already-open cycle \
+                         exactly like Ctrl+Tab, not be swallowed by the \
+                         Terminal menu's own Alt+T mnemonic; \
+                         screen:\n{screen}"
+                    );
+
+                    press_alt_t(driver, true); // Alt+Shift+t cycles backward
+                    driver.render();
+                    assert!(
+                        driver.screen_contains("AAA2366"),
+                        "Alt+Shift+t must cycle backward; screen:\n{}",
+                        driver.screen()
+                    );
+                },
+            );
+        }
+
+        /// With the switcher closed, Alt+T must still reveal and open the
+        /// "Terminal" menu — the one case `tab_switcher_claims_alt_chord`
+        /// must NOT pre-empt, since there is no cycle yet to continue.
+        #[test]
+        fn alt_t_opens_the_terminal_menu_while_the_switcher_is_closed_via_shell_app() {
+            let mut h = harness_no_sidebar(engine_with_two_distinct_file_tabs());
+            let driver = &mut h.driver;
+
+            known_bug_gate(
+                "app_on_tui::alt_t_opens_the_terminal_menu_while_the_switcher_is_closed_via_shell_app",
+                || {
+                    assert!(!driver.screen_contains("Open Tabs"));
+
+                    press_alt_t(driver, false);
+                    driver.render();
+
+                    let screen = driver.screen();
+                    assert!(
+                        screen.contains("New Terminal") && !screen.contains("Open Tabs"),
+                        "Alt+T with the switcher closed must open the \
+                         Terminal menu, not the tab switcher; \
+                         screen:\n{screen}"
+                    );
+                },
+            );
+        }
+
         // Unified-picker row clicks
 
         /// Mirrors `shell_app.rs`'s test of the same name: a click on the

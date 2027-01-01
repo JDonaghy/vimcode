@@ -2634,6 +2634,8 @@ Ctrl+Tab  Ctrl+Shift+Tab
                     MRU tab switcher — switches immediately, keeps
                     cycling on every further press, ends on Enter/any
                     other key/click/~1s idle                :TabSwitcherNext/:TabSwitcherPrev
+Alt+t  Alt+Shift+t  Continue an already-open MRU tab switcher cycle
+                    (Alt+T opens the Terminal menu while closed)
 
 ── Source Control Panel ────────────────────────────
 s                   Stage / unstage file (on header: bulk)
@@ -2757,6 +2759,8 @@ Ctrl+Tab  Ctrl+Shift+Tab
                     MRU tab switcher — switches immediately, keeps
                     cycling on every further press, ends on Enter/any
                     other key/click/~1s idle                :TabSwitcherNext/:TabSwitcherPrev
+Alt+t  Alt+Shift+t  Continue an already-open MRU tab switcher cycle
+                    (Alt+T opens the Terminal menu while closed)
 Ctrl+Q              Quit
 
 ── Debug Keys ──────────────────────────────────────────

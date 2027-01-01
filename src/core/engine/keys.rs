@@ -239,9 +239,10 @@ impl Engine {
         // Ctrl+Tab / Ctrl+Shift+Tab: open (or continue) the MRU tab-switcher
         // cycle, switching immediately rather than waiting for Enter. Both
         // chords, and every other entry point (plain Tab/Shift-Tab while
-        // already cycling below, and the
-        // "Go: Previous/Next Recently Used Tab" palette/Ex commands) share
-        // the one `tab_switcher_cycle` implementation.
+        // already cycling below, Alt+t/Alt+Shift+t continuing a cycle
+        // already open via `render::route_alt_key`, and the "Go:
+        // Previous/Next Recently Used Tab" palette/Ex commands) share the
+        // one `tab_switcher_cycle` implementation.
         if ctrl && key_name == "Tab" {
             self.tab_switcher_cycle(true);
             return EngineAction::None;
@@ -269,6 +270,14 @@ impl Engine {
                     return EngineAction::None;
                 }
                 "Return" => {
+                    // `tab_switcher_goto_selected` is a no-op if Ctrl+Tab
+                    // already landed on this row (the common case); it is
+                    // load-bearing for `:tabs`/`:TabSwitcher`, whose
+                    // `open_tab_switcher` only highlights the row without
+                    // switching — without this call, Enter there closed
+                    // the popup and left the editor on whichever tab was
+                    // active before it opened.
+                    self.tab_switcher_goto_selected();
                     self.tab_switcher_end_cycle();
                     return EngineAction::None;
                 }
@@ -280,9 +289,12 @@ impl Engine {
                     return EngineAction::None;
                 }
                 _ => {
-                    // Any other key ends the cycle (committing the landed
-                    // tab) but is NOT consumed — it falls through to act
-                    // normally in the tab the cycle just landed on.
+                    // Any other key lands on the highlighted row (see the
+                    // "Return" arm just above for why this call is not a
+                    // no-op) and ends the cycle, committing it, but is NOT
+                    // consumed — it falls through to act normally in the
+                    // tab the cycle just landed on.
+                    self.tab_switcher_goto_selected();
                     self.tab_switcher_end_cycle();
                 }
             }

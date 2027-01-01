@@ -602,9 +602,15 @@ fn colon_tabs_enter_switches_to_the_highlighted_row() {
 
 #[test]
 fn colon_tabs_then_tab_then_escape_restores_the_origin() {
+    // Three tabs: with only two, a single forward cycle step from the
+    // popup's initial highlight (index 1) wraps straight back to index 0
+    // — the origin tab itself — so it can never be told apart from "Tab
+    // did nothing". A third tab gives a step that lands somewhere else.
     let mut e = engine_with("a\n");
-    exec(&mut e, "tabnew"); // tab 1 (active), origin for this test
+    exec(&mut e, "tabnew"); // tab 1
+    exec(&mut e, "tabnew"); // tab 2 (active), origin for this test
     let origin = e.active_group().active_tab;
+    assert_eq!(origin, 2);
 
     e.open_tab_switcher();
     assert!(e.tab_switcher_open);
@@ -624,5 +630,25 @@ fn colon_tabs_then_tab_then_escape_restores_the_origin() {
         e.active_group().active_tab,
         origin,
         "Escape after :tabs + Tab must restore the tab :tabs was opened from"
+    );
+}
+
+#[test]
+fn ctrl_tab_mid_insert_leaves_normal_mode_on_the_landed_tab() {
+    let mut e = engine_with("a\n");
+    exec(&mut e, "tabnew"); // tab 1 (active)
+    press(&mut e, 'i');
+    assert_eq!(e.mode, vimcode_core::core::Mode::Insert);
+
+    // Switching tabs moves the buffer out from under the open Insert
+    // session — it must end the same way `Esc`/`goto_tab` end it, not
+    // leave the engine in `Mode::Insert` pointed at a buffer the session
+    // never started typing into.
+    e.handle_key("Tab", None, true);
+    assert!(e.tab_switcher_open);
+    assert_eq!(
+        e.mode,
+        vimcode_core::core::Mode::Normal,
+        "Ctrl+Tab mid-Insert must return to Normal mode on the tab it lands on"
     );
 }

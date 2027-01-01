@@ -32,20 +32,22 @@ impl App {
             matches!(event, UiEvent::KeyPressed { .. }) && self.engine.borrow().is_vscode_mode();
         let event = normalize_mac_cmd_as_ctrl(event, backend, vscode_mode);
 
-        // Ctrl+Alt+R (reveal) and Shift+Alt+F (find in folder) are the only
-        // two rows in `EXPLORER_MENU_SHORTCUTS` whose letter collides with a
-        // top-level menu bar mnemonic (Run, File) — see
-        // `render::explorer_focus_claims_alt_chord`'s own doc. Computed
-        // once, up front, so it can gate both the menu-bar-reveal shim and
-        // the `AppMenu` intercept just below: without this, either rung
-        // claims the chord before the explorer's own focus-owner rung in
-        // `App::handle_key_press` (later in this same dispatch) ever sees
-        // it, and the advertised shortcut is dead while the explorer has
-        // focus.
-        let explorer_claims_alt_chord =
-            render::explorer_focus_claims_alt_chord(&self.engine.borrow(), &event);
+        // Ctrl+Alt+R (reveal), Shift+Alt+F (find in folder), and Alt+T while
+        // the MRU tab switcher is already open are the rows whose letter
+        // collides with a top-level menu bar mnemonic (Run, File, Terminal)
+        // — see `render::explorer_focus_claims_alt_chord`'s and
+        // `render::tab_switcher_claims_alt_chord`'s own docs. Computed once,
+        // up front, so it can gate both the menu-bar-reveal shim and the
+        // `AppMenu` intercept just below: without this, either rung claims
+        // the chord before the later rung that should own it — the
+        // explorer's own focus-owner rung, or `route_alt_key`'s own
+        // `AltBase::Char('t')` arm, both in `App::handle_key_press` — ever
+        // sees it.
+        let alt_chord_claimed_elsewhere =
+            render::explorer_focus_claims_alt_chord(&self.engine.borrow(), &event)
+                || render::tab_switcher_claims_alt_chord(&self.engine.borrow(), &event);
 
-        if !explorer_claims_alt_chord {
+        if !alt_chord_claimed_elsewhere {
             // Shared menu-bar reveal/hide routing: Alt+<letter> opens the menu bar (on
             // backends where it's toggled), and the stale-hamburger-corner-click guard
             // manages spurious state. A no-op on backends that don't toggle the menu bar;
