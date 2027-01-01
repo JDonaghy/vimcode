@@ -371,6 +371,41 @@ pub fn disarm_hamburger_stale_click_guard(engine: &mut Engine) {
     engine.hamburger_stale_click_guard = false;
 }
 
+/// Whether a live `UiEvent::KeyPressed` chord is one of
+/// [`crate::core::settings::EXPLORER_MENU_SHORTCUTS`]'s own Alt-bearing
+/// entries — Ctrl+Alt+R (reveal in file manager) or Shift+Alt+F (find in
+/// folder) — while the explorer tree has keyboard focus.
+///
+/// Those two are the only rows in that table whose letter collides with a
+/// top-level menu bar mnemonic (Run, File): every other row (F2, Delete,
+/// Ctrl+Enter, Ctrl+Alt+C, Ctrl+Shift+Alt+C) carries no `Alt` at all, or a
+/// letter no top-level menu starts with, so it never reaches
+/// [`route_menu_bar_reveal`]'s Alt+<letter> shim or the `AppMenu` intercept
+/// beside it. Those two rungs both run in `App::handle_dispatch` *before*
+/// the focus-owner rung in `App::handle_key_press` that would otherwise
+/// hand the chord to `Engine::dispatch_explorer_menu_shortcut` — so without
+/// this check, a closed menu bar swallows the reveal/find-in-folder
+/// keystroke as an Alt+<mnemonic> menu open (or an already-open/-visible
+/// bar's `AppMenu` consumes it outright) and the explorer never sees it.
+/// The caller skips both rungs entirely for the one keypress this reports
+/// `true` for, letting it fall through unclaimed to that later rung.
+pub fn explorer_focus_claims_alt_chord(engine: &Engine, event: &quadraui::UiEvent) -> bool {
+    if !engine.explorer_has_focus {
+        return false;
+    }
+    let quadraui::UiEvent::KeyPressed { key, modifiers, .. } = event else {
+        return false;
+    };
+    if !modifiers.alt {
+        return false;
+    }
+    let quadraui::Key::Char(c) = key else {
+        return false;
+    };
+    (modifiers.ctrl && !modifiers.shift && c.eq_ignore_ascii_case(&'r'))
+        || (!modifiers.ctrl && modifiers.shift && c.eq_ignore_ascii_case(&'f'))
+}
+
 /// The Alt+<letter> reveal shim plus the stale-hamburger-corner hide.
 /// Takes `stale_hamburger_corner_click` — the result of
 /// [`consume_hamburger_stale_click_guard`] — as a parameter rather than

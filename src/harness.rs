@@ -1596,7 +1596,8 @@ pub const SCENARIO_REGISTRY: &[ScenarioMeta] = &[
         backends: BackendSet::ALL_MACRO,
         issue: Some(2352),
         description: "a real file named __new__ in the explorer opens like any other file instead of acting as a placeholder",
-    },    ScenarioMeta {
+    },
+    ScenarioMeta {
         name: "empty_space_new_file_lands_in_the_right_clicked_root_not_the_stale_selection",
         area: FeatureArea::FileOps,
         driver_cap: DriverCap::TextOnly,
@@ -1643,6 +1644,54 @@ pub const SCENARIO_REGISTRY: &[ScenarioMeta] = &[
         backends: BackendSet { gtk: true, tui: false, tui_prod: true, macos: false, win: false },
         issue: Some(2354),
         description: "Ctrl+Alt+C copies the selected explorer row's path",
+    },
+    ScenarioMeta {
+        name: "ctrl_shift_alt_c_copies_the_relative_path_when_the_explorer_tree_has_focus",
+        area: FeatureArea::FileOps,
+        driver_cap: DriverCap::TextOnly,
+        backends: BackendSet { gtk: true, tui: false, tui_prod: true, macos: false, win: false },
+        issue: Some(2354),
+        description: "Ctrl+Shift+Alt+C copies the selected explorer row's cwd-relative path",
+    },
+    ScenarioMeta {
+        name: "shift_alt_f_opens_find_in_folder_when_the_explorer_tree_has_focus",
+        area: FeatureArea::FileOps,
+        driver_cap: DriverCap::TextOnly,
+        backends: BackendSet { gtk: true, tui: false, tui_prod: true, macos: false, win: false },
+        issue: Some(2354),
+        description: "Shift+Alt+F opens the grep picker scoped to the selected file's parent, without the menu bar's Alt+F mnemonic stealing the chord first",
+    },
+    ScenarioMeta {
+        name: "shift_alt_f_scopes_to_the_folder_itself_when_a_folder_row_is_selected",
+        area: FeatureArea::FileOps,
+        driver_cap: DriverCap::TextOnly,
+        backends: BackendSet { gtk: true, tui: false, tui_prod: true, macos: false, win: false },
+        issue: Some(2354),
+        description: "Shift+Alt+F on a selected folder row scopes the grep picker to that folder itself",
+    },
+    ScenarioMeta {
+        name: "shift_alt_f_works_in_vscode_mode_too",
+        area: FeatureArea::FileOps,
+        driver_cap: DriverCap::TextOnly,
+        backends: BackendSet { gtk: true, tui: false, tui_prod: true, macos: false, win: false },
+        issue: Some(2354),
+        description: "Shift+Alt+F still opens the grep picker when the editor is in VS Code mode",
+    },
+    ScenarioMeta {
+        name: "right_click_on_a_collapsed_folder_opens_its_own_context_menu",
+        area: FeatureArea::ContextMenu,
+        driver_cap: DriverCap::ClickInput,
+        backends: BackendSet { gtk: true, tui: false, tui_prod: true, macos: false, win: false },
+        issue: Some(2354),
+        description: "Right-clicking a collapsed folder opens that folder's own context menu and targets it correctly",
+    },
+    ScenarioMeta {
+        name: "right_click_on_a_file_while_a_different_row_is_selected_targets_the_clicked_row",
+        area: FeatureArea::ContextMenu,
+        driver_cap: DriverCap::ClickInput,
+        backends: BackendSet { gtk: true, tui: false, tui_prod: true, macos: false, win: false },
+        issue: Some(2354),
+        description: "Right-clicking a file while a different row is selected opens the menu against the clicked row, not the stale selection",
     },
     ScenarioMeta {
         name: "new_file_on_a_collapsed_deep_folder_scrolls_the_name_box_into_view",
@@ -6434,7 +6483,7 @@ mod issue_1418_explorer_context_menu {
     /// 7 rename, 8 delete).
     ///
     /// The menu is opened on `sub`, not the workspace root itself — the
-    /// root's own menu omits Rename/Delete (#2354 item 4), which would
+    /// root's own menu omits Rename/Delete, which would
     /// leave `selected_idx` 7/8 pointing at nothing for the `delete`/`rename`
     /// callers below.
     fn engine_with_folder_ctx_menu(tag: &str, selected_idx: usize) -> crate::core::Engine {
@@ -6786,7 +6835,7 @@ mod issue_2354_explorer_menu_shortcuts {
         engine
     }
 
-    // The workspace root offers no Rename or Delete (#2354 item 4) — there
+    // The workspace root offers no Rename or Delete — there
     // is nothing above it to rename it relative to, and deleting it would
     // delete the open workspace out from under the app.
     crate::backend_conformance! {
@@ -6878,7 +6927,7 @@ mod issue_2354_explorer_menu_shortcuts {
     // own `context_menu_delete_opens_confirm_dialog` above — it never
     // paints in-canvas there.
     //
-    // Also covers #2354 item 5: the confirmation's own text must match
+    // The confirmation's own text must also match
     // what Delete actually does (moves the path to the trash), not a bare
     // "Delete file?" that never says so.
     crate::backend_conformance! {
@@ -7040,24 +7089,253 @@ mod issue_2354_explorer_menu_shortcuts {
         },
     }
 
-    // Shift+Alt+F ("Find in Folder...") has no full-`App` driver test here.
-    // Both `tui_prod` and `gtk` run with a live window-chrome menu bar,
-    // whose Alt+<letter> mnemonic tier (`route_alt_key` in
-    // `src/render/keyboard_routing.rs`) intercepts the bare `Alt+F` chord
-    // to open the "File" menu *before* focus-based routing ever reaches
-    // `Engine::dispatch_explorer_menu_shortcut` — the same pre-existing,
-    // already-documented reachability gap `route_alt_key`'s own
-    // `AltBase::Char('F') if shift => engine.lsp_format_current()` arm has
-    // ("Reachable only when the menu tier above is not live"). That
-    // precedence issue is orthogonal to #2354 and out of scope for it.
-    // `dispatch_explorer_menu_shortcut`'s own handling of Shift+Alt+F is
-    // covered at the engine level by
-    // `issue_2354_explorer_menu_shortcut_tests::every_explorer_menu_shortcut_has_a_working_handler`
-    // in `src/core/engine/explorer_ops.rs`.
+    // Shift+Alt+F ("Find in Folder...") with the explorer tree focused must
+    // open the Grep picker scoped to the selected file's parent, same as
+    // confirming the menu's own "Find in Folder..." row does — driven
+    // through the full `App`, both of whose `gtk`/`tui_prod` arms run with
+    // a live window-chrome menu bar whose Alt+<letter> mnemonic tier
+    // (`route_menu_bar_reveal` / the `AppMenu` intercept in
+    // `App::handle_dispatch`) would otherwise claim the bare Alt+F chord to
+    // open the "File" menu before the explorer's own focus-owner rung ever
+    // saw it. `render::explorer_focus_claims_alt_chord` is what keeps this
+    // chord (and Ctrl+Alt+R below, for "Run") out of that tier while the
+    // explorer has focus.
+    crate::backend_conformance! {
+        label: shift_alt_f_opens_find_in_folder_when_the_explorer_tree_has_focus,
+        backends: [gtk, tui_prod],
+        engine: engine_with_file_selected_and_tree_focused("shift_alt_f"),
+        size: (800, 480),
+        body: |driver| {
+            assert!(
+                !driver.screen_has("Live Grep") && !driver.screen_has("Grep in"),
+                "precondition: no grep picker is open yet"
+            );
+            driver.dispatch(quadraui::UiEvent::KeyPressed {
+                key: quadraui::Key::Char('F'),
+                modifiers: quadraui::Modifiers {
+                    shift: true,
+                    alt: true,
+                    ..Default::default()
+                },
+                repeat: false,
+            });
+            assert!(
+                driver.screen_has("Live Grep"),
+                "Shift+Alt+F must open the grep picker scoped to the \
+                 selected file's parent (untitled \"Live Grep\" here, \
+                 since the file's parent is the workspace root itself)"
+            );
+        },
+    }
+
+    /// [`engine_with_file_selected_and_tree_focused`], but with a `sub`
+    /// *folder* selected instead of a file — for driving the tree's own
+    /// keyboard shortcuts against a folder row.
+    fn engine_with_folder_selected_and_tree_focused(tag: &str) -> crate::core::Engine {
+        let dir = scratch_dir(tag);
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("marker.txt"), "hi").unwrap();
+
+        let mut engine = crate::core::Engine::new_for_test();
+        engine.settings.use_nerd_fonts = Some(false);
+        engine.cwd = dir.clone();
+        engine.explorer_expanded.insert(dir.clone());
+        engine.explorer_rebuild_rows();
+        engine.session.explorer_visible = true;
+        engine.app_shell.show_panel(&quadraui::WidgetId::new(
+            crate::core::engine::sidebar::PANEL_EXPLORER,
+        ));
+        let idx = engine
+            .explorer_rows
+            .iter()
+            .position(|r| r.path == sub)
+            .expect("the 'sub' folder must have its own row");
+        engine
+            .explorer_tree
+            .borrow_mut()
+            .set_selected_path(Some(vec![idx as u16]));
+        engine.explorer_has_focus = true;
+        engine
+    }
+
+    // The same chord, scoped to a *folder* row rather than a file — the
+    // picker's title must name the folder itself (`Engine::
+    // explorer_action_dir`'s `is_dir` arm returns the target unchanged,
+    // not its parent).
+    crate::backend_conformance! {
+        label: shift_alt_f_scopes_to_the_folder_itself_when_a_folder_row_is_selected,
+        backends: [gtk, tui_prod],
+        engine: engine_with_folder_selected_and_tree_focused("shift_alt_f_folder"),
+        size: (800, 480),
+        body: |driver| {
+            assert!(
+                !driver.screen_has("Grep in sub"),
+                "precondition: no grep picker is open yet"
+            );
+            driver.dispatch(quadraui::UiEvent::KeyPressed {
+                key: quadraui::Key::Char('F'),
+                modifiers: quadraui::Modifiers {
+                    shift: true,
+                    alt: true,
+                    ..Default::default()
+                },
+                repeat: false,
+            });
+            assert!(
+                driver.screen_has("Grep in sub"),
+                "Shift+Alt+F on a selected folder row must scope the grep \
+                 picker to that folder itself, not its parent"
+            );
+        },
+    }
+
+    // The same chord again, in VS Code mode — VS Code mode's own global
+    // editor keybindings (`Engine::handle_vscode_key`) must not shadow the
+    // explorer's focus-owner rung, which runs unconditionally of editor
+    // mode (`App::dispatch_focus_owner_residual`'s `FocusKeyRoute::Explorer`
+    // arm, reached before `Engine::handle_key`/`handle_vscode_key` would
+    // ever see the key).
+    fn engine_with_file_selected_and_tree_focused_in_vscode_mode(tag: &str) -> crate::core::Engine {
+        let mut engine = engine_with_file_selected_and_tree_focused(tag);
+        engine.settings.editor_mode = crate::core::settings::EditorMode::Vscode;
+        engine
+    }
+
+    crate::backend_conformance! {
+        label: shift_alt_f_works_in_vscode_mode_too,
+        backends: [gtk, tui_prod],
+        engine: engine_with_file_selected_and_tree_focused_in_vscode_mode("shift_alt_f_vscode"),
+        size: (800, 480),
+        body: |driver| {
+            driver.dispatch(quadraui::UiEvent::KeyPressed {
+                key: quadraui::Key::Char('F'),
+                modifiers: quadraui::Modifiers {
+                    shift: true,
+                    alt: true,
+                    ..Default::default()
+                },
+                repeat: false,
+            });
+            assert!(
+                driver.screen_has("Live Grep"),
+                "Shift+Alt+F must still open the grep picker when the \
+                 editor is in VS Code mode"
+            );
+        },
+    }
+
+    // Ctrl+Shift+Alt+C ("Copy Relative Path") must copy the cwd-relative
+    // path, not the absolute one Ctrl+Alt+C copies — verified by using a
+    // nested target whose relative spelling differs from its absolute one
+    // (the absolute path's own scratch-dir tag would appear on screen were
+    // the absolute path copied instead).
+    fn engine_with_nested_file_selected_and_tree_focused(tag: &str) -> crate::core::Engine {
+        let dir = scratch_dir(tag);
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("target"), "hi").unwrap();
+
+        let mut engine = crate::core::Engine::new_for_test();
+        engine.settings.use_nerd_fonts = Some(false);
+        engine.cwd = dir.clone();
+        engine.explorer_expanded.insert(dir.clone());
+        engine.explorer_expanded.insert(sub.clone());
+        engine.explorer_rebuild_rows();
+        engine.session.explorer_visible = true;
+        engine.app_shell.show_panel(&quadraui::WidgetId::new(
+            crate::core::engine::sidebar::PANEL_EXPLORER,
+        ));
+        let idx = engine
+            .explorer_rows
+            .iter()
+            .position(|r| r.path == sub.join("target"))
+            .expect("the nested file must have its own row");
+        engine
+            .explorer_tree
+            .borrow_mut()
+            .set_selected_path(Some(vec![idx as u16]));
+        engine.explorer_has_focus = true;
+        engine
+    }
+
+    crate::backend_conformance! {
+        label: ctrl_shift_alt_c_copies_the_relative_path_when_the_explorer_tree_has_focus,
+        backends: [gtk, tui_prod],
+        engine: engine_with_nested_file_selected_and_tree_focused("ctrl_shift_alt_c"),
+        size: (800, 480),
+        body: |driver| {
+            assert!(!driver.screen_has("Copied:"), "precondition");
+            driver.dispatch(quadraui::UiEvent::KeyPressed {
+                key: quadraui::Key::Char('c'),
+                modifiers: quadraui::Modifiers {
+                    ctrl: true,
+                    shift: true,
+                    alt: true,
+                    ..Default::default()
+                },
+                repeat: false,
+            });
+            assert!(
+                driver.screen_has("Copied: sub/target") || driver.screen_has("Copied: sub\\target"),
+                "Ctrl+Shift+Alt+C must copy the cwd-relative path \
+                 (\"sub/target\") rather than the absolute one — an \
+                 absolute path would have something between \"Copied: \" \
+                 and \"sub\" (the scratch directory's own path)"
+            );
+        },
+    }
+
+    // Ctrl+Alt+R ("Open Containing Folder") with the explorer tree focused
+    // must queue a `PendingPlatformAction::Reveal` for the selected file,
+    // same as confirming the menu's own "Open Containing Folder" row does.
+    // Hand-written (not `backend_conformance!`) for direct `Engine` access
+    // to `pending_platform_actions` — revealing a path has no painted
+    // effect of its own for `screen_has` to probe. TUI-only: the
+    // underlying dispatch (`Engine::dispatch_explorer_menu_shortcut`) is
+    // backend-neutral core-engine code, proven once here the same way
+    // `f2_and_delete_are_no_ops_on_the_workspace_root_row` above is.
+    #[test]
+    fn ctrl_alt_r_reveals_the_selected_path_when_the_explorer_tree_has_focus() {
+        let dir = scratch_dir("ctrl_alt_r");
+        let engine = engine_with_file_selected_and_tree_focused("ctrl_alt_r");
+        let h = crate::tui_main::testing::conformance_harness(engine, 80, 24);
+        let mut driver = h.driver;
+
+        assert!(
+            h.engine.borrow().pending_platform_actions.is_empty(),
+            "precondition: nothing queued yet"
+        );
+        driver.dispatch(quadraui::UiEvent::KeyPressed {
+            key: quadraui::Key::Char('r'),
+            modifiers: quadraui::Modifiers {
+                ctrl: true,
+                alt: true,
+                ..Default::default()
+            },
+            repeat: false,
+        });
+        let target = dir.join("target");
+        assert!(
+            h.engine
+                .borrow()
+                .pending_platform_actions
+                .iter()
+                .any(|a| matches!(
+                    a,
+                    crate::core::engine::PendingPlatformAction::Reveal(p) if p == &target
+                )),
+            "Ctrl+Alt+R must queue a Reveal action for the selected file; \
+             queued: {:?}",
+            h.engine.borrow().pending_platform_actions
+        );
+    }
 
     // New File on a *collapsed* folder must expand it, and scroll the new
     // inline-edit name box into view rather than leaving it below the
-    // visible viewport (#2354 item 6).
+    // visible viewport.
     fn engine_with_many_collapsed_folders(tag: &str) -> crate::core::Engine {
         let dir = scratch_dir(tag);
         let _ = std::fs::remove_dir_all(&dir);
@@ -7124,6 +7402,190 @@ mod issue_2354_explorer_menu_shortcuts {
                 "New File on a collapsed folder must expand it and scroll \
                  the new inline-edit box into view; screen:\n{}",
                 driver.screen()
+            );
+        },
+    }
+
+    // ── Real right-click coverage ───────────────────────────────────────
+    //
+    // Every context-menu scenario above opens the menu via a direct
+    // `Engine::open_explorer_context_menu` call, bypassing the real
+    // mouse-click resolution (`render::route_explorer_tree_event`'s
+    // `ContextMenuRequested` arm, which maps a click's pixel/cell position
+    // back to a row via `quadraui::Tree::handle`). The two scenarios below
+    // drive an actual `MouseDown { button: Right, .. }` through the full
+    // `App`, at a row's real painted bounds, so the click-to-target
+    // resolution itself is proven, not just the menu this branch opens
+    // once a target is already known.
+
+    /// A collapsed (never-expanded) folder `collapsed_dir` containing
+    /// `marker.txt`, plus a sibling file `sibling.txt` at the
+    /// workspace root — both painted, neither selected.
+    fn engine_with_collapsed_folder_and_sibling_file(tag: &str) -> crate::core::Engine {
+        let dir = scratch_dir(tag);
+        let _ = std::fs::remove_dir_all(&dir);
+        let collapsed = dir.join("collapsed_dir");
+        std::fs::create_dir_all(&collapsed).unwrap();
+        std::fs::write(collapsed.join("marker.txt"), "hi").unwrap();
+        std::fs::write(dir.join("sibling.txt"), "hi").unwrap();
+
+        let mut engine = crate::core::Engine::new_for_test();
+        engine.settings.use_nerd_fonts = Some(false);
+        engine.cwd = dir.clone();
+        engine.explorer_expanded.insert(dir.clone());
+        engine.explorer_rebuild_rows();
+        engine.session.explorer_visible = true;
+        engine.app_shell.show_panel(&quadraui::WidgetId::new(
+            crate::core::engine::sidebar::PANEL_EXPLORER,
+        ));
+        engine
+    }
+
+    // Right-clicking a *collapsed* folder row must open that folder's own
+    // context menu (Rename/Delete present, unlike the root's), targeting
+    // the folder the click landed on even though it was never selected or
+    // expanded first — then confirming "New Folder..." must expand it and
+    // paint the new inline-edit box nested underneath.
+    crate::backend_conformance! {
+        label: right_click_on_a_collapsed_folder_opens_its_own_context_menu,
+        backends: [gtk, tui_prod],
+        engine: engine_with_collapsed_folder_and_sibling_file("rclick_collapsed"),
+        size: (800, 480),
+        body: |driver| {
+            assert!(
+                driver.screen_has("collapsed_dir") && driver.screen_has("sibling.txt"),
+                "precondition: both rows must be painted; painted: {:?}",
+                driver.inventory().text_runs()
+            );
+            assert!(!driver.screen_has("New File"), "precondition: no context menu is open yet");
+            let row = driver
+                .inventory()
+                .text_runs()
+                .iter()
+                .find(|r| r.text.contains("collapsed_dir"))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "\"collapsed_dir\"'s row must be painted; painted: {:?}",
+                        driver.inventory().text_runs()
+                    )
+                })
+                .bounds;
+            driver.dispatch(quadraui::UiEvent::MouseDown {
+                widget: None,
+                button: quadraui::MouseButton::Right,
+                position: quadraui::Point::new(row.x, row.y),
+                modifiers: quadraui::Modifiers::default(),
+            });
+            assert!(
+                driver.screen_has("New File") && driver.screen_has("Rename"),
+                "right-clicking the collapsed folder must open its own \
+                 folder context menu (with Rename, unlike the root's); \
+                 painted: {:?}",
+                driver.inventory().text_runs()
+            );
+            // idx 1: "New Folder...".
+            driver.press_named(NamedKey::Down);
+            driver.press_named(NamedKey::Enter);
+            assert!(
+                driver.screen_has("ew folder"),
+                "confirming 'New Folder...' must expand the clicked \
+                 (previously collapsed) folder and paint the new \
+                 inline-edit box nested under it"
+            );
+        },
+    }
+
+    /// Two sibling files at the workspace root — `selected.txt`
+    /// (the tree's own current selection) and `clicked.txt` (neither
+    /// selected nor clicked yet).
+    fn engine_with_one_file_selected_and_another_present(tag: &str) -> crate::core::Engine {
+        let dir = scratch_dir(tag);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("selected.txt"), "hi").unwrap();
+        std::fs::write(dir.join("clicked.txt"), "hi").unwrap();
+
+        let mut engine = crate::core::Engine::new_for_test();
+        engine.settings.use_nerd_fonts = Some(false);
+        engine.cwd = dir.clone();
+        engine.explorer_expanded.insert(dir.clone());
+        engine.explorer_rebuild_rows();
+        engine.session.explorer_visible = true;
+        engine.app_shell.show_panel(&quadraui::WidgetId::new(
+            crate::core::engine::sidebar::PANEL_EXPLORER,
+        ));
+        let idx = engine
+            .explorer_rows
+            .iter()
+            .position(|r| r.path == dir.join("selected.txt"))
+            .expect("selected.txt must have its own row");
+        engine
+            .explorer_tree
+            .borrow_mut()
+            .set_selected_path(Some(vec![idx as u16]));
+        engine
+    }
+
+    // Right-clicking a file row while a *different* row is the tree's
+    // current selection must open the context menu against the
+    // right-clicked row, not the stale selection — `render::
+    // route_explorer_tree_event` resolves the target from the click's own
+    // `TreeEvent::ContextMenuRequested` path, never from
+    // `explorer_selected_target`. Confirmed via the menu's first item,
+    // "Open to the Side" (`Engine::context_menu_confirm`'s
+    // `ContextMenuTarget::ExplorerFile`'s `"open_side"` arm acts on
+    // `menu.target`'s own path, captured from the click, not the tree's
+    // current selection) — no arrow-key navigation needed, so this can't
+    // be confused by how the menu's rows happen to split into painted
+    // text runs.
+    crate::backend_conformance! {
+        label: right_click_on_a_file_while_a_different_row_is_selected_targets_the_clicked_row,
+        backends: [gtk, tui_prod],
+        engine: engine_with_one_file_selected_and_another_present("rclick_other_selected"),
+        size: (800, 480),
+        body: |driver| {
+            fn count_clicked<D: quadraui::testing::ConformanceDriver>(driver: &D) -> usize {
+                driver.inventory().count("clicked")
+            }
+            let before = count_clicked(driver);
+            let row = driver
+                .inventory()
+                .text_runs()
+                .iter()
+                .find(|r| r.text.contains("clicked.txt"))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "\"clicked.txt\"'s row must be painted; painted: {:?}",
+                        driver.inventory().text_runs()
+                    )
+                })
+                .bounds;
+            driver.dispatch(quadraui::UiEvent::MouseDown {
+                widget: None,
+                button: quadraui::MouseButton::Right,
+                position: quadraui::Point::new(row.x, row.y),
+                modifiers: quadraui::Modifiers::default(),
+            });
+            assert!(
+                driver.screen_has("Open") && driver.screen_has("Side"),
+                "precondition: the clicked file's context menu must be open; \
+                 painted: {:?}",
+                driver.inventory().text_runs()
+            );
+            // idx 0, the menu's default highlight: "Open to the Side".
+            driver.press_named(NamedKey::Enter);
+            let after = count_clicked(driver);
+            assert!(
+                after >= before + 1,
+                "confirming 'Open to the Side' must open the right-clicked \
+                 file (\"clicked...\") in a second pane, painting its tab \
+                 label too; before={before} after={after}"
+            );
+            assert!(
+                driver.inventory().count("selected.txt") <= 1,
+                "the right-clicked file must open, not the tree's stale \
+                 selection — \"selected.txt\" must still only be the \
+                 sidebar row, never a second pane's tab"
             );
         },
     }
