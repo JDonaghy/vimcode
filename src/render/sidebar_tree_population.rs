@@ -430,12 +430,25 @@ pub fn populate_search_sidebar_system(engine: &Engine, root: &std::path::Path, t
 /// row data. Call once per frame before `tree_controller.render()` or
 /// `.handle()`.
 pub fn populate_explorer_tree_controller(engine: &Engine, theme: &Theme) {
+    // Computed before taking the mutable borrow below: `build_explorer_tree_rows`
+    // itself does a short-lived `engine.explorer_tree.borrow()` to read the
+    // live edit text for the icon (see its doc) — holding `borrow_mut()`
+    // across that call would panic the `RefCell`.
+    let tree_rows = build_explorer_tree_rows(&engine.explorer_rows, engine, theme);
     let mut tree = engine.explorer_tree.borrow_mut();
     tree.set_has_focus(engine.explorer_has_focus);
-    let tree_rows = build_explorer_tree_rows(&engine.explorer_rows, engine, theme);
     tree.set_rows(tree_rows);
 }
 
+/// Builds the explorer's painted rows from `rows`. The row currently open
+/// for inline edit (the placeholder row for a pending New File/Folder, or
+/// the row matching `engine.explorer_rename_target`) gets its icon glyph
+/// picked from the *live edit text* instead of its static `name` — so the
+/// icon updates as the user types or pastes a name, instead of staying
+/// whatever it was when the edit opened. A directory's icon never depends
+/// on the typed text (New Folder always shows the folder icon): a pending
+/// New Folder's placeholder row already carries `is_dir: true`, which the
+/// icon branch below checks before ever looking at any name.
 pub(crate) fn build_explorer_tree_rows(
     rows: &[ExplorerRow],
     engine: &Engine,
@@ -446,6 +459,22 @@ pub(crate) fn build_explorer_tree_rows(
     let (git_statuses, diag_counts) = engine.explorer_indicators();
     let err_fg = theme.diagnostic_error;
     let warn_fg = theme.diagnostic_warning;
+
+    let editing_row: Option<usize> = if engine.explorer_new_entry_pending.is_some() {
+        rows.iter().position(|r| r.is_placeholder)
+    } else {
+        engine
+            .explorer_rename_target
+            .as_ref()
+            .and_then(|target| rows.iter().position(|r| &r.path == target))
+    };
+    let editing_text: Option<String> = editing_row.and_then(|_| {
+        engine
+            .explorer_tree
+            .borrow()
+            .editing_text()
+            .map(str::to_string)
+    });
 
     let mut out: Vec<TreeRow> = Vec::with_capacity(rows.len());
     for (row_idx, row) in rows.iter().enumerate() {
@@ -493,11 +522,19 @@ pub(crate) fn build_explorer_tree_rows(
                 icons::FOLDER.fallback.to_string(),
             ))
         } else {
+            // While this row is the one being edited, pick the glyph from
+            // the live edit text instead of the row's (possibly stale, or
+            // for a brand new placeholder, always-empty) `name` — see this
+            // function's doc.
+            let name_for_icon: &str = match (editing_row, &editing_text) {
+                (Some(eidx), Some(text)) if eidx == row_idx => text.as_str(),
+                _ => row.name.as_str(),
+            };
             // Filename-matched first (`Dockerfile`, `.gitignore`, ...
             // -- `Path::extension()` is `None` for both a no-dot filename
             // and a leading-dot dotfile, so an extension-only lookup can
             // never badge either), falling back to the extension table.
-            let glyph = icons::file_icon_for_name(&row.name).to_string();
+            let glyph = icons::file_icon_for_name(name_for_icon).to_string();
             let file_icon = QIcon::new(glyph, ".".to_string());
             // Match the tab bar's filetype colour (`build_tab_bar_icons`
             // / `tab_icon_color`) so the same file gets the same glyph colour
@@ -506,7 +543,7 @@ pub(crate) fn build_explorer_tree_rows(
             // when disabled): with Nerd Fonts off, leave the icon uncoloured
             // rather than tinting the plain ASCII fallback glyph.
             let file_icon = if icons::nerd_fonts_enabled() {
-                file_icon.with_color(tab_icon_color(&row.name))
+                file_icon.with_color(tab_icon_color(name_for_icon))
             } else {
                 file_icon
             };

@@ -2030,6 +2030,14 @@ pub struct ExplorerRow {
     pub path: PathBuf,
     pub is_dir: bool,
     pub is_expanded: bool,
+    /// A stand-in row for a pending New File/New Folder name, not a real
+    /// filesystem entry. `path` is a placeholder (the target parent
+    /// directory joined with a sentinel name) that must never be opened,
+    /// previewed, saved, deleted, renamed, dragged or watched — every call
+    /// site that acts on a row's `path` checks this flag first. A real file
+    /// that happens to share the sentinel name is an ordinary row with this
+    /// flag `false`.
+    pub is_placeholder: bool,
 }
 
 /// One panel in a VSCode-style editor-group split.
@@ -3959,8 +3967,15 @@ pub struct Engine {
     pub explorer_expanded: std::collections::HashSet<PathBuf>,
     /// When a new-file/folder inline edit is active, stores the parent
     /// directory and whether it's a folder.  Cleared on EditConfirmed /
-    /// EditCancelled.
+    /// EditCancelled. Mutually exclusive with `explorer_rename_target` —
+    /// at most one inline edit session is ever open.
     pub explorer_new_entry_pending: Option<(PathBuf, bool)>,
+    /// When an inline rename is active, the real path of the row being
+    /// renamed — the edit's identity, independent of whichever row index
+    /// that path happens to occupy once rows are rebuilt (e.g. another
+    /// entry created or deleted above it mid-edit). Cleared on
+    /// EditConfirmed / EditCancelled.
+    pub explorer_rename_target: Option<PathBuf>,
     /// Cached explorer rect from last render frame.
     pub explorer_tree_rect: std::cell::Cell<quadraui::Rect>,
     /// Cached viewport row count from last render frame.
@@ -5671,6 +5686,7 @@ impl Engine {
                 set
             },
             explorer_new_entry_pending: None,
+            explorer_rename_target: None,
             explorer_tree_rect: std::cell::Cell::new(quadraui::Rect::new(0.0, 0.0, 0.0, 0.0)),
             explorer_viewport_rows: std::cell::Cell::new(0),
             explorer_toolbar_hits: std::cell::RefCell::new(Vec::new()),

@@ -18361,6 +18361,7 @@ mod scrollbar_paint {
                 path: std::path::PathBuf::from(format!("file_{i:03}.rs")),
                 is_dir: false,
                 is_expanded: false,
+                is_placeholder: false,
             })
             .collect();
         engine

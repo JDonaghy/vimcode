@@ -621,6 +621,7 @@ mod mouse_drag_router_tests {
                 path: std::path::PathBuf::from("/tmp/afile"),
                 is_dir: false,
                 is_expanded: false,
+                is_placeholder: false,
             },
             crate::core::engine::ExplorerRow {
                 depth: 0,
@@ -628,6 +629,7 @@ mod mouse_drag_router_tests {
                 path: std::path::PathBuf::from("/tmp/adir"),
                 is_dir: true,
                 is_expanded: false,
+                is_placeholder: false,
             },
         ];
         let rect = quadraui::Rect::new(0.0, 0.0, 40.0, 10.0);

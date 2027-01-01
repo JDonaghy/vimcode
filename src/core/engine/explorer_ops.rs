@@ -20,28 +20,43 @@ impl Engine {
             self.settings.explorer_sort_case_insensitive,
             &self.settings.explorer_exclude,
         );
-        if let Some((ref parent_dir, _is_folder)) = self.explorer_new_entry_pending {
-            let insert_at = self
+        if let Some((parent_dir, is_folder)) = self.explorer_new_entry_pending.clone() {
+            match self
                 .explorer_rows
                 .iter()
-                .position(|r| r.is_dir && r.path == *parent_dir)
-                .map(|i| i + 1)
-                .unwrap_or(1);
-            self.explorer_rows.insert(
-                insert_at,
-                ExplorerRow {
-                    depth: self
-                        .explorer_rows
-                        .get(insert_at.saturating_sub(1))
-                        .map(|r| r.depth + 1)
-                        .unwrap_or(1),
-                    name: String::new(),
-                    path: parent_dir.join("__new__"),
-                    is_dir: false,
-                    is_expanded: false,
-                },
-            );
+                .position(|r| r.is_dir && r.path == parent_dir)
+            {
+                Some(parent_idx) => {
+                    let insert_at = parent_idx + 1;
+                    self.explorer_rows.insert(
+                        insert_at,
+                        ExplorerRow {
+                            depth: self.explorer_rows[parent_idx].depth + 1,
+                            name: String::new(),
+                            // A sentinel, never a real target: every call
+                            // site that could act on a row's `path` checks
+                            // `is_placeholder` first instead of this value.
+                            path: parent_dir.join("__new__"),
+                            is_dir: is_folder,
+                            is_expanded: false,
+                            is_placeholder: true,
+                        },
+                    );
+                }
+                None => {
+                    // The parent directory this entry was going to be
+                    // created in doesn't resolve to a row (deleted,
+                    // collapsed by a filter change, ...) — cancel instead
+                    // of silently inserting the placeholder at the
+                    // workspace root.
+                    self.explorer_new_entry_pending = None;
+                    self.message =
+                        "New entry cancelled: its folder doesn't exist anymore".to_string();
+                    self.explorer_tree.borrow_mut().cancel_editing();
+                }
+            }
         }
+        self.explorer_resync_edit_path();
         let mut tree = self.explorer_tree.borrow_mut();
         match tree.selected_row_index() {
             Some(idx) if idx >= self.explorer_rows.len() && !self.explorer_rows.is_empty() => {
@@ -51,6 +66,51 @@ impl Engine {
                 tree.set_selected_path(Some(vec![0]));
             }
             _ => {}
+        }
+    }
+
+    /// Re-point the open inline edit (if any) at whichever row index its
+    /// identity — the placeholder row for a pending New File/Folder, or the
+    /// real path for a rename — now occupies, after rows were just rebuilt.
+    /// The edit is keyed by that identity, not by row index, so an entry
+    /// inserted or removed above it mid-edit can never make a commit land
+    /// on the wrong file.
+    ///
+    /// The `None` arm below is rename-only in practice: the caller (this
+    /// function's own `explorer_rebuild_rows`) always inserts the
+    /// placeholder row for a still-pending new entry before reaching here,
+    /// or has already cleared `explorer_new_entry_pending` itself (with its
+    /// own message) when the parent directory is gone — so a pending new
+    /// entry's placeholder is always found. Only a rename's real path can
+    /// legitimately resolve to nothing (the file was deleted out from under
+    /// the edit), which is what the message below describes.
+    fn explorer_resync_edit_path(&mut self) {
+        if self.explorer_new_entry_pending.is_none() && self.explorer_rename_target.is_none() {
+            return;
+        }
+        let idx = if self.explorer_new_entry_pending.is_some() {
+            self.explorer_rows.iter().position(|r| r.is_placeholder)
+        } else {
+            let target = self.explorer_rename_target.as_ref().unwrap();
+            self.explorer_rows.iter().position(|r| &r.path == target)
+        };
+        match idx {
+            Some(idx) => {
+                self.explorer_tree
+                    .borrow_mut()
+                    .update_edit_path(vec![idx as u16]);
+            }
+            None => {
+                debug_assert!(
+                    self.explorer_new_entry_pending.is_none(),
+                    "a still-pending new entry's placeholder row must always \
+                     be found -- see this function's doc"
+                );
+                self.explorer_new_entry_pending = None;
+                self.explorer_rename_target = None;
+                self.message = "Edit cancelled: the renamed file no longer exists".to_string();
+                self.explorer_tree.borrow_mut().cancel_editing();
+            }
         }
     }
 
@@ -193,13 +253,14 @@ impl Engine {
                 ..
             } => {
                 let idx = path[0] as usize;
-                if idx < self.explorer_rows.len() {
-                    if self.explorer_rows[idx].is_dir {
-                        self.explorer_toggle_dir(idx);
-                    } else {
-                        let file_path = self.explorer_rows[idx].path.clone();
-                        self.open_file_preview(&file_path);
-                    }
+                let Some(idx) = self.explorer_resolve_edit_before_acting_on(idx) else {
+                    return true;
+                };
+                if self.explorer_rows[idx].is_dir {
+                    self.explorer_toggle_dir(idx);
+                } else {
+                    let file_path = self.explorer_rows[idx].path.clone();
+                    self.open_file_preview(&file_path);
                 }
                 true
             }
@@ -212,14 +273,15 @@ impl Engine {
         match event {
             TreeEvent::RowDoubleClicked { ref path } | TreeEvent::RowActivated { ref path } => {
                 let idx = path[0] as usize;
-                if idx < self.explorer_rows.len() {
-                    if self.explorer_rows[idx].is_dir {
-                        self.explorer_toggle_dir(idx);
-                    } else {
-                        let file_path = self.explorer_rows[idx].path.clone();
-                        self.open_file_in_tab(&file_path);
-                        self.explorer_has_focus = false;
-                    }
+                let Some(idx) = self.explorer_resolve_edit_before_acting_on(idx) else {
+                    return true;
+                };
+                if self.explorer_rows[idx].is_dir {
+                    self.explorer_toggle_dir(idx);
+                } else {
+                    let file_path = self.explorer_rows[idx].path.clone();
+                    self.open_file_in_tab(&file_path);
+                    self.explorer_has_focus = false;
                 }
                 true
             }
@@ -230,17 +292,19 @@ impl Engine {
             // label's one-click arity both ways.
             TreeEvent::RowToggleExpand { ref path } => {
                 let idx = path[0] as usize;
-                if idx < self.explorer_rows.len() && self.explorer_rows[idx].is_dir {
-                    self.explorer_toggle_dir(idx);
+                if let Some(idx) = self.explorer_resolve_edit_before_acting_on(idx) {
+                    if self.explorer_rows[idx].is_dir {
+                        self.explorer_toggle_dir(idx);
+                    }
                 }
                 true
             }
-            TreeEvent::RowRenameCommitted { ref path, ref text } => {
-                self.handle_explorer_edit_confirmed(path, text);
+            TreeEvent::RowRenameCommitted { ref text, .. } => {
+                self.explorer_finish_edit(text, true);
                 true
             }
             TreeEvent::RowRenameCancelled { .. } => {
-                self.handle_explorer_edit_cancelled();
+                self.explorer_cancel_pending_edit();
                 true
             }
             // Selection, scroll, rename keystrokes, other buttons and context
@@ -249,74 +313,199 @@ impl Engine {
         }
     }
 
-    fn handle_explorer_edit_confirmed(&mut self, path: &[u16], new_text: &str) {
+    /// Whether `idx` is the row index an inline edit is currently open on —
+    /// the placeholder row for a pending New File/Folder, or the row whose
+    /// path matches `explorer_rename_target`. Out of range is never "the
+    /// edited row".
+    fn explorer_row_is_being_edited(&self, idx: usize) -> bool {
+        let Some(row) = self.explorer_rows.get(idx) else {
+            return false;
+        };
+        if row.is_placeholder {
+            return self.explorer_new_entry_pending.is_some();
+        }
+        self.explorer_rename_target.as_deref() == Some(row.path.as_path())
+    }
+
+    /// A click/activation/toggle landed on row `idx`. If an inline edit is
+    /// open on a *different* row, resolve it first (commit a valid name,
+    /// cancel an empty or already-existing one) — "clicking elsewhere
+    /// commits or cancels, then the click does its normal job" — and
+    /// re-locate `idx`'s own path in case resolving shuffled the rows.
+    /// Returns `None` when there is nothing left for the caller to act on:
+    /// `idx` was out of range, the click landed on the row *being* edited
+    /// (stays in edit, no further action), or the clicked path doesn't
+    /// exist after resolving. Otherwise returns the (possibly new) index
+    /// of the row the caller should act on — guaranteed in range and not a
+    /// placeholder.
+    fn explorer_resolve_edit_before_acting_on(&mut self, idx: usize) -> Option<usize> {
+        if idx >= self.explorer_rows.len() || self.explorer_row_is_being_edited(idx) {
+            return None;
+        }
+        if self.explorer_rows[idx].is_placeholder {
+            // Can't happen alongside `explorer_row_is_being_edited` being
+            // false for a placeholder row (that only holds while a new
+            // entry is pending, which makes every placeholder row "the
+            // edited row") — guarded anyway since a placeholder must never
+            // be acted on.
+            return None;
+        }
+        if self.explorer_tree.borrow().is_editing() {
+            let target_path = self.explorer_rows[idx].path.clone();
+            self.explorer_resolve_pending_edit();
+            return self
+                .explorer_rows
+                .iter()
+                .position(|r| r.path == target_path && !r.is_placeholder);
+        }
+        Some(idx)
+    }
+
+    /// Resolve whatever inline edit is open — a pending New File/Folder
+    /// name, or an in-progress rename — exactly as a valid Enter would:
+    /// commits a valid, non-conflicting name, and cancels (with a message)
+    /// an empty or already-existing one. A no-op when nothing is open.
+    /// Called whenever explorer focus is about to move to anything else
+    /// (another row, the editor, another sidebar panel, the terminal),
+    /// so losing focus resolves the box instead of leaving it open.
+    pub fn explorer_resolve_pending_edit(&mut self) {
+        if self.explorer_new_entry_pending.is_none() && self.explorer_rename_target.is_none() {
+            return;
+        }
+        let text = self
+            .explorer_tree
+            .borrow()
+            .editing_text()
+            .unwrap_or_default()
+            .to_string();
+        self.explorer_finish_edit(&text, false);
+        self.explorer_tree.borrow_mut().cancel_editing();
+    }
+
+    /// Common tail of every way an inline edit session ends other than
+    /// Escape: an explicit Enter (`keep_open_on_conflict = true`, so an
+    /// already-existing name leaves the box open with a message instead of
+    /// discarding what the user typed), or losing focus / starting another
+    /// edit (`keep_open_on_conflict = false`, which cancels outright).
+    fn explorer_finish_edit(&mut self, new_text: &str, keep_open_on_conflict: bool) {
         let new_text = new_text.trim();
         if new_text.is_empty() {
-            self.handle_explorer_edit_cancelled();
+            self.explorer_cancel_pending_edit();
             return;
         }
 
-        if let Some((parent_dir, is_folder)) = self.explorer_new_entry_pending.take() {
+        if let Some((parent_dir, is_folder)) = self.explorer_new_entry_pending.clone() {
             let target = parent_dir.join(new_text);
             if target.exists() {
                 self.message = format!("'{}' already exists", new_text);
-            } else if is_folder {
+                if keep_open_on_conflict {
+                    self.explorer_rebuild_rows();
+                    self.explorer_reopen_new_entry_edit(new_text, is_folder);
+                } else {
+                    self.explorer_cancel_pending_edit();
+                }
+                return;
+            }
+            self.explorer_new_entry_pending = None;
+            if is_folder {
                 match std::fs::create_dir_all(&target) {
                     Ok(_) => self.message = format!("Created folder: {}", new_text),
                     Err(e) => self.message = format!("Error creating folder: {}", e),
                 }
+                self.explorer_rebuild_rows();
             } else if let Err(e) = target
                 .parent()
                 .map_or(Ok(()), std::fs::create_dir_all)
                 .and_then(|_| std::fs::File::create(&target).map(|_| ()))
             {
                 self.message = format!("Error creating file: {}", e);
+                self.explorer_rebuild_rows();
             } else {
                 self.message = format!("Created: {}", new_text);
                 self.explorer_rebuild_rows();
                 self.open_file_in_tab(&target);
                 self.explorer_has_focus = false;
-                return;
             }
-            self.explorer_rebuild_rows();
-        } else {
-            let idx = path[0] as usize;
-            if idx < self.explorer_rows.len() {
-                let old_path = self.explorer_rows[idx].path.clone();
-                match self.rename_file(&old_path, new_text) {
-                    Ok(()) => {
-                        self.message = format!("Renamed to '{}'", new_text);
-                        self.explorer_rebuild_rows();
-                    }
-                    Err(e) if e == Self::rename_conflict_message(new_text) => {
-                        self.message = e;
-                        self.explorer_rebuild_rows();
+        } else if let Some(old_path) = self.explorer_rename_target.clone() {
+            match self.rename_file(&old_path, new_text) {
+                Ok(()) => {
+                    self.explorer_rename_target = None;
+                    self.message = format!("Renamed to '{}'", new_text);
+                    self.explorer_rebuild_rows();
+                }
+                Err(e) if e == Self::rename_conflict_message(new_text) => {
+                    self.message = e;
+                    if keep_open_on_conflict {
                         // Keep the rename box open with what the user typed
-                        // instead of closing the edit session, so they can
-                        // pick a different name without restarting rename.
-                        let cursor = new_text.chars().count();
-                        self.explorer_tree.borrow_mut().start_editing(
-                            path.to_vec(),
-                            new_text.to_string(),
-                            cursor,
-                            None,
-                            None,
-                        );
-                        self.explorer_has_focus = true;
-                    }
-                    Err(e) => {
-                        self.message = e;
+                        // instead of discarding the edit session, so they
+                        // can pick a different name without restarting
+                        // rename. `explorer_rename_target` stays armed at
+                        // `old_path` (the rename failed, so that row is
+                        // still there under its old name) — no row-index
+                        // bookkeeping needed.
+                        self.explorer_rebuild_rows();
+                        self.explorer_reopen_rename_edit(&old_path, new_text);
+                    } else {
+                        self.explorer_rename_target = None;
                         self.explorer_rebuild_rows();
                     }
                 }
-            } else {
-                self.explorer_rebuild_rows();
+                Err(e) => {
+                    self.explorer_rename_target = None;
+                    self.message = e;
+                    self.explorer_rebuild_rows();
+                }
             }
         }
     }
 
-    fn handle_explorer_edit_cancelled(&mut self) {
+    /// Re-open the inline edit box for a pending New File/Folder at its
+    /// current row index, with `text` and the caret at its end — used after
+    /// a name-already-exists conflict on Enter, once rows have already been
+    /// rebuilt (so the placeholder row is definitely present).
+    fn explorer_reopen_new_entry_edit(&mut self, text: &str, is_folder: bool) {
+        let Some(idx) = self.explorer_rows.iter().position(|r| r.is_placeholder) else {
+            return;
+        };
+        let placeholder = if is_folder {
+            "New folder name..."
+        } else {
+            "New file name..."
+        };
+        let mut tree = self.explorer_tree.borrow_mut();
+        tree.set_selected_path(Some(vec![idx as u16]));
+        tree.start_editing(
+            vec![idx as u16],
+            text.to_string(),
+            text.len(),
+            None,
+            Some(placeholder.to_string()),
+        );
+    }
+
+    /// Re-open the inline rename box for `old_path` at its current row
+    /// index, with `text` and the caret at its end — used after a
+    /// name-already-exists conflict on Enter, once rows have already been
+    /// rebuilt. A no-op if `old_path` doesn't resolve to any row.
+    fn explorer_reopen_rename_edit(&mut self, old_path: &Path, text: &str) {
+        let Some(idx) = self.explorer_rows.iter().position(|r| r.path == old_path) else {
+            return;
+        };
+        self.explorer_tree.borrow_mut().start_editing(
+            vec![idx as u16],
+            text.to_string(),
+            text.len(),
+            None,
+            None,
+        );
+    }
+
+    /// Clear whatever inline edit's identity fields are set and rebuild
+    /// rows so a placeholder row (if any) disappears. Leaves `self.message`
+    /// alone — callers that want a message set it before calling this.
+    fn explorer_cancel_pending_edit(&mut self) {
         self.explorer_new_entry_pending = None;
+        self.explorer_rename_target = None;
         self.explorer_rebuild_rows();
     }
 
@@ -479,23 +668,24 @@ impl Engine {
     }
 
     pub fn dispatch_explorer_crud(&mut self, action: ExplorerAction) -> ExplorerKeyResult {
+        // Starting a New File, New Folder or Rename while one is already
+        // open first resolves the open one, exactly like a click elsewhere
+        // would — never stacks a second edit session on top of the first.
+        self.explorer_resolve_pending_edit();
+
         let idx = self
             .explorer_tree
             .borrow()
             .selected_row_index()
             .unwrap_or(0);
+        let selected_row = self.explorer_rows.get(idx).filter(|r| !r.is_placeholder);
 
         match action {
             ExplorerAction::NewFile | ExplorerAction::NewFolder => {
-                let target_dir = if idx < self.explorer_rows.len() {
-                    let p = &self.explorer_rows[idx].path;
-                    if p.is_dir() {
-                        p.clone()
-                    } else {
-                        p.parent().unwrap_or(&self.cwd).to_path_buf()
-                    }
-                } else {
-                    self.cwd.clone()
+                let target_dir = match selected_row {
+                    Some(row) if row.is_dir => row.path.clone(),
+                    Some(row) => row.path.parent().unwrap_or(&self.cwd).to_path_buf(),
+                    None => self.cwd.clone(),
                 };
                 let is_folder = action == ExplorerAction::NewFolder;
                 self.explorer_expanded.insert(target_dir.clone());
@@ -504,7 +694,7 @@ impl Engine {
                 let insert_idx = self
                     .explorer_rows
                     .iter()
-                    .position(|r| r.path.file_name().map(|n| n == "__new__").unwrap_or(false))
+                    .position(|r| r.is_placeholder)
                     .unwrap_or(0);
                 let tree_path = vec![insert_idx as u16];
                 let placeholder = if is_folder {
@@ -532,16 +722,18 @@ impl Engine {
                 self.explorer_has_focus = true;
             }
             ExplorerAction::Delete => {
-                if idx < self.explorer_rows.len() {
-                    let path = self.explorer_rows[idx].path.clone();
+                if let Some(row) = selected_row {
+                    let path = row.path.clone();
                     self.confirm_delete_file(&path);
                 }
             }
             ExplorerAction::Rename => {
-                if idx < self.explorer_rows.len() {
-                    let name = self.explorer_rows[idx].name.clone();
+                if let Some(row) = selected_row {
+                    let target_path = row.path.clone();
+                    let name = row.name.clone();
                     let stem_end = name.rfind('.').filter(|&i| i > 0).unwrap_or(name.len());
                     let tree_path = vec![idx as u16];
+                    self.explorer_rename_target = Some(target_path);
                     self.explorer_tree.borrow_mut().start_editing(
                         tree_path,
                         name,
@@ -555,8 +747,8 @@ impl Engine {
                 }
             }
             ExplorerAction::MoveFile => {
-                if idx < self.explorer_rows.len() {
-                    let path = self.explorer_rows[idx].path.clone();
+                if let Some(row) = selected_row {
+                    let path = row.path.clone();
                     let root = self.cwd.clone();
                     self.start_move_file_dialog(&path, &root);
                 }
@@ -634,6 +826,7 @@ pub fn build_explorer_rows(
         path: root.to_path_buf(),
         is_dir: true,
         is_expanded: root_expanded,
+        is_placeholder: false,
     });
     if root_expanded {
         collect_explorer_rows(
@@ -797,6 +990,7 @@ fn collect_explorer_rows(
             path: path.clone(),
             is_dir,
             is_expanded,
+            is_placeholder: false,
         });
         if is_expanded {
             collect_explorer_rows(
@@ -1167,7 +1361,7 @@ mod new_file_nested_path_tests {
     /// directory" — `File::create` alone never creates parent
     /// directories.
     ///
-    /// Drives `handle_explorer_edit_confirmed` directly (private to this
+    /// Drives `explorer_finish_edit` directly (private to this
     /// module) rather than through a `TreeController` event, the same
     /// way `explorer_exclude_tests` above reaches other private helpers
     /// in this file.
@@ -1183,13 +1377,209 @@ mod new_file_nested_path_tests {
 
         let mut engine = Engine::new_for_test();
         engine.explorer_new_entry_pending = Some((dir.clone(), false));
-        engine.handle_explorer_edit_confirmed(&[], "nested/made.txt");
+        engine.explorer_finish_edit("nested/made.txt", true);
 
         assert!(
             dir.join("nested").join("made.txt").exists(),
             "the nested file must be created, with its parent directory, \
              not fail silently; message was {:?}",
             engine.message
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod resync_and_placeholder_identity_tests {
+    use super::*;
+
+    /// `TreeHost::selected_row_index`/`explorer_rebuild_rows`'s own
+    /// out-of-range clamp match each selected path against the tree host's
+    /// *own* row cache (`TreeHost::set_rows`, normally kept in sync every
+    /// frame by `render::populate_explorer_tree_controller`), not against
+    /// `Engine::explorer_rows` directly. A bare engine test never paints a
+    /// frame, so that cache stays empty and every selection looks
+    /// out-of-range -- silently resetting to row 0 on every rebuild.
+    /// Priming it once with `count` generously-sized dummy rows (indexed
+    /// `[0]..[count]`, content irrelevant) keeps that clamp a no-op for the
+    /// rest of the test, the same way a real paint cycle would.
+    fn prime_tree_row_cache(engine: &Engine, count: usize) {
+        let rows: Vec<quadraui::TreeRow> = (0..count)
+            .map(|i| quadraui::TreeRow {
+                path: vec![i as u16],
+                indent: 0,
+                icon: None,
+                text: quadraui::StyledText::plain(String::new()),
+                badge: None,
+                is_expanded: None,
+                decoration: Default::default(),
+                edit: None,
+            })
+            .collect();
+        engine.explorer_tree.borrow_mut().set_rows(rows);
+    }
+
+    /// An inline rename must stay pointed at the file it was opened on even
+    /// when a row is inserted above it mid-edit (a sibling created on disk
+    /// while the box is open, then a rebuild): `explorer_resync_edit_path`
+    /// re-locates the edit by the renamed path's identity, not by its row
+    /// index, and re-points the tree host's own selection/edit state
+    /// (`TreeHost::update_edit_path`) to match.
+    #[test]
+    fn rename_edit_resyncs_to_correct_row_when_a_row_is_inserted_above_it() {
+        let dir = std::env::temp_dir().join(format!(
+            "vimcode_test_2352_resync_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("bbb_target2352");
+        std::fs::write(&target, "TARGET2352_CONTENT").unwrap();
+
+        let mut engine = Engine::new_for_test();
+        engine.cwd = dir.clone();
+        engine.explorer_expanded.insert(dir.clone());
+        engine.explorer_rebuild_rows();
+        let before_idx = engine
+            .explorer_rows
+            .iter()
+            .position(|r| r.path == target)
+            .expect("the target file must have its own row");
+
+        prime_tree_row_cache(&engine, 10);
+        engine.explorer_rename_target = Some(target.clone());
+        engine.explorer_tree.borrow_mut().start_editing(
+            vec![before_idx as u16],
+            "bbb_target2352".to_string(),
+            "bbb_target2352".len(),
+            None,
+            None,
+        );
+
+        // A sibling that sorts before the target is created on disk, then
+        // rows are rebuilt -- exactly what an auto-reveal or any other
+        // rebuild trigger does while the rename box stays open.
+        std::fs::write(dir.join("aaa_above2352"), "").unwrap();
+        engine.explorer_rebuild_rows();
+
+        let after_idx = engine
+            .explorer_rows
+            .iter()
+            .position(|r| r.path == target)
+            .expect("the target file must still have its own row");
+        assert_ne!(
+            before_idx, after_idx,
+            "precondition: the inserted sibling must have actually shifted \
+             the target's row index, or this test proves nothing"
+        );
+        assert_eq!(
+            engine.explorer_rename_target.as_deref(),
+            Some(target.as_path()),
+            "the rename's identity must survive the rebuild"
+        );
+        assert!(
+            engine.explorer_tree.borrow().is_editing(),
+            "the rename must still be open after the rebuild"
+        );
+        assert_eq!(
+            engine.explorer_tree.borrow().selected_path(),
+            Some(&vec![after_idx as u16]),
+            "the tree host's own edit/selection path must be re-pointed at \
+             the target's new row index, not left at its stale one"
+        );
+
+        // Committing now must rename the real target, not whatever row
+        // happens to sit at the stale pre-rebuild index.
+        engine.explorer_finish_edit("renamed2352", true);
+        assert!(
+            dir.join("renamed2352").is_file(),
+            "the target must be renamed to the committed name"
+        );
+        assert!(
+            !dir.join("bbb_target2352").exists(),
+            "the target's old name must no longer exist"
+        );
+        assert!(
+            dir.join("aaa_above2352").exists(),
+            "the unrelated sibling inserted above the target must be \
+             untouched by the rename"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A pending New File box open elsewhere in the same folder inserts a
+    /// placeholder row whose `path` is the same sentinel (`<dir>/__new__`)
+    /// a *real* file literally named `__new__` would have. Deleting the
+    /// real file must target its own row — guarded by `is_placeholder`,
+    /// not by path equality — never the placeholder's.
+    #[test]
+    fn delete_action_targets_the_real_row_even_when_a_placeholder_shares_its_sentinel_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "vimcode_test_2352_delete_real_dunder_new_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let real_dunder_new = dir.join("__new__");
+        std::fs::write(&real_dunder_new, "REAL_DUNDER_NEW_CONTENT").unwrap();
+
+        let mut engine = Engine::new_for_test();
+        engine.cwd = dir.clone();
+        engine.explorer_expanded.insert(dir.clone());
+        engine.explorer_rebuild_rows();
+        prime_tree_row_cache(&engine, 10);
+
+        // Open (and leave open) a New File box elsewhere in the folder --
+        // its placeholder row's `path` is the exact same sentinel path as
+        // the real file above.
+        engine.explorer_new_entry_pending = Some((dir.clone(), false));
+        engine.explorer_rebuild_rows();
+        let placeholder_idx = engine
+            .explorer_rows
+            .iter()
+            .position(|r| r.is_placeholder)
+            .expect("the pending New File must have inserted a placeholder row");
+        assert_eq!(
+            engine.explorer_rows[placeholder_idx].path, real_dunder_new,
+            "precondition: the placeholder's sentinel path collides with \
+             the real file's path, or this test proves nothing"
+        );
+
+        let real_idx = engine
+            .explorer_rows
+            .iter()
+            .position(|r| r.path == real_dunder_new && !r.is_placeholder)
+            .expect("the real file must have its own, non-placeholder row");
+        engine
+            .explorer_tree
+            .borrow_mut()
+            .set_selected_path(Some(vec![real_idx as u16]));
+
+        engine.dispatch_explorer_crud(ExplorerAction::Delete);
+
+        assert_eq!(
+            engine.pending_delete.as_deref(),
+            Some(real_dunder_new.as_path()),
+            "Delete must target the real file's own path, not the \
+             placeholder's"
+        );
+        // Starting Delete resolves the still-open, empty New File box first
+        // (`dispatch_explorer_crud`'s own doc), discarding it rather than
+        // creating a file literally named `__new__`.
+        assert!(
+            engine.explorer_new_entry_pending.is_none(),
+            "the pending New File box must have been resolved before acting \
+             on Delete"
+        );
+        assert!(
+            real_dunder_new.exists(),
+            "confirm_delete_file only stages the deletion (`pending_delete`) \
+             -- the real file itself must still exist on disk until a \
+             confirmation actually runs"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
