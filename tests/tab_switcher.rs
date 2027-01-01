@@ -180,3 +180,112 @@ fn tab_switcher_confirm_then_reopen_has_correct_mru() {
     // It should be the tab we just left
     assert_ne!(second_entry.1, switched_to_id);
 }
+
+// ── Cross-group tab moves keep MRU / nav-history consistent ─────────────────
+
+#[test]
+fn egmt_command_moves_active_tab_and_leaves_mru_successor_in_source() {
+    let mut e = engine_with("aa\n");
+    exec(&mut e, "tabnew"); // bb, idx 1
+    let bb_id = e.active_tab().id;
+    exec(&mut e, "tabnew"); // cc, idx 2
+    exec(&mut e, "tabnew"); // dd, idx 3 (active)
+    let dd_id = e.active_tab().id;
+    let left = e.active_group;
+
+    e.open_editor_group(vimcode_core::core::window::SplitDirection::Vertical);
+    let right = e.active_group;
+    e.focus_other_group();
+    assert_eq!(e.active_group, left);
+
+    e.goto_tab(1); // bb active again
+    assert_eq!(e.active_tab().id, bb_id);
+    exec(&mut e, "tabnew"); // ee, idx 4 (active)
+    let ee_id = e.active_tab().id;
+
+    // Drive the move through the `:EditorGroupMoveTab` / `:egmt` command
+    // route (`move_tab_to_other_group`), not the engine method directly.
+    exec(&mut e, "EditorGroupMoveTab");
+
+    assert_eq!(
+        e.active_group, right,
+        "the command route must focus the destination group"
+    );
+    assert_eq!(
+        e.active_tab().id,
+        ee_id,
+        "the moved tab (ee) must still be the active one, now under `right`"
+    );
+    let left_group = &e.editor_groups[&left];
+    let left_active_id = left_group.tabs[left_group.active_tab].id;
+    assert_eq!(
+        left_active_id, bb_id,
+        "the source group must fall back to its most-recently-used \
+         remaining tab (bb), not dd (last-in-bar)"
+    );
+    assert_ne!(left_active_id, dd_id);
+
+    assert!(
+        e.tab_mru.iter().all(|&(g, t)| !(t == ee_id && g == left)),
+        "ee's tab_mru entry must be rekeyed to `right`, not left stale \
+         under the group it was moved out of: {:?}",
+        e.tab_mru
+    );
+}
+
+#[test]
+fn moving_the_last_tab_out_of_a_group_leaves_no_stale_mru_or_nav_history_entries() {
+    let mut e = engine_with("aa\n");
+    exec(&mut e, "tabnew"); // bb, idx 1 (active)
+    let left = e.active_group;
+    let aa_id = e.active_group().tabs[0].id;
+    let bb_id = e.active_tab().id;
+
+    // Populate tab_nav_history with entries for both of left's tabs before
+    // either one ever leaves the group.
+    e.goto_tab(0); // aa active — pushes (left, aa_id)
+    e.goto_tab(1); // bb active — pushes (left, bb_id)
+
+    e.open_editor_group(vimcode_core::core::window::SplitDirection::Vertical);
+    let right = e.active_group;
+    e.focus_other_group();
+    assert_eq!(e.active_group, left);
+
+    // Move bb (active) out first; aa (the successor) stays in `left`.
+    e.move_tab_to_target_group(left, 1, right);
+    assert!(
+        e.editor_groups.contains_key(&left),
+        "aa must still be in left"
+    );
+    e.focus_other_group();
+    assert_eq!(e.active_group, left);
+
+    // Move the last remaining tab (aa) out too — `left` must close.
+    let aa_idx = e.active_group().active_tab;
+    e.move_tab_to_target_group(left, aa_idx, right);
+
+    assert!(
+        !e.editor_groups.contains_key(&left),
+        "the emptied source group must be closed"
+    );
+    assert!(
+        e.tab_mru.iter().all(|&(g, _)| g != left),
+        "no tab_mru entry may still reference the removed group: {:?}",
+        e.tab_mru
+    );
+    assert!(
+        e.tab_nav_history.iter().all(|&(g, _)| g != left),
+        "no tab_nav_history entry may still reference the removed group: {:?}",
+        e.tab_nav_history
+    );
+    // Both aa and bb must still be reachable under `right` — the close
+    // must not have thrown away the tabs it just received.
+    assert!(
+        e.tab_mru.iter().any(|&(g, t)| g == right && t == aa_id),
+        "aa's tab_mru entry must have been rekeyed to `right`, not dropped"
+    );
+    assert!(
+        e.tab_mru.iter().any(|&(g, t)| g == right && t == bb_id),
+        "bb's tab_mru entry must have been rekeyed to `right`, not dropped"
+    );
+}

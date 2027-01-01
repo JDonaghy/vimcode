@@ -1169,6 +1169,273 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// GTK twins of three of the driver tests in `app_on_tui_tests.rs`'s
+    /// `move_tab_to_another_group_2365` module, covering cross-group tab
+    /// moves. See that module's doc for why each fixture file paints a
+    /// unique marker instead of generic filler (so "which file is showing"
+    /// reads straight off rendered editor pane text).
+    mod move_tab_to_another_group_2365 {
+        use super::*;
+
+        fn marker_file(dir: &std::path::Path, stem: &str, marker: &str) -> std::path::PathBuf {
+            let path = dir.join(format!("{stem}2365.txt"));
+            std::fs::write(&path, format!("{marker}\n")).unwrap();
+            path
+        }
+
+        /// Builds `left` with tabs `aa`/`bb`/`cc`/`dd` (in that order, `dd`
+        /// active) and `right`, a second group created via
+        /// `open_editor_group` (so its sole starting tab is a clone view of
+        /// `dd`, under a different `TabId`/`WindowId`).
+        fn fixture(
+            dir: &std::path::Path,
+        ) -> (
+            Engine,
+            crate::core::window::GroupId,
+            crate::core::window::GroupId,
+        ) {
+            let aa = marker_file(dir, "aa", "AAAA_MARK");
+            let bb = marker_file(dir, "bb", "BBBB_MARK");
+            let cc = marker_file(dir, "cc", "CCCC_MARK");
+            let dd = marker_file(dir, "dd", "DDDD_MARK");
+
+            let mut engine = Engine::new();
+            engine.settings.breadcrumbs = false; // see `group_tab_rect`
+            engine
+                .open_file_with_mode(&aa, crate::core::engine::OpenMode::Permanent)
+                .unwrap();
+            engine.new_tab(Some(&bb));
+            engine.new_tab(Some(&cc));
+            engine.new_tab(Some(&dd));
+            let left = engine.active_group;
+
+            engine.open_editor_group(SplitDirection::Vertical);
+            let right = engine.active_group;
+            engine.focus_other_group();
+            assert_eq!(
+                engine.active_group, left,
+                "sanity: with exactly two groups, focus_other_group must \
+                 land back on `left`"
+            );
+            (engine, left, right)
+        }
+
+        fn drag<A: AppLogic>(driver: &mut GtkDriver<A>, from: (f32, f32), to: (f32, f32)) {
+            driver.mouse_down(from.0, from.1);
+            driver.mouse_move(to.0, to.1);
+            driver.mouse_move(to.0, to.1);
+            driver.mouse_up(to.0, to.1);
+        }
+
+        /// Absolute pixel bounds of tab `tab_idx` in `group_id`'s own tab
+        /// bar, via `GroupTabBar::hit_regions` — the same resolved layout
+        /// production click routing hit-tests against. Mirrors
+        /// `app_on_tui_tests.rs`'s `group_tab_rect`, needed for the same
+        /// reason: with two groups, every tab's label paints on the same
+        /// screen row, so a bare `find_bounds`/`screen_contains` search for
+        /// a label cloned into both groups (the `open_editor_group` clone
+        /// tab) always resolves to whichever one paints first/leftmost.
+        ///
+        /// Requires `engine.settings.breadcrumbs = false` (as `fixture`
+        /// sets): with it on, the reserved space above the window content
+        /// is the tab row *plus* the breadcrumb row, not just the tab row.
+        fn group_tab_rect(
+            h: &Harness<impl AppLogic>,
+            group_id: crate::core::window::GroupId,
+            tab_idx: usize,
+        ) -> (f32, f32, f32, f32) {
+            let line_height = h
+                .painted_line_height
+                .get()
+                .expect("a frame must have painted with a known line height");
+            let char_width = h
+                .painted_char_width
+                .get()
+                .expect("a frame must have painted with a known char width");
+            let tab_row_h = crate::render::tab_row_height_px(line_height);
+            let layout = h.screen_layout.borrow();
+            let layout = layout.as_ref().expect("a frame must have been painted");
+            let gtb = layout
+                .group_tab_bars
+                .iter()
+                .find(|gtb| gtb.group_id == group_id)
+                .expect("the group must have its own tab bar entry");
+            let vt = gtb
+                .hit_regions
+                .visible_tabs
+                .iter()
+                .find(|vt| vt.tab_idx == tab_idx)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "tab {tab_idx} must be visible (not scrolled off) in \
+                         group {group_id:?}'s own tab bar"
+                    )
+                });
+            // `vt.bounds` is in char-CELL units (backend-neutral — see
+            // `build_screen_layout.rs`'s `GroupTabBar` construction), so the
+            // x axis must be scaled back up to pixels by `char_width`. The
+            // single row's height in cell units is always `1.0`; scale that
+            // up to the real pixel tab-row height rather than using it as a
+            // pixel value directly.
+            let bar_top = gtb.bounds.y - tab_row_h;
+            (
+                gtb.bounds.x as f32 + vt.bounds.x * char_width as f32,
+                bar_top as f32,
+                vt.bounds.width * char_width as f32,
+                tab_row_h as f32,
+            )
+        }
+
+        /// Case 1 (GTK twin of the TUI test of the same name): viewing
+        /// `bb`, opening `ee`, then dragging `ee` (the active tab) into
+        /// another group must leave `left` showing `bb` — the
+        /// most-recently-used tab besides `ee` itself — not whichever tab
+        /// happened to be last in the bar.
+        #[test]
+        fn dragging_the_active_tab_to_another_group_leaves_its_mru_successor_visible_in_source_on_gtk(
+        ) {
+            let dir = std::env::temp_dir().join(format!(
+                "vimcode_test_2365_gtk_active_drag_{}_{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+
+            let (mut engine, left, right) = fixture(&dir);
+            engine.goto_tab(1); // "View bb"
+            let ee = marker_file(&dir, "ee", "EEEE_MARK");
+            engine.new_tab(Some(&ee)); // "Open ee"
+            assert_eq!(engine.active_group, left);
+            let ee_idx = engine.active_group().active_tab; // 4
+
+            // Wide enough that both groups' tab bars show all 5/1 tabs
+            // without scrolling — see `wide_harness`'s TUI twin for why the
+            // narrow default harness size isn't enough here.
+            let mut h = harness(engine, 2600, 900);
+            h.driver.render();
+            // The first render reports the real tab-bar pixel width back
+            // into the engine (`set_tab_scroll_offset`); a second render
+            // lets the resulting scroll offset actually bring the active
+            // tab (`ee`, opened after 4 others) into view.
+            h.driver.render();
+
+            let (ex, ey, ew, eh) = group_tab_rect(&h, left, ee_idx);
+            let (dx, dy, dw, dh) = group_tab_rect(&h, right, 0);
+            let from = (ex + ew / 2.0, ey + eh / 2.0);
+            let to = (dx + dw * 0.75, dy + dh / 2.0);
+            drag(&mut h.driver, from, to);
+            h.driver.render();
+
+            assert!(
+                h.driver.screen_contains("BBBB_MARK"),
+                "left must fall back to its most-recently-used remaining \
+                 tab (bb) once ee is dragged out; painted texts: {:?}",
+                h.driver.painted_texts()
+            );
+            assert!(
+                !h.driver.screen_contains("DDDD_MARK"),
+                "left must NOT show dd (last-in-bar, not most-recently-used) \
+                 after the drag; painted texts: {:?}",
+                h.driver.painted_texts()
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// Case 2 (GTK twin): dragging a **background** tab (`aa`, not the
+        /// active one) out of a group must leave that group showing the
+        /// exact same active tab it had before — here `cc` — regardless of
+        /// where the removed tab sat in the bar.
+        #[test]
+        fn dragging_a_background_tab_to_another_group_leaves_the_active_tab_unchanged_on_gtk() {
+            let dir = std::env::temp_dir().join(format!(
+                "vimcode_test_2365_gtk_background_drag_{}_{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+
+            let (mut engine, left, right) = fixture(&dir);
+            engine.goto_tab(2); // "With cc showing"
+            assert_eq!(engine.active_group().active_tab, 2);
+
+            let mut h = harness(engine, 1400, 900);
+            h.driver.render();
+
+            let (ax, ay, aw, ah) = group_tab_rect(&h, left, 0); // aa
+            let (dx, dy, dw, dh) = group_tab_rect(&h, right, 0); // dd clone
+            let from = (ax + aw / 2.0, ay + ah / 2.0);
+            let to = (dx + dw * 0.75, dy + dh / 2.0);
+            drag(&mut h.driver, from, to);
+            h.driver.render();
+
+            assert!(
+                h.driver.screen_contains("CCCC_MARK"),
+                "left must keep showing cc — dragging a background tab (aa) \
+                 must never change which tab is active; painted texts: {:?}",
+                h.driver.painted_texts()
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// Case 4 (GTK twin): clicking into another group's pane body must
+        /// count as using that group's active tab — the next Ctrl+Tab list
+        /// must list it first, the same way a tab-bar click already does.
+        #[test]
+        fn clicking_into_another_groups_pane_marks_its_tab_most_recently_used_on_gtk() {
+            let dir = std::env::temp_dir().join(format!(
+                "vimcode_test_2365_gtk_click_focus_mru_{}_{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+
+            let (engine, left, right) = fixture(&dir);
+            assert_eq!(engine.active_group, left);
+
+            let mut h = harness(engine, 1400, 900);
+            h.driver.render();
+
+            let window_b = h
+                .engine
+                .borrow()
+                .editor_groups
+                .get(&right)
+                .unwrap()
+                .active_tab()
+                .active_window;
+            let rect = h
+                .screen_layout
+                .borrow()
+                .as_ref()
+                .and_then(|s| s.windows.iter().find(|w| w.window_id == window_b))
+                .map(|w| w.rect)
+                .expect("group right's window must have painted a rect");
+            let x = (rect.x + rect.width / 2.0) as f32;
+            let y = (rect.y + rect.height / 2.0) as f32;
+            h.driver.click(x, y);
+            h.driver.render();
+
+            assert_eq!(
+                h.engine.borrow().active_group,
+                right,
+                "precondition: clicking right's pane body must focus it"
+            );
+            assert_eq!(
+                h.engine.borrow().tab_mru.first().map(|&(g, _)| g),
+                Some(right),
+                "clicking into right's pane body must mark its tab as most \
+                 recently used, the same way a tab-bar click does"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     /// Harness smoke: the real `App` + the *live* `ShellConfig` construct and
     /// paint a first frame with no display attached. The GTK twin of the TUI's
     /// `shell_app_constructs_via_driver_with_shell`.
