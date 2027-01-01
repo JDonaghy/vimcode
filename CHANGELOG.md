@@ -6,15 +6,38 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This file starts with v0.15.1; earlier releases are not backfilled (see `git
 log` for that history).
 
-`## [Unreleased]` is where changelog discipline begins: every PR from this
-point forward that changes user-visible behaviour adds a bullet here, in the
-same PR. `.github/workflows/release.yml` reads this file's `## [X.Y.Z]`
-section to build the GitHub release notes for that version — a release with
-no matching section fails the release job before anything is published (see
-`scripts/release_notes.py`).
+`## [Unreleased]
+### Added
+- Local history: vimcode keeps timestamped copies of a file each time you save
+  it, and before it is reloaded from disk or discarded. `:LocalHistory` (**File:
+  Local History…** in the palette) lists them with a diff and restores one as an
+  undoable, unsaved change, even for a file that has been deleted. Copies are
+  kept for 30 days in `local_history/` in vimcode's config directory. **They
+  contain the full text of your files**; turn this off with
+  `:set nolocalhistory`. `localhistorymaxentries` and `localhistorymaxfilesize`
+  set the limits.
+- `undoreload` option: the largest buffer, in lines, whose reload from disk can
+  be undone (default 10000).
+- Palette commands **Go: Next Recently Used Tab** and **Go: Previous Recently
+  Used Tab**, also `:TabSwitcherNext` and `:TabSwitcherPrev`.
+- Experimental: `:set vscode_engine=shadow` checks quadraui's shared editing
+  engine against vimcode's own in VS Code mode, as `vim_engine=shadow` does for
+  Vim mode. `:VscodeShadowReport` shows how often they differed. The default is
+  still `builtin`. Differences are logged to `vscode_shadow/differences.jsonl`
+  in vimcode's data directory. **That log contains text from the files you
+  edit**; vimcode never uploads it.
 
-## [Unreleased]
 ### Changed
+- `Ctrl+Tab` and `Ctrl+Shift+Tab` switch tabs on every press, in the order you
+  last used them, with the list shown over the editor. The list closes after
+  about a second, or when you press another key, which then works as normal.
+  `Escape` returns to the tab you started from.
+- `Alt+t` no longer opens the recent-tabs list, because Alt+T opens the Terminal
+  menu. It still steps through a list that is already open. Where a terminal
+  cannot send `Ctrl+Tab`, use `g<Tab>` or `:tabs`.
+- Discarding or reverting changes in Source Control keeps a copy in local history
+  first. If a file cannot be copied, vimcode says so and asks again.
+- New app icon.
 - quadraui and quadraui-lua bumped from 0.26 to 0.27. In the terminal, the
   theme's background now fills every cell, including on terminals set to be
   transparent. AI chat messages in the GUI are indented under their sender's
@@ -22,6 +45,34 @@ no matching section fails the release job before anything is published (see
 - `:set vim_engine=shadow` now passes `textwidth`, `autoindent`, `smarttab`
   and `softtabstop` to the shared engine, so it reports fewer false
   differences.
+
+### Fixed
+- **Data loss:** reloading a file that changed on disk can be undone with `u`.
+  It used to wipe the undo history, so text overwritten by another program could
+  not be recovered. This also covers `:e!`, project-wide replace and Source
+  Control discard and revert.
+- **Data loss:** renaming a file or folder in the explorer onto a name that is
+  already taken is refused, and moving a file onto an existing one asks first and
+  sends the old file to the trash. Both used to overwrite it silently.
+- **Data loss:** "Discard all" no longer reloads open files it did not discard,
+  which dropped their unsaved edits.
+- Renaming or moving a folder updates the files open from inside it, so `:w`
+  saves to the new location.
+- Explorer: clicking away from the New File, New Folder or Rename box finishes the
+  edit. The box used to stay open, and clicking it could create a file named
+  `__new__`.
+- Explorer: files created, deleted or renamed by other programs show up without
+  clicking the folder. A file deleted while open stays open, marked "(deleted)".
+- Explorer: `F2`, `Delete` and the other shortcuts listed in its right-click menu
+  work while the explorer has focus.
+- Explorer: New File and New Folder from the right-click menu use the folder you
+  clicked, not the one selected earlier.
+- Moving a tab to another group leaves the original group on its most recently
+  used tab, or on the same tab if you moved a background one. The moved tab keeps
+  its place in the recent-tabs list and in back/forward history.
+
+### Reproduced, not yet fixed
+- Windows GUI: the window cannot be dragged with the mouse (#1661).
 
 ## [0.18.0] - 2026-12-29
 ### Added
