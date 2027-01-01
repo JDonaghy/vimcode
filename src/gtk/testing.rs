@@ -1176,6 +1176,7 @@ mod tests {
     /// reads straight off rendered editor pane text).
     mod move_tab_to_another_group_2365 {
         use super::*;
+        use quadraui::testing::ConformanceDriver;
 
         fn marker_file(dir: &std::path::Path, stem: &str, marker: &str) -> std::path::PathBuf {
             let path = dir.join(format!("{stem}2365.txt"));
@@ -1225,6 +1226,56 @@ mod tests {
             driver.mouse_move(to.0, to.1);
             driver.mouse_move(to.0, to.1);
             driver.mouse_up(to.0, to.1);
+        }
+
+        /// Type a `:` command and `Enter` — the real input path, mirroring
+        /// `app_on_tui_tests.rs`'s `type_command`.
+        fn type_command<A: AppLogic>(driver: &mut GtkDriver<A>, cmd: &str) {
+            driver.type_char(':');
+            driver.type_text(cmd);
+            driver.press_named(quadraui::NamedKey::Enter);
+        }
+
+        /// Press the real `Ctrl+Tab` chord to open the tab switcher, render,
+        /// then return which of `needles` paints first (top row) among
+        /// those that appear *after* the popup's own `"Open Tabs"` title in
+        /// [`GtkDriver::painted_texts`]'s paint-order record.
+        ///
+        /// Never reads `Engine::tab_mru` directly. GTK has no character
+        /// grid to index popup rows by line number the way
+        /// `TuiDriver::screen` does, and `find_bounds`/`find` only ever
+        /// return the *first* painted match — the tab bar's own copy of the
+        /// same filename, painted earlier in the frame than the popup's
+        /// overlay, not the switcher row this needs. Scanning
+        /// `painted_texts()` for the text *after* the title's one and only
+        /// occurrence lands on the popup's own rows instead.
+        fn open_switcher_and_read_row_order<A: AppLogic>(
+            driver: &mut GtkDriver<A>,
+            needles: &[&str],
+        ) -> Vec<String> {
+            driver.dispatch(quadraui::UiEvent::KeyPressed {
+                key: quadraui::Key::Named(quadraui::NamedKey::Tab),
+                modifiers: quadraui::Modifiers {
+                    ctrl: true,
+                    ..quadraui::Modifiers::default()
+                },
+                repeat: false,
+            });
+            driver.render();
+            let texts = driver.painted_texts();
+            let title_idx = texts
+                .iter()
+                .position(|t| t.contains("Open Tabs"))
+                .expect("the tab-switcher popup must paint its title");
+            let mut order = Vec::new();
+            for &t in &texts[title_idx + 1..] {
+                for &needle in needles {
+                    if t.contains(needle) && !order.iter().any(|o: &String| o == needle) {
+                        order.push(needle.to_string());
+                    }
+                }
+            }
+            order
         }
 
         /// Absolute pixel bounds of tab `tab_idx` in `group_id`'s own tab
@@ -1294,8 +1345,11 @@ mod tests {
         #[test]
         fn dragging_the_active_tab_to_another_group_leaves_its_mru_successor_visible_in_source_on_gtk(
         ) {
-            let dir = std::env::temp_dir().join(format!(
-                "vimcode_test_2365_gtk_active_drag_{}_{:?}",
+            // A short `/tmp/...` dir, not `std::env::temp_dir()` — see
+            // `clicking_into_another_groups_pane_marks_its_tab_most_recently_used_on_gtk`'s
+            // own doc for why a long path hides every switcher row.
+            let dir = std::path::PathBuf::from(format!(
+                "/tmp/vc2365_gtk_active_drag_{}_{:?}",
                 std::process::id(),
                 std::thread::current().id()
             ));
@@ -1338,6 +1392,22 @@ mod tests {
                 "left must NOT show dd (last-in-bar, not most-recently-used) \
                  after the drag; painted texts: {:?}",
                 h.driver.painted_texts()
+            );
+
+            // The move itself focuses `ee`, so it must paint as the very
+            // top (most recently used) row of the real Ctrl+Tab switcher,
+            // and `bb` — `left`'s own successor, already the
+            // most-recently-used survivor in `left` from the earlier
+            // `goto_tab(1)` — must paint directly under it, proving the
+            // move didn't disturb its standing.
+            let rows =
+                open_switcher_and_read_row_order(&mut h.driver, &["ee2365.txt", "bb2365.txt"]);
+            assert_eq!(
+                rows,
+                vec!["ee2365.txt".to_string(), "bb2365.txt".to_string()],
+                "ee must paint as the switcher's top row right after the \
+                 move focused it, with bb — left's own MRU successor — \
+                 directly under it; rows:\n{rows:?}"
             );
 
             let _ = std::fs::remove_dir_all(&dir);
@@ -1384,18 +1454,38 @@ mod tests {
         /// Case 4 (GTK twin): clicking into another group's pane body must
         /// count as using that group's active tab — the next Ctrl+Tab list
         /// must list it first, the same way a tab-bar click already does.
+        ///
+        /// Gives `right` a freshly-opened, uniquely-named tab (`ee`) rather
+        /// than relying on `fixture`'s own clone-of-`dd` starting tab: that
+        /// clone shares `dd`'s exact display name, which would make a
+        /// painted-text assertion ambiguous about *which* `dd`-labelled row
+        /// it's reading.
+        ///
+        /// Uses a short `/tmp/...` dir, not `std::env::temp_dir()`: on
+        /// macOS that resolves to a long `/var/folders/.../T/` prefix,
+        /// long enough that the switcher's per-row detail column (the
+        /// tab's full path, right-aligned) reserves so much width that the
+        /// item's own filename span never paints at all, per
+        /// `quadraui::gtk::list`'s `text_right_limit` guard — see
+        /// `engine_with_many_file_tabs`'s own doc for the same rule.
         #[test]
         fn clicking_into_another_groups_pane_marks_its_tab_most_recently_used_on_gtk() {
-            let dir = std::env::temp_dir().join(format!(
-                "vimcode_test_2365_gtk_click_focus_mru_{}_{:?}",
+            let dir = std::path::PathBuf::from(format!(
+                "/tmp/vc2365_gtk_click_focus_mru_{}_{:?}",
                 std::process::id(),
                 std::thread::current().id()
             ));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
 
-            let (engine, left, right) = fixture(&dir);
+            let (mut engine, left, right) = fixture(&dir);
+            let ee = marker_file(&dir, "ee", "EEEE_MARK");
+            engine.focus_other_group(); // -> right
+            assert_eq!(engine.active_group, right);
+            engine.new_tab(Some(&ee)); // right's active tab is now unique
+            engine.focus_other_group(); // -> back to left, dd unchanged
             assert_eq!(engine.active_group, left);
+            engine.goto_tab(2); // left active -> cc, demoting ee
 
             let mut h = harness(engine, 1400, 900);
             h.driver.render();
@@ -1425,11 +1515,114 @@ mod tests {
                 right,
                 "precondition: clicking right's pane body must focus it"
             );
+
+            // Switch back to `left` via an already-correct path (not under
+            // test here) so the switcher's own "force current tab to
+            // front" behavior — which would otherwise put `ee` at the top
+            // regardless of whether the click above touched MRU — lands on
+            // `cc` instead, leaving `ee` vs `dd`'s relative order exactly
+            // as the click left it.
+            h.engine.borrow_mut().focus_other_group();
+
+            // The real Ctrl+Tab switcher, not `Engine::tab_mru` directly,
+            // must list `ee` — right's active tab, freshly focused by the
+            // click — directly ahead of `dd`, which nothing since the
+            // click has touched.
+            let rows =
+                open_switcher_and_read_row_order(&mut h.driver, &["ee2365.txt", "dd2365.txt"]);
             assert_eq!(
-                h.engine.borrow().tab_mru.first().map(|&(g, _)| g),
-                Some(right),
+                rows,
+                vec!["ee2365.txt".to_string(), "dd2365.txt".to_string()],
                 "clicking into right's pane body must mark its tab as most \
-                 recently used, the same way a tab-bar click does"
+                 recently used, the same way a tab-bar click does — ee \
+                 must paint directly ahead of dd in the switcher; rows:\n{rows:?}"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// Case 3 (GTK twin): a tab dragged into another group must keep
+        /// its place in back/forward navigation history under its new
+        /// group. Mirrors `app_on_tui_tests.rs`'s
+        /// `moved_tab_keeps_its_place_in_back_forward_history_after_a_drag_via_driver`.
+        #[test]
+        fn moved_tab_keeps_its_place_in_back_forward_history_after_a_drag_on_gtk() {
+            // Short `/tmp/...` dir, not `std::env::temp_dir()` — see
+            // `clicking_into_another_groups_pane_marks_its_tab_most_recently_used_on_gtk`'s
+            // own doc for why a long path hides every switcher row.
+            let dir = std::path::PathBuf::from(format!(
+                "/tmp/vc2365_gtk_nav_history_survives_{}_{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+
+            let (mut engine, left, right) = fixture(&dir);
+            engine.goto_tab(0); // aa — pushed to nav history
+            engine.goto_tab(1); // bb — pushed to nav history
+            let ee = marker_file(&dir, "ee", "EEEE_MARK");
+            engine.new_tab(Some(&ee)); // ee active; new_tab never pushes
+            let ee_idx = engine.active_group().active_tab; // 4
+            engine.goto_tab(0); // aa again — pushed, so it sits right
+                                // before ee's own entry below
+            engine.goto_tab(ee_idx); // ee — explicitly navigated to,
+                                     // pushed while still under `left`
+            assert_eq!(engine.active_group, left);
+            assert_eq!(engine.active_group().active_tab, ee_idx);
+
+            let mut h = harness(engine, 2600, 900);
+            h.driver.render();
+            h.driver.render();
+
+            let (ex, ey, ew, eh) = group_tab_rect(&h, left, ee_idx);
+            let (dx, dy, dw, dh) = group_tab_rect(&h, right, 0);
+            let from = (ex + ew / 2.0, ey + eh / 2.0);
+            let to = (dx + dw * 0.75, dy + dh / 2.0);
+            drag(&mut h.driver, from, to);
+            h.driver.render();
+
+            // Sanity: the drag itself landed ee in `right`.
+            assert!(
+                h.driver.screen_contains("EEEE_MARK"),
+                "precondition: right must show ee right after the drag; \
+                 painted texts: {:?}",
+                h.driver.painted_texts()
+            );
+
+            type_command(&mut h.driver, "navback"); // -> aa (AAAA_MARK)
+            assert!(
+                h.driver.screen_contains("AAAA_MARK"),
+                "precondition: :navback must land on aa's entry, the one \
+                 recorded right before ee's own; painted texts: {:?}",
+                h.driver.painted_texts()
+            );
+
+            type_command(&mut h.driver, "navforward"); // -> ee, now in `right`
+
+            assert!(
+                h.driver.screen_contains("EEEE_MARK"),
+                ":navforward must return to ee's history entry, which now \
+                 lives in right — not silently no-op because the entry \
+                 still named left's now-stale GroupId; painted texts: {:?}",
+                h.driver.painted_texts()
+            );
+            assert_eq!(
+                h.engine.borrow().active_group,
+                right,
+                ":navforward landing on ee must also focus right, the \
+                 group ee's entry was rekeyed to"
+            );
+
+            // `:navforward` landing on ee also focuses it, so the real
+            // Ctrl+Tab switcher must paint it above aa too.
+            let rows =
+                open_switcher_and_read_row_order(&mut h.driver, &["ee2365.txt", "aa2365.txt"]);
+            assert_eq!(
+                rows,
+                vec!["ee2365.txt".to_string(), "aa2365.txt".to_string()],
+                ":navforward landing on ee must paint it above aa in the \
+                 switcher; rows:\n{rows:?}"
             );
 
             let _ = std::fs::remove_dir_all(&dir);

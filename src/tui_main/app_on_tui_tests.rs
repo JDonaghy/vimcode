@@ -9868,6 +9868,29 @@ mod tests {
                 driver.mouse_up(to.0, to.1);
             }
 
+            /// Press the real `Ctrl-W` chord followed by `ch` — the
+            /// window-command prefix dispatch `handle_normal_key` uses for
+            /// every `Ctrl-W` motion (`Ctrl-W h/j/k/l/p/...`), e.g.
+            /// `ctrl_w(driver, 'l')` for `Ctrl-W l`.
+            fn ctrl_w(
+                driver: &mut quadraui::tui::testing::TuiDriver<impl quadraui::AppLogic>,
+                ch: char,
+            ) {
+                driver.dispatch(quadraui::UiEvent::KeyPressed {
+                    key: quadraui::Key::Char('w'),
+                    modifiers: quadraui::Modifiers {
+                        ctrl: true,
+                        ..quadraui::Modifiers::default()
+                    },
+                    repeat: false,
+                });
+                driver.dispatch(quadraui::UiEvent::KeyPressed {
+                    key: quadraui::Key::Char(ch),
+                    modifiers: quadraui::Modifiers::default(),
+                    repeat: false,
+                });
+            }
+
             /// Absolute screen bounds of tab `tab_idx` in `group_id`'s own
             /// tab bar, via `GroupTabBar::hit_regions` — the same resolved
             /// layout production click routing hit-tests against.
@@ -9911,6 +9934,68 @@ mod tests {
                     vt.bounds.width,
                     vt.bounds.height,
                 )
+            }
+
+            /// Press the real `Ctrl+Tab` chord to open (or advance within)
+            /// the tab switcher, render, and return its painted item rows
+            /// in on-screen top-to-bottom order.
+            ///
+            /// Reads the popup's own border row — where `"Open Tabs"`
+            /// overlays, found via `find_bounds` — and walks down
+            /// `row_count` screen lines from just below it, one line per
+            /// item (`TabSwitcherSizing::line_h` is exactly one cell row in
+            /// the TUI). Deliberately never touches `Engine::tab_mru`: the
+            /// point is to prove what the popup actually painted, the same
+            /// way `group_tab_rect`/`screen_contains` do for the tab bar
+            /// and editor pane elsewhere in this module.
+            fn open_switcher_and_read_rows(
+                driver: &mut quadraui::tui::testing::TuiDriver<impl quadraui::AppLogic>,
+                row_count: usize,
+            ) -> Vec<String> {
+                driver.dispatch(quadraui::UiEvent::KeyPressed {
+                    key: quadraui::Key::Named(quadraui::NamedKey::Tab),
+                    modifiers: quadraui::Modifiers {
+                        ctrl: true,
+                        ..quadraui::Modifiers::default()
+                    },
+                    repeat: false,
+                });
+                driver.render();
+                let title = driver
+                    .find_bounds("Open Tabs")
+                    .expect("the tab-switcher popup must paint its title");
+                let screen = driver.screen();
+                let lines: Vec<&str> = screen.lines().collect();
+                let first_row = title.y as usize + 1;
+                (0..row_count)
+                    .map(|i| lines.get(first_row + i).copied().unwrap_or("").to_string())
+                    .collect()
+            }
+
+            /// Absolute pixel bounds of `group_id`'s active window's
+            /// content area (the editor pane itself, below the tab bar) —
+            /// the same rect `compute_drop_zone`'s edge-vs-center math
+            /// works against, via the real painted layout.
+            fn group_window_rect(
+                h: &crate::harness::ConformanceHarness<
+                    quadraui::tui::testing::TuiDriver<impl quadraui::AppLogic>,
+                >,
+                group_id: crate::core::window::GroupId,
+            ) -> crate::core::window::WindowRect {
+                let window_id = h
+                    .engine
+                    .borrow()
+                    .editor_groups
+                    .get(&group_id)
+                    .unwrap()
+                    .active_tab()
+                    .active_window;
+                h.screen_layout
+                    .borrow()
+                    .as_ref()
+                    .and_then(|s| s.windows.iter().find(|w| w.window_id == window_id))
+                    .map(|w| w.rect)
+                    .expect("group's window must have painted a rect")
             }
 
             /// Case 1: viewing `bb`, opening `ee`, then dragging `ee` (the
@@ -9963,6 +10048,24 @@ mod tests {
                      most-recently-used) after the drag; screen:\n{screen}"
                 );
 
+                // The move itself focuses `ee`, so it must paint as the very
+                // top (most recently used) row of the real Ctrl+Tab
+                // switcher, and `bb` — `left`'s own successor, already the
+                // most-recently-used survivor in `left` from the earlier
+                // `goto_tab(1)` — must paint directly under it, proving the
+                // move didn't disturb its standing.
+                let rows = open_switcher_and_read_rows(&mut h.driver, 6);
+                assert!(
+                    rows[0].contains("ee2365.txt"),
+                    "ee must paint as the switcher's top row right after \
+                     the move focused it; rows:\n{rows:?}"
+                );
+                assert!(
+                    rows[1].contains("bb2365.txt"),
+                    "bb — left's own MRU successor — must paint as the \
+                     switcher's second row; rows:\n{rows:?}"
+                );
+
                 let _ = std::fs::remove_dir_all(&dir);
             }
 
@@ -10005,6 +10108,264 @@ mod tests {
                     screen.contains("CCCC_MARK"),
                     "left must keep showing cc — dragging a background tab \
                      (aa) must never change which tab is active; screen:\n{screen}"
+                );
+
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+
+            /// Case 2b: dragging a **background** tab that sits to the
+            /// *right* of the active one (`dd`, index 3, while `cc`, index
+            /// 2, is active) must also leave the active tab unchanged.
+            /// `remove_tab_for_move` only shifts the active index left when
+            /// the removed tab sat to its left — `dd` never did, but a
+            /// regression that shifted unconditionally (or shifted right
+            /// too) would still break this.
+            #[test]
+            fn dragging_a_background_tab_to_the_right_of_active_leaves_the_active_tab_unchanged_via_driver(
+            ) {
+                let dir = std::env::temp_dir().join(format!(
+                    "vimcode_test_2365_right_of_active_drag_{}_{:?}",
+                    std::process::id(),
+                    std::thread::current().id()
+                ));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+
+                let (mut engine, left, right) = fixture(&dir);
+                engine.goto_tab(2); // "With cc showing"
+                assert_eq!(engine.active_group().active_tab, 2);
+
+                let mut h = wide_harness(engine);
+
+                let (sx, sy, sw, sh) = group_tab_rect(&h, left, 3); // dd — right of active cc
+                let (tx, ty, tw, th) = group_tab_rect(&h, right, 0); // dd clone
+                let from = (sx + sw / 2.0, sy + sh / 2.0);
+                let to = (tx + tw * 0.75, ty + th / 2.0);
+                drag(&mut h.driver, from, to);
+
+                let screen = h.driver.screen();
+                assert!(
+                    screen.contains("CCCC_MARK"),
+                    "left must keep showing cc — dragging dd (to the right \
+                     of the active tab) must never change which tab is \
+                     active; screen:\n{screen}"
+                );
+
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+
+            /// Acceptance item: a drop onto a split **edge**, not a tab or
+            /// a pane's center, must route through `move_tab_to_new_split`
+            /// — a distinct production path from every other case in this
+            /// module, which all drop onto a tab-bar position. Drags `ee`
+            /// (active, opened after viewing `bb`) onto the rightmost 20%
+            /// of `right`'s content area — `quadraui::compute_drop_zone`'s
+            /// own edge-zone width — which resolves to
+            /// `DropZone::Split(right, Vertical, false)`, creating a brand
+            /// new third group rather than joining `right`.
+            #[test]
+            fn dragging_a_tab_onto_a_split_edge_creates_a_new_group_via_driver() {
+                let dir = std::env::temp_dir().join(format!(
+                    "vimcode_test_2365_split_edge_drag_{}_{:?}",
+                    std::process::id(),
+                    std::thread::current().id()
+                ));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+
+                let (mut engine, left, right) = fixture(&dir);
+                engine.goto_tab(1); // "View bb"
+                let ee = marker_file(&dir, "ee", "EEEE_MARK");
+                engine.new_tab(Some(&ee)); // "Open ee"
+                assert_eq!(engine.active_group, left);
+                let ee_idx = engine.active_group().active_tab; // 4
+
+                let mut h = wide_harness(engine);
+
+                let (ex, ey, ew, eh) = group_tab_rect(&h, left, ee_idx);
+                let target = group_window_rect(&h, right);
+                let edge_w = ((target.width * 0.2).max(3.0)).min(target.width / 2.0);
+                let from = (ex + ew / 2.0, ey + eh / 2.0);
+                let to = (
+                    (target.x + target.width - edge_w / 2.0) as f32,
+                    (target.y + target.height / 2.0) as f32,
+                );
+                drag(&mut h.driver, from, to);
+
+                let screen = h.driver.screen();
+                assert!(
+                    screen.contains("EEEE_MARK"),
+                    "ee must still be reachable — now in a brand new third \
+                     group; screen:\n{screen}"
+                );
+                assert!(
+                    screen.contains("BBBB_MARK"),
+                    "left must fall back to its most-recently-used \
+                     remaining tab (bb); screen:\n{screen}"
+                );
+                assert_eq!(
+                    h.screen_layout
+                        .borrow()
+                        .as_ref()
+                        .map(|s| s.group_tab_bars.len()),
+                    Some(3),
+                    "an edge drop must create a brand new third group \
+                     rather than joining `right`"
+                );
+
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+
+            /// Acceptance item: a drop onto another group's pane **body**
+            /// (its content area, not its tab bar) must move the tab there
+            /// too — `quadraui::compute_drop_zone`'s `Center` zone, which
+            /// `resolve_tab_drop` maps to the same `MoveToPane` instruction
+            /// a tab-bar drop produces, but through a different geometry
+            /// path (`Center` vs `TabReorder`) worth its own coverage.
+            #[test]
+            fn dragging_a_tab_onto_another_groups_pane_body_moves_it_there_via_driver() {
+                let dir = std::env::temp_dir().join(format!(
+                    "vimcode_test_2365_pane_body_drag_{}_{:?}",
+                    std::process::id(),
+                    std::thread::current().id()
+                ));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+
+                let (mut engine, left, right) = fixture(&dir);
+                engine.goto_tab(1); // "View bb"
+                let ee = marker_file(&dir, "ee", "EEEE_MARK");
+                engine.new_tab(Some(&ee)); // "Open ee"
+                assert_eq!(engine.active_group, left);
+                let ee_idx = engine.active_group().active_tab; // 4
+
+                let mut h = wide_harness(engine);
+
+                let (ex, ey, ew, eh) = group_tab_rect(&h, left, ee_idx);
+                let target = group_window_rect(&h, right);
+                let from = (ex + ew / 2.0, ey + eh / 2.0);
+                let to = (
+                    (target.x + target.width / 2.0) as f32,
+                    (target.y + target.height / 2.0) as f32,
+                );
+                drag(&mut h.driver, from, to);
+
+                let screen = h.driver.screen();
+                assert!(
+                    screen.contains("EEEE_MARK"),
+                    "ee must now show in right's pane body; screen:\n{screen}"
+                );
+                assert!(
+                    screen.contains("BBBB_MARK"),
+                    "left must fall back to its most-recently-used \
+                     remaining tab (bb); screen:\n{screen}"
+                );
+                assert_eq!(
+                    h.engine.borrow().active_group,
+                    right,
+                    "the move must focus right"
+                );
+
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+
+            /// Acceptance item: the last tab out of a group via a real
+            /// drag (not `move_tab_to_target_group` called directly) must
+            /// close the now-empty source group, leaving only the
+            /// destination group's tab bar painted.
+            #[test]
+            fn dragging_the_last_tab_out_of_a_group_closes_it_via_driver() {
+                let dir = std::env::temp_dir().join(format!(
+                    "vimcode_test_2365_last_tab_drag_{}_{:?}",
+                    std::process::id(),
+                    std::thread::current().id()
+                ));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+
+                let aa = marker_file(&dir, "aa", "AAAA_MARK");
+                let bb = marker_file(&dir, "bb", "BBBB_MARK");
+
+                let mut engine = plain_engine();
+                engine.settings.breadcrumbs = false;
+                engine
+                    .open_file_with_mode(&aa, crate::core::engine::OpenMode::Permanent)
+                    .unwrap();
+                let left = engine.active_group;
+                engine.open_editor_group(SplitDirection::Vertical);
+                let right = engine.active_group;
+                engine.new_tab(Some(&bb)); // right: [clone_aa, bb], active bb
+                engine.focus_other_group(); // back to left, sole tab aa
+                assert_eq!(engine.active_group, left);
+                assert_eq!(engine.active_group().tabs.len(), 1);
+
+                let mut h = wide_harness(engine);
+
+                let (ax, ay, aw, ah) = group_tab_rect(&h, left, 0); // aa, left's only tab
+                let (tx, ty, tw, th) = group_tab_rect(&h, right, 0); // clone_aa
+                let from = (ax + aw / 2.0, ay + ah / 2.0);
+                let to = (tx + tw * 0.75, ty + th / 2.0);
+                drag(&mut h.driver, from, to);
+
+                assert_eq!(
+                    h.screen_layout
+                        .borrow()
+                        .as_ref()
+                        .map(|s| s.group_tab_bars.len()),
+                    Some(1),
+                    "the emptied source group must stop painting its own \
+                     tab bar once its last tab is dragged out"
+                );
+                let screen = h.driver.screen();
+                assert!(
+                    screen.contains("AAAA_MARK"),
+                    "aa must still be reachable, now under right; \
+                     screen:\n{screen}"
+                );
+
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+
+            /// Acceptance item: the `:EditorGroupMoveTab` (`:egmt`) command
+            /// route (`Engine::move_tab_to_other_group`) through the real
+            /// `:` command line, not the engine method called directly —
+            /// same successor/MRU guarantees as a drag, driven by a
+            /// keyboard-only command instead of a mouse gesture.
+            #[test]
+            fn editor_group_move_tab_command_leaves_its_mru_successor_visible_in_source_via_driver()
+            {
+                let dir = std::env::temp_dir().join(format!(
+                    "vimcode_test_2365_egmt_command_{}_{:?}",
+                    std::process::id(),
+                    std::thread::current().id()
+                ));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+
+                let (mut engine, left, right) = fixture(&dir);
+                engine.goto_tab(1); // "View bb"
+                let ee = marker_file(&dir, "ee", "EEEE_MARK");
+                engine.new_tab(Some(&ee)); // "Open ee", active
+                assert_eq!(engine.active_group, left);
+
+                let mut h = wide_harness(engine);
+
+                type_command(&mut h.driver, "EditorGroupMoveTab");
+
+                let screen = h.driver.screen();
+                assert!(
+                    screen.contains("EEEE_MARK"),
+                    "ee must now show under right; screen:\n{screen}"
+                );
+                assert!(
+                    screen.contains("BBBB_MARK"),
+                    "left must fall back to its most-recently-used \
+                     remaining tab (bb); screen:\n{screen}"
+                );
+                assert_eq!(
+                    h.engine.borrow().active_group,
+                    right,
+                    "the command route must focus the destination group"
                 );
 
                 let _ = std::fs::remove_dir_all(&dir);
@@ -10102,12 +10463,41 @@ mod tests {
                      group ee's entry was rekeyed to"
                 );
 
+                // `:navforward` landing on ee also focuses it, so the real
+                // Ctrl+Tab switcher must paint it as the top row too.
+                let rows = open_switcher_and_read_rows(&mut h.driver, 6);
+                assert!(
+                    rows[0].contains("ee2365.txt"),
+                    ":navforward landing on ee must paint it as the \
+                     switcher's top row; rows:\n{rows:?}"
+                );
+
                 let _ = std::fs::remove_dir_all(&dir);
             }
 
             /// Case 4: clicking into another group's pane body must count
             /// as using that group's active tab — the next Ctrl+Tab list
             /// must list it first, the same way a tab-bar click already does.
+            ///
+            /// Gives `right` a freshly-opened, uniquely-named tab (`ee`)
+            /// rather than relying on `fixture`'s own clone-of-`dd` starting
+            /// tab: that clone shares `dd`'s exact display name, which
+            /// would make a painted-text assertion ambiguous about *which*
+            /// `dd`-labelled row it's reading.
+            ///
+            /// Opening the real switcher *immediately* after the click
+            /// can't tell fixed from unfixed on its own —
+            /// `Engine::open_tab_switcher` unconditionally forces whichever
+            /// tab is active to the very top row regardless of whether the
+            /// click itself touched the MRU. The tell is the row right
+            /// after it: `goto_tab(2)` (to `cc`) before the click demotes
+            /// `ee` two slots down; a direct `focus_other_group()` call
+            /// after the click (back to `left`, still showing `cc`, itself
+            /// already covered elsewhere) re-fronts `cc` either way, but
+            /// only a real touch on `ee` *at click time* keeps it sitting
+            /// directly underneath — without it, `ee` stays buried behind
+            /// `dd` (last touched by the earlier `focus_other_group` in
+            /// `fixture`/setup, before the click).
             #[test]
             fn clicking_into_another_groups_pane_marks_its_tab_most_recently_used_via_driver() {
                 let dir = std::env::temp_dir().join(format!(
@@ -10118,8 +10508,14 @@ mod tests {
                 let _ = std::fs::remove_dir_all(&dir);
                 std::fs::create_dir_all(&dir).unwrap();
 
-                let (engine, left, right) = fixture(&dir);
+                let (mut engine, left, right) = fixture(&dir);
+                let ee = marker_file(&dir, "ee", "EEEE_MARK");
+                engine.focus_other_group(); // -> right
+                assert_eq!(engine.active_group, right);
+                engine.new_tab(Some(&ee)); // right's active tab is now unique
+                engine.focus_other_group(); // -> back to left, dd unchanged
                 assert_eq!(engine.active_group, left);
+                engine.goto_tab(2); // left active -> cc, demoting ee
 
                 let mut h = wide_harness(engine);
 
@@ -10148,11 +10544,91 @@ mod tests {
                     right,
                     "precondition: clicking right's pane body must focus it"
                 );
-                assert_eq!(
-                    h.engine.borrow().tab_mru.first().map(|&(g, _)| g),
-                    Some(right),
+
+                // Focus left again directly (not under test — already
+                // covered by `focus_other_group`'s own call sites
+                // elsewhere) so the switcher's forced "current tab first"
+                // correction lands on `cc`, not `ee`, and the row right
+                // after `cc` is the real tell.
+                h.engine.borrow_mut().focus_other_group();
+
+                // The real Ctrl+Tab switcher, not `Engine::tab_mru`
+                // directly, must list `ee` right behind `cc` — ahead of
+                // `dd`, which nothing since `fixture`'s own setup touched.
+                let rows = open_switcher_and_read_rows(&mut h.driver, 6);
+                assert!(
+                    rows[1].contains("ee2365.txt"),
                     "clicking into right's pane body must mark its tab as \
-                     most recently used, the same way a tab-bar click does"
+                     most recently used, the same way a tab-bar click \
+                     does — it must paint directly behind cc in the \
+                     switcher, ahead of dd; rows:\n{rows:?}"
+                );
+
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+
+            /// Case 5: `Ctrl-W` motions that cross editor groups (`h`/`j`/
+            /// `k`/`l`, reached from `focus_window_direction`) must also
+            /// mark the newly focused tab as most recently used, the same
+            /// way a tab-bar click or pane-body click already does.
+            ///
+            /// Opening the real Ctrl+Tab switcher *right after* the
+            /// `Ctrl-W` motion can't tell fixed from unfixed on its own —
+            /// `Engine::open_tab_switcher` unconditionally forces whichever
+            /// tab is active to the very top row, so that row alone is
+            /// always correct either way. The tell is the *next* row
+            /// down: a second `Ctrl-W` back to `left` (landing back on the
+            /// unchanged `bb`) forces `bb` to the top in both the fixed and
+            /// unfixed cases, but only a real intermediate touch on
+            /// `right`'s tab (`ee`) during the first `Ctrl-W` keeps it
+            /// sitting directly underneath — without it, `ee`'s entry never
+            /// moved, so `left`'s own `dd` (last touched by the earlier
+            /// `goto_tab` setup, before either `Ctrl-W`) still paints
+            /// second instead.
+            #[test]
+            fn ctrl_w_motion_into_another_group_marks_its_tab_most_recently_used_via_driver() {
+                let dir = std::env::temp_dir().join(format!(
+                    "vimcode_test_2365_ctrl_w_focus_mru_{}_{:?}",
+                    std::process::id(),
+                    std::thread::current().id()
+                ));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+
+                let (mut engine, left, right) = fixture(&dir);
+                let ee = marker_file(&dir, "ee", "EEEE_MARK");
+                engine.focus_other_group(); // -> right
+                assert_eq!(engine.active_group, right);
+                engine.new_tab(Some(&ee)); // right's active tab is now unique
+                engine.focus_other_group(); // -> back to left, dd unchanged
+                assert_eq!(engine.active_group, left);
+                engine.goto_tab(1); // left active -> bb
+                assert_eq!(engine.active_group().active_tab, 1);
+
+                let mut h = wide_harness(engine);
+
+                ctrl_w(&mut h.driver, 'l'); // left -> right, focuses ee
+                assert_eq!(
+                    h.engine.borrow().active_group,
+                    right,
+                    "precondition: Ctrl-W l must focus right"
+                );
+
+                ctrl_w(&mut h.driver, 'h'); // right -> left, back to bb
+                assert_eq!(
+                    h.engine.borrow().active_group,
+                    left,
+                    "precondition: Ctrl-W h must focus left again"
+                );
+
+                let rows = open_switcher_and_read_rows(&mut h.driver, 6);
+                assert!(
+                    rows[1].contains("ee2365.txt"),
+                    "Ctrl-W l into right must mark ee as most recently \
+                     used at the moment it was focused, so it paints as \
+                     the switcher's second row (right behind bb, the tab \
+                     Ctrl-W h returned to) instead of losing its place to \
+                     dd; rows:\n{rows:?}"
                 );
 
                 let _ = std::fs::remove_dir_all(&dir);
