@@ -519,3 +519,110 @@ fn palette_ex_commands_cycle_the_tab_switcher() {
         "the palette must expose a 'Go: Previous Recently Used Tab' entry"
     );
 }
+
+#[test]
+fn alt_t_continues_an_already_open_cycle_via_route_alt_key() {
+    let mut e = engine_with("a\n");
+    exec(&mut e, "tabnew"); // tab 1 (active)
+
+    // Ctrl+Tab opens the cycle and lands on tab 0.
+    e.handle_key("Tab", None, true);
+    assert!(e.tab_switcher_open);
+    assert_eq!(e.active_group().active_tab, 0);
+
+    // Alt+t continues the already-open cycle forward, wrapping back to
+    // tab 1 — it must be claimed (`Handled`), not fall through to the
+    // Terminal menu's own Alt+T mnemonic.
+    let outcome = vimcode_core::render::route_alt_key(&mut e, "t", Some('t'), false, false, true);
+    assert_eq!(
+        outcome,
+        vimcode_core::render::AltKeyOutcome::Handled,
+        "Alt+t must be claimed while the switcher is already open"
+    );
+    assert_eq!(
+        e.active_group().active_tab,
+        1,
+        "Alt+t must cycle forward exactly like Ctrl+Tab"
+    );
+
+    // Alt+Shift+t cycles backward.
+    let outcome = vimcode_core::render::route_alt_key(&mut e, "T", Some('T'), true, false, true);
+    assert_eq!(outcome, vimcode_core::render::AltKeyOutcome::Handled);
+    assert_eq!(e.active_group().active_tab, 0);
+}
+
+#[test]
+fn route_alt_key_does_not_claim_alt_t_while_switcher_closed() {
+    // With the switcher closed, Alt+T must fall through so the
+    // menu-bar-reveal shim and `AppMenu` intercept (ahead of this rung in
+    // `App::handle_dispatch`) can open the "Terminal" menu — see
+    // `render::tab_switcher_claims_alt_chord`'s own doc.
+    let mut e = engine_with("a\n");
+    exec(&mut e, "tabnew");
+    assert!(!e.tab_switcher_open);
+
+    let outcome = vimcode_core::render::route_alt_key(&mut e, "t", Some('t'), false, false, true);
+    assert_eq!(
+        outcome,
+        vimcode_core::render::AltKeyOutcome::Fallthrough,
+        "Alt+t must not open the switcher cold — that would steal the \
+         chord from the Terminal menu's own Alt+T mnemonic"
+    );
+    assert!(!e.tab_switcher_open);
+}
+
+#[test]
+fn colon_tabs_enter_switches_to_the_highlighted_row() {
+    let mut e = engine_with("a\n");
+    exec(&mut e, "tabnew"); // tab 1 (active)
+    let before = e.active_group().active_tab;
+    assert_eq!(before, 1);
+
+    // `:tabs` only highlights the second MRU row; it must not switch yet.
+    e.open_tab_switcher();
+    assert!(e.tab_switcher_open);
+    assert_eq!(e.tab_switcher_selected, 1);
+    assert_eq!(
+        e.active_group().active_tab,
+        before,
+        "open_tab_switcher must not switch the active tab itself"
+    );
+
+    // Enter must switch to the highlighted row and commit it, exactly as
+    // the old confirm-on-Enter behavior did.
+    press_key(&mut e, "Return");
+    assert!(!e.tab_switcher_open);
+    assert_eq!(
+        e.active_group().active_tab,
+        0,
+        "Enter must switch to the row :tabs highlighted, not leave the \
+         editor on the tab it was opened from"
+    );
+}
+
+#[test]
+fn colon_tabs_then_tab_then_escape_restores_the_origin() {
+    let mut e = engine_with("a\n");
+    exec(&mut e, "tabnew"); // tab 1 (active), origin for this test
+    let origin = e.active_group().active_tab;
+
+    e.open_tab_switcher();
+    assert!(e.tab_switcher_open);
+
+    // A plain Tab inside a `:tabs`-opened popup cycles and switches,
+    // exactly like the Ctrl+Tab-opened case.
+    press_key(&mut e, "Tab");
+    assert_ne!(e.active_group().active_tab, origin);
+
+    // Escape must restore the tab `:tabs` was run from, not just close
+    // the popup in place — `open_tab_switcher` must arm
+    // `tab_switcher_origin` the same way `tab_switcher_cycle`'s cold
+    // start does.
+    press_key(&mut e, "Escape");
+    assert!(!e.tab_switcher_open);
+    assert_eq!(
+        e.active_group().active_tab,
+        origin,
+        "Escape after :tabs + Tab must restore the tab :tabs was opened from"
+    );
+}
