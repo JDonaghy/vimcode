@@ -5975,14 +5975,21 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("marker.txt"), "hello").unwrap();
+        // The menu is opened on `sub`, nested under the workspace root, not
+        // the root itself — the root's own menu omits Delete entirely
+        // (#2354 item 4), which would leave `selected_idx` 8 pointing at
+        // nothing.
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("marker.txt"), "hello").unwrap();
 
         let mut engine = Engine::new_for_test();
         engine.settings.use_nerd_fonts = Some(false);
         engine.cwd = dir.clone();
+        engine.explorer_expanded.insert(dir.clone());
         engine.explorer_rebuild_rows();
         engine.session.explorer_visible = true;
-        engine.open_explorer_context_menu(dir, true, 5, 5);
+        engine.open_explorer_context_menu(sub, true, 5, 5);
         // "Delete" is the 9th (idx 8) item of a folder's context menu —
         // see `Engine::open_explorer_context_menu`'s `is_dir` branch.
         engine.context_menu.as_mut().unwrap().selected = 8;

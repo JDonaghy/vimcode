@@ -6369,13 +6369,19 @@ pub(crate) const DEEP_EXPLORER_TARGET: &str = "zz_target_dir";
 mod issue_1418_explorer_context_menu {
     use super::*;
 
-    /// Build an engine with one folder (`root`, containing `marker.txt`)
-    /// already shown in an open, populated explorer sidebar, with its
-    /// context menu already open and `selected_idx` already highlighted —
-    /// one of the 9 items `Engine::open_explorer_context_menu`'s `is_dir`
-    /// branch builds, in that fixed order (0 new_file, 1 new_folder,
-    /// 2 reveal, 3 open_terminal, 4 find_in_folder, 5 copy_path,
-    /// 6 copy_relative_path, 7 rename, 8 delete).
+    /// Build an engine with one folder (`sub`, containing `marker.txt`,
+    /// nested one level under the workspace root) already shown in an
+    /// open, populated explorer sidebar, with `sub`'s own context menu
+    /// already open and `selected_idx` already highlighted — one of the 9
+    /// items `Engine::open_explorer_context_menu`'s `is_dir` branch builds,
+    /// in that fixed order (0 new_file, 1 new_folder, 2 reveal,
+    /// 3 open_terminal, 4 find_in_folder, 5 copy_path, 6 copy_relative_path,
+    /// 7 rename, 8 delete).
+    ///
+    /// The menu is opened on `sub`, not the workspace root itself — the
+    /// root's own menu omits Rename/Delete (#2354 item 4), which would
+    /// leave `selected_idx` 7/8 pointing at nothing for the `delete`/`rename`
+    /// callers below.
     fn engine_with_folder_ctx_menu(tag: &str, selected_idx: usize) -> crate::core::Engine {
         let dir = std::env::temp_dir().join(format!(
             "vimcode_test_1418_ctxmenu_{tag}_{}_{:?}",
@@ -6384,11 +6390,14 @@ mod issue_1418_explorer_context_menu {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("marker.txt"), "hello").unwrap();
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("marker.txt"), "hello").unwrap();
 
         let mut engine = crate::core::Engine::new_for_test();
         engine.settings.use_nerd_fonts = Some(false);
         engine.cwd = dir.clone();
+        engine.explorer_expanded.insert(dir.clone());
         engine.explorer_rebuild_rows();
         engine.session.explorer_visible = true;
         // `session.explorer_visible` alone leaves the shadow `engine.app_shell`'s
@@ -6400,7 +6409,7 @@ mod issue_1418_explorer_context_menu {
         engine.app_shell.show_panel(&quadraui::WidgetId::new(
             crate::core::engine::sidebar::PANEL_EXPLORER,
         ));
-        engine.open_explorer_context_menu(dir, true, 5, 5);
+        engine.open_explorer_context_menu(sub, true, 5, 5);
         engine.context_menu.as_mut().unwrap().selected = selected_idx;
         engine
     }
@@ -6421,21 +6430,23 @@ mod issue_1418_explorer_context_menu {
         engine: engine_with_folder_ctx_menu("new_file", 0),
         size: (800, 480),
         body: |driver| {
-            // "file name" rather than the full "New file name..." — TUI's
+            // "ew file nam" rather than the full "New file name..." — TUI's
             // `paint_edit_input` (quadraui `tui/tree.rs`) always overwrites the
             // placeholder's first painted cell with an inverted-space cursor block, so the
             // leading "N" never survives into a painted text run there (GTK draws the
             // caret as a separate overlay rectangle instead) — a backend rasterization
-            // difference, not part of what this scenario is proving. Also dropping the
-            // trailing "..." — the shared `App`'s fixed-width TUI sidebar truncates the
-            // placeholder's ellipsis before the row's right edge.
+            // difference, not part of what this scenario is proving. Also dropping both
+            // the trailing "e..." — the shared `App`'s fixed-width TUI sidebar truncates
+            // the placeholder before the row's right edge, and `sub`'s extra indentation
+            // (one level deeper than the workspace root) eats one more character than a
+            // root-level placeholder would.
             assert!(
-                !driver.screen_has("file name"),
+                !driver.screen_has("ew file"),
                 "precondition: nothing is being edited yet"
             );
             driver.press_named(NamedKey::Enter);
             assert!(
-                driver.screen_has("file name"),
+                driver.screen_has("ew file"),
                 "confirming 'New File...' must start the tree's inline-edit \
                  placeholder"
             );
@@ -6597,6 +6608,467 @@ mod issue_1418_explorer_context_menu {
                 "a sibling folder's match must be filtered out by the \
                  folder scope — TUI used to search the whole workspace \
                  unscoped"
+            );
+        },
+    }
+}
+
+/// The explorer right-click menu advertises shortcuts
+/// (`Engine::open_explorer_context_menu`'s `shortcut` fields, via
+/// `crate::core::settings::EXPLORER_MENU_SHORTCUTS`) that either did
+/// nothing when pressed with the explorer tree focused (`F2`, `Delete`),
+/// or that the menu itself opened for the wrong row (`New File...`/`New
+/// Folder...`/`Rename...` used the tree's stale selection instead of the
+/// row right-clicked). Scenarios below drive each through the real
+/// keyboard/mouse path and check the resulting state, not just that some
+/// `dispatch_explorer_menu_shortcut`/`dispatch_explorer_crud_on` arm
+/// exists (`core/engine/explorer_ops.rs`'s own
+/// `issue_2354_explorer_menu_shortcut_tests` module already covers that
+/// exhaustively at the engine level).
+#[cfg(test)]
+mod issue_2354_explorer_menu_shortcuts {
+    use super::*;
+
+    /// A scratch dir this module's scenarios share, named from `tag` —
+    /// both the fixture builder and a scenario's own post-condition need
+    /// the same path, and `backend_conformance!`'s `engine:` expression
+    /// has no way to hand anything back to `body` besides the `Engine`
+    /// itself, so both sides compute the path from the same `tag` instead.
+    fn scratch_dir(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "vimcode_test_2354_{tag}_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ))
+    }
+
+    /// `dir` containing one subfolder `sub`, with the explorer open and
+    /// `sub` selected, then the *workspace root*'s context menu opened
+    /// (`target` = `dir`, not `sub`) — exactly the state an empty-space
+    /// right-click (`render::route_tree_empty_space_context_menu`) leaves
+    /// behind: it opens the root's menu without ever touching the tree's
+    /// own selection.
+    fn engine_with_stale_selection_and_root_menu_open(tag: &str) -> crate::core::Engine {
+        let dir = scratch_dir(tag);
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let mut engine = crate::core::Engine::new_for_test();
+        engine.settings.use_nerd_fonts = Some(false);
+        engine.cwd = dir.clone();
+        engine.explorer_expanded.insert(dir.clone());
+        engine.explorer_rebuild_rows();
+        engine.session.explorer_visible = true;
+        engine.app_shell.show_panel(&quadraui::WidgetId::new(
+            crate::core::engine::sidebar::PANEL_EXPLORER,
+        ));
+        let sub_idx = engine
+            .explorer_rows
+            .iter()
+            .position(|r| r.path == sub)
+            .expect("'sub' must have its own row");
+        engine
+            .explorer_tree
+            .borrow_mut()
+            .set_selected_path(Some(vec![sub_idx as u16]));
+        engine.open_explorer_context_menu(dir, true, 5, 5);
+        engine
+    }
+
+    // RED-verified: before `apply_explorer_context_action`'s
+    // `new_file`/`new_folder`/`rename` arm passed the menu's own explicit
+    // target through to `dispatch_explorer_crud_on`, confirming here typed
+    // "made.txt" into `sub/`, not the workspace root the menu was opened on.
+    crate::backend_conformance! {
+        label: empty_space_new_file_lands_in_the_right_clicked_root_not_the_stale_selection,
+        backends: [gtk, tui_prod],
+        engine: engine_with_stale_selection_and_root_menu_open("new_file_target"),
+        size: (800, 480),
+        body: |driver| {
+            assert!(
+                driver.screen_has("New File"),
+                "precondition: the root's context menu must already be open"
+            );
+            driver.press_named(NamedKey::Enter);
+            assert!(
+                driver.screen_has("file name"),
+                "confirming 'New File...' must start the tree's inline edit"
+            );
+            driver.type_text("made.txt");
+            driver.press_named(NamedKey::Enter);
+
+            let dir = scratch_dir("new_file_target");
+            assert!(
+                dir.join("made.txt").is_file(),
+                "New File must land in the row the menu was opened on (the \
+                 workspace root), not the tree's stale selection"
+            );
+            assert!(
+                !dir.join("sub").join("made.txt").exists(),
+                "New File must not land inside the stale selection ('sub')"
+            );
+        },
+    }
+
+    /// `dir` with one file, the explorer open and populated, its root's
+    /// context menu open.
+    fn engine_with_root_context_menu_open(tag: &str) -> crate::core::Engine {
+        let dir = scratch_dir(tag);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("marker.txt"), "hi").unwrap();
+
+        let mut engine = crate::core::Engine::new_for_test();
+        engine.settings.use_nerd_fonts = Some(false);
+        engine.cwd = dir.clone();
+        engine.explorer_rebuild_rows();
+        engine.session.explorer_visible = true;
+        engine.app_shell.show_panel(&quadraui::WidgetId::new(
+            crate::core::engine::sidebar::PANEL_EXPLORER,
+        ));
+        engine.open_explorer_context_menu(dir, true, 5, 5);
+        engine
+    }
+
+    // The workspace root offers no Rename or Delete (#2354 item 4) — there
+    // is nothing above it to rename it relative to, and deleting it would
+    // delete the open workspace out from under the app.
+    crate::backend_conformance! {
+        label: root_row_context_menu_offers_no_rename_or_delete,
+        backends: [gtk, tui_prod],
+        engine: engine_with_root_context_menu_open("root_menu"),
+        size: (800, 480),
+        body: |driver| {
+            assert!(
+                driver.screen_has("New File"),
+                "precondition: the root's context menu must be open"
+            );
+            assert!(
+                !driver.screen_has("Rename"),
+                "the workspace root's context menu must offer no Rename"
+            );
+            assert!(
+                !driver.screen_has("Delete"),
+                "the workspace root's context menu must offer no Delete"
+            );
+        },
+    }
+
+    /// `dir` with one extensionless file (so a rename's stem pre-selection
+    /// covers the whole name — see `explorer_inline_edit_paste`'s
+    /// identical fixture doc in `tui_main/app_on_tui_tests.rs`), the
+    /// explorer open, focused, and that file selected. No context menu
+    /// open — these scenarios drive the tree's own keyboard shortcuts.
+    fn engine_with_file_selected_and_tree_focused(tag: &str) -> crate::core::Engine {
+        let dir = scratch_dir(tag);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("target"), "hi").unwrap();
+
+        let mut engine = crate::core::Engine::new_for_test();
+        engine.settings.use_nerd_fonts = Some(false);
+        engine.cwd = dir.clone();
+        engine.explorer_expanded.insert(dir.clone());
+        engine.explorer_rebuild_rows();
+        engine.session.explorer_visible = true;
+        engine.app_shell.show_panel(&quadraui::WidgetId::new(
+            crate::core::engine::sidebar::PANEL_EXPLORER,
+        ));
+        let idx = engine
+            .explorer_rows
+            .iter()
+            .position(|r| r.path == dir.join("target"))
+            .expect("the file must have its own row");
+        engine
+            .explorer_tree
+            .borrow_mut()
+            .set_selected_path(Some(vec![idx as u16]));
+        engine.explorer_has_focus = true;
+        engine
+    }
+
+    // RED-verified: `Engine::dispatch_explorer_key` had no `"F2"` arm at
+    // all, so pressing F2 with the explorer tree focused (menu closed) did
+    // nothing — the menu's own "Rename..." row advertised a shortcut that
+    // never worked.
+    crate::backend_conformance! {
+        label: f2_renames_the_selected_row_when_the_explorer_tree_has_focus,
+        backends: [gtk, tui_prod],
+        engine: engine_with_file_selected_and_tree_focused("f2"),
+        size: (800, 480),
+        body: |driver| {
+            assert!(
+                driver.screen_has("target"),
+                "precondition: the file row must be painted"
+            );
+            driver.press_named(NamedKey::F(2));
+            driver.type_text("renamed");
+            driver.press_named(NamedKey::Enter);
+
+            let dir = scratch_dir("f2");
+            assert!(
+                dir.join("renamed").is_file(),
+                "F2 must start renaming the selected row; typing a new \
+                 name and Enter must rename it on disk"
+            );
+            assert!(!dir.join("target").exists());
+        },
+    }
+
+    // RED-verified: `Engine::dispatch_explorer_key` had no `"Delete"` arm,
+    // so pressing Delete with the explorer tree focused did nothing.
+    // `tui_prod` only (no `gtk`): `confirm_delete_file`'s dialog is
+    // natively-expressible on GTK, same as `issue_1418_explorer_context_menu`'s
+    // own `context_menu_delete_opens_confirm_dialog` above — it never
+    // paints in-canvas there.
+    //
+    // Also covers #2354 item 5: the confirmation's own text must match
+    // what Delete actually does (moves the path to the trash), not a bare
+    // "Delete file?" that never says so.
+    crate::backend_conformance! {
+        label: delete_key_opens_the_trash_confirmation_when_the_explorer_tree_has_focus,
+        backends: [tui_prod],
+        engine: engine_with_file_selected_and_tree_focused("delete_key"),
+        size: (800, 480),
+        body: |driver| {
+            assert!(
+                !driver.screen_has("Confirm Delete"),
+                "precondition: no dialog is open yet"
+            );
+            driver.press_named(NamedKey::Delete);
+            assert!(
+                driver.screen_has("Confirm Delete"),
+                "Delete must open the delete-confirmation dialog when the \
+                 explorer tree has focus; screen:\n{}",
+                driver.screen()
+            );
+            assert!(
+                driver.screen_has("to trash"),
+                "the confirmation's own text must say the file is moved to \
+                 the trash, matching what confirming actually does; \
+                 screen:\n{}",
+                driver.screen()
+            );
+        },
+    }
+
+    // RED-verified: before the fix, `F2`/`Delete` were unrecognised key
+    // names, so this scenario would have passed for the wrong reason —
+    // it's gated on both of `dispatch_explorer_crud`'s new `target_row !=
+    // cwd` guards instead, which only exist once `F2`/`Delete` actually
+    // reach that function with the root row selected.
+    fn engine_with_root_selected_and_tree_focused(tag: &str) -> crate::core::Engine {
+        let dir = scratch_dir(tag);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut engine = crate::core::Engine::new_for_test();
+        engine.settings.use_nerd_fonts = Some(false);
+        engine.cwd = dir;
+        engine.explorer_rebuild_rows();
+        engine.session.explorer_visible = true;
+        engine.app_shell.show_panel(&quadraui::WidgetId::new(
+            crate::core::engine::sidebar::PANEL_EXPLORER,
+        ));
+        // Row 0 is always the workspace root (`build_explorer_rows`).
+        engine
+            .explorer_tree
+            .borrow_mut()
+            .set_selected_path(Some(vec![0]));
+        engine.explorer_has_focus = true;
+        engine
+    }
+
+    // Hand-written rather than `backend_conformance!`: this needs direct
+    // `Engine` access (`explorer_rename_target`/`pending_delete`/
+    // `is_editing()`) to avoid a false failure from the shell's own
+    // one-time "Menu" → "EXPLORER" header resync (`App::sync_runner_
+    // sidebar_visibility`, run on the *first* real dispatch after this
+    // fixture's direct-field `show_panel` call) showing up as an unrelated
+    // screen diff on the very keypress this scenario uses as its probe.
+    // The underlying guard (`Engine::dispatch_explorer_crud_on`'s `path !=
+    // cwd` check) is backend-neutral core-engine code with no GTK-specific
+    // branch, so proving it once here on TUI covers GTK's identical call
+    // path too — `core/engine/explorer_ops.rs`'s own
+    // `rename_and_delete_are_no_ops_on_the_workspace_root` unit test pins
+    // the same guard directly against the engine, independent of any
+    // shell/paint plumbing.
+    #[test]
+    fn f2_and_delete_are_no_ops_on_the_workspace_root_row() {
+        let engine = engine_with_root_selected_and_tree_focused("root_noop");
+        let h = crate::tui_main::testing::conformance_harness(engine, 80, 24);
+        let mut driver = h.driver;
+
+        driver.press_named(NamedKey::F(2));
+        assert!(
+            !h.engine.borrow().explorer_tree.borrow().is_editing(),
+            "F2 must not open an inline edit box for the workspace root"
+        );
+        assert!(
+            h.engine.borrow().explorer_rename_target.is_none(),
+            "F2 must not arm a rename for the workspace root"
+        );
+
+        driver.press_named(NamedKey::Delete);
+        assert!(
+            h.engine.borrow().pending_delete.is_none(),
+            "Delete must not stage the workspace root for deletion"
+        );
+        assert!(
+            !driver.screen_has("Confirm Delete"),
+            "Delete must not open a confirmation dialog for the workspace \
+             root; screen:\n{}",
+            driver.screen()
+        );
+    }
+
+    // Ctrl+Enter ("Open to the Side") with the explorer tree focused must
+    // open the selected file in a second pane, same as confirming the
+    // menu's own "Open to the Side" row does.
+    crate::backend_conformance! {
+        label: ctrl_enter_opens_the_selected_file_to_the_side_when_the_explorer_tree_has_focus,
+        backends: [gtk, tui_prod],
+        engine: engine_with_file_selected_and_tree_focused("ctrl_enter"),
+        size: (800, 480),
+        body: |driver| {
+            fn count_target<D: quadraui::testing::ConformanceDriver>(driver: &D) -> usize {
+                driver
+                    .inventory()
+                    .text_runs()
+                    .iter()
+                    .filter(|run| run.text.contains("target"))
+                    .count()
+            }
+            let before = count_target(driver);
+            driver.dispatch(quadraui::UiEvent::KeyPressed {
+                key: quadraui::Key::Named(quadraui::NamedKey::Enter),
+                modifiers: quadraui::Modifiers {
+                    ctrl: true,
+                    ..Default::default()
+                },
+                repeat: false,
+            });
+            let after = count_target(driver);
+            assert!(
+                after >= before + 2,
+                "Ctrl+Enter must open the selected file to the side, \
+                 painting a second pane's tab label; before={before} \
+                 after={after}",
+            );
+        },
+    }
+
+    // Ctrl+Alt+C ("Copy Path") with the explorer tree focused must copy
+    // the selected row's absolute path, same as confirming the menu's own
+    // "Copy Path" row does.
+    crate::backend_conformance! {
+        label: ctrl_alt_c_copies_the_selected_path_when_the_explorer_tree_has_focus,
+        backends: [gtk, tui_prod],
+        engine: engine_with_file_selected_and_tree_focused("ctrl_alt_c"),
+        size: (800, 480),
+        body: |driver| {
+            assert!(!driver.screen_has("Copied:"), "precondition");
+            driver.dispatch(quadraui::UiEvent::KeyPressed {
+                key: quadraui::Key::Char('c'),
+                modifiers: quadraui::Modifiers {
+                    ctrl: true,
+                    alt: true,
+                    ..Default::default()
+                },
+                repeat: false,
+            });
+            assert!(
+                driver.screen_has("Copied:"),
+                "Ctrl+Alt+C must copy the selected row's path"
+            );
+        },
+    }
+
+    // Shift+Alt+F ("Find in Folder...") has no full-`App` driver test here.
+    // Both `tui_prod` and `gtk` run with a live window-chrome menu bar,
+    // whose Alt+<letter> mnemonic tier (`route_alt_key` in
+    // `src/render/keyboard_routing.rs`) intercepts the bare `Alt+F` chord
+    // to open the "File" menu *before* focus-based routing ever reaches
+    // `Engine::dispatch_explorer_menu_shortcut` — the same pre-existing,
+    // already-documented reachability gap `route_alt_key`'s own
+    // `AltBase::Char('F') if shift => engine.lsp_format_current()` arm has
+    // ("Reachable only when the menu tier above is not live"). That
+    // precedence issue is orthogonal to #2354 and out of scope for it.
+    // `dispatch_explorer_menu_shortcut`'s own handling of Shift+Alt+F is
+    // covered at the engine level by
+    // `issue_2354_explorer_menu_shortcut_tests::every_explorer_menu_shortcut_has_a_working_handler`
+    // in `src/core/engine/explorer_ops.rs`.
+
+    // New File on a *collapsed* folder must expand it, and scroll the new
+    // inline-edit name box into view rather than leaving it below the
+    // visible viewport (#2354 item 6).
+    fn engine_with_many_collapsed_folders(tag: &str) -> crate::core::Engine {
+        let dir = scratch_dir(tag);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..30 {
+            std::fs::create_dir_all(dir.join(format!("dir_{i:02}"))).unwrap();
+        }
+        let target = dir.join("zz_target");
+        std::fs::create_dir_all(&target).unwrap();
+
+        let mut engine = crate::core::Engine::new_for_test();
+        engine.settings.use_nerd_fonts = Some(false);
+        engine.cwd = dir.clone();
+        engine.explorer_expanded.insert(dir.clone());
+        engine.explorer_rebuild_rows();
+        engine.session.explorer_visible = true;
+        engine.app_shell.show_panel(&quadraui::WidgetId::new(
+            crate::core::engine::sidebar::PANEL_EXPLORER,
+        ));
+        let idx = engine
+            .explorer_rows
+            .iter()
+            .position(|r| r.path == target)
+            .expect("the target folder must have its own row");
+        engine
+            .explorer_tree
+            .borrow_mut()
+            .set_selected_path(Some(vec![idx as u16]));
+        engine.explorer_has_focus = true;
+        engine
+    }
+
+    // `size` is passed to both backends' harness verbatim — pixels for GTK,
+    // terminal *cells* for TUI (`tui_main::testing::conformance_harness`
+    // hands it straight to `driver_with_shell` as rows/cols). A cell count
+    // generous enough to paint meaningfully on GTK (hundreds of pixels) is
+    // also a terminal hundreds of rows tall, where the root's 30 filler
+    // dirs plus `zz_target` all fit with room to spare and nothing ever
+    // needs to scroll — the scenario this test exists to prove never runs.
+    // TUI-only, with an actually-small cell count, exercises it for real;
+    // the scroll-into-view call (`TreeHost::scroll_to_visible`, in
+    // `Engine::dispatch_explorer_crud_on`) is shared core-engine logic, not
+    // per-backend code, so TUI coverage of it stands in for GTK here the
+    // same way `context_menu_delete_opens_confirm_dialog` above is
+    // `tui_prod`-only for the same backend-asymmetry reason.
+    crate::backend_conformance! {
+        label: new_file_on_a_collapsed_deep_folder_scrolls_the_name_box_into_view,
+        backends: [tui_prod],
+        engine: engine_with_many_collapsed_folders("scroll"),
+        size: (80, 24),
+        body: |driver| {
+            assert!(
+                !driver.screen_has("ew file"),
+                "precondition: nothing is being edited yet; screen:\n{}",
+                driver.screen()
+            );
+            driver.dispatch(quadraui::UiEvent::KeyPressed {
+                key: quadraui::Key::Char('a'),
+                modifiers: quadraui::Modifiers::default(),
+                repeat: false,
+            });
+            assert!(
+                driver.screen_has("ew file"),
+                "New File on a collapsed folder must expand it and scroll \
+                 the new inline-edit box into view; screen:\n{}",
+                driver.screen()
             );
         },
     }

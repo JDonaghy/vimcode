@@ -949,6 +949,14 @@ impl App {
         ctrl: bool,
         ui_event: &quadraui::UiEvent,
     ) -> Option<Option<bool>> {
+        // Only the Explorer arm needs `shift`/`alt` (the explorer's own
+        // menu-shortcut dispatch) — pulled from `ui_event` here rather than
+        // as two more parameters, which would push this function over
+        // clippy's `too_many_arguments` threshold.
+        let (shift, alt) = match ui_event {
+            quadraui::UiEvent::KeyPressed { modifiers, .. } => (modifiers.shift, modifiers.alt),
+            _ => (false, false),
+        };
         match route {
             render::FocusKeyRoute::Debug => {
                 // Pass the real `ui_event` straight to `Sidebar::
@@ -1006,7 +1014,7 @@ impl App {
             }
             render::FocusKeyRoute::Explorer => {
                 // Explorer keys route here from the focus-owner dispatcher.
-                self.handle_explorer_da_key(key_name.to_string(), unicode, ctrl);
+                self.handle_explorer_da_key(key_name.to_string(), unicode, ctrl, shift, alt);
                 self.draw_needed.set(true);
                 Some(None)
             }

@@ -823,12 +823,24 @@ impl Engine {
         key_name: &str,
         chr: Option<char>,
         ctrl: bool,
+        shift: bool,
+        alt: bool,
     ) -> ExplorerKeyResult {
         if self.explorer_tree.borrow().is_editing() {
             if let Some(event) = self.dispatch_explorer_edit_key(key_name, chr, ctrl) {
                 self.dispatch_explorer_tree_event(event);
             }
             return ExplorerKeyResult::Consumed;
+        }
+
+        // The explorer context menu's own advertised shortcuts
+        // (`Engine::open_explorer_context_menu`) — checked ahead of the
+        // plain-navigation table below since none of them collide with a
+        // nav key (`j`/`k`/plain `Return`/…), so this never changes what
+        // those already did.
+        if let Some(result) = self.dispatch_explorer_menu_shortcut(key_name, chr, ctrl, shift, alt)
+        {
+            return result;
         }
 
         let viewport = self.explorer_viewport_rows.get();
@@ -896,6 +908,90 @@ impl Engine {
                 ExplorerKeyResult::Ignored
             }
         }
+    }
+
+    /// The explorer tree's selection, as a `(path, is_dir)` pair — `None`
+    /// when nothing is selected or the selected row is the inline-edit
+    /// placeholder. The target every keyboard-only explorer action below
+    /// acts on, exactly like `Engine::dispatch_explorer_crud`'s own
+    /// selected-row fallback.
+    fn explorer_selected_target(&self) -> Option<(PathBuf, bool)> {
+        let idx = self
+            .explorer_tree
+            .borrow()
+            .selected_row_index()
+            .unwrap_or(0);
+        self.explorer_rows
+            .get(idx)
+            .filter(|r| !r.is_placeholder)
+            .map(|r| (r.path.clone(), r.is_dir))
+    }
+
+    /// Resolve a named-key or modifier-chord shortcut the explorer context
+    /// menu advertises (`EXPLORER_MENU_SHORTCUTS`,
+    /// `Engine::open_explorer_context_menu`) against the selected row, for
+    /// when the explorer *tree* itself — not its context menu — has
+    /// keyboard focus. `Some(_)` means the key was one of these and is
+    /// fully handled; `None` lets the caller's own nav/CRUD table have it.
+    ///
+    /// Kept in sync with `crate::core::settings::EXPLORER_MENU_SHORTCUTS`
+    /// by `tests::every_explorer_menu_shortcut_has_a_working_handler`,
+    /// which drives each table row's exact chord through a live engine and
+    /// checks the advertised action actually happened.
+    fn dispatch_explorer_menu_shortcut(
+        &mut self,
+        key_name: &str,
+        chr: Option<char>,
+        ctrl: bool,
+        shift: bool,
+        alt: bool,
+    ) -> Option<ExplorerKeyResult> {
+        // F2 — Rename; Delete — Delete. Plain named keys, no modifier.
+        if !ctrl && !alt {
+            match key_name {
+                "F2" => return Some(self.dispatch_explorer_crud(ExplorerAction::Rename)),
+                "Delete" => return Some(self.dispatch_explorer_crud(ExplorerAction::Delete)),
+                _ => {}
+            }
+        }
+        // Ctrl+Enter — open the selected file to the side. A no-op on a
+        // directory, same as the menu's own "Open to the Side" row (file
+        // rows only).
+        if ctrl && !alt && key_name == "Return" {
+            if let Some((path, false)) = self.explorer_selected_target() {
+                self.open_editor_group(crate::core::window::SplitDirection::Vertical);
+                let _ = self.open_file_with_mode(&path, crate::core::OpenMode::Permanent);
+            }
+            return Some(ExplorerKeyResult::Consumed);
+        }
+        let is_c = chr.is_some_and(|c| c.eq_ignore_ascii_case(&'c'));
+        let is_r = chr.is_some_and(|c| c.eq_ignore_ascii_case(&'r'));
+        let is_f = chr.is_some_and(|c| c.eq_ignore_ascii_case(&'f'));
+        // Ctrl+Alt+R — reveal in the system file manager.
+        if ctrl && alt && !shift && is_r {
+            if let Some((path, _)) = self.explorer_selected_target() {
+                self.reveal_in_file_manager(&path);
+            }
+            return Some(ExplorerKeyResult::Consumed);
+        }
+        // Shift+Alt+F — live-grep scoped to the target (its own folder, or
+        // a file's parent).
+        if !ctrl && alt && shift && is_f {
+            if let Some((path, is_dir)) = self.explorer_selected_target() {
+                let dir = self.explorer_action_dir(&path, is_dir);
+                self.open_grep_picker_scoped(&dir);
+            }
+            return Some(ExplorerKeyResult::Consumed);
+        }
+        // Ctrl+Alt+C — copy the absolute path; Ctrl+Shift+Alt+C — copy the
+        // cwd-relative path.
+        if ctrl && alt && is_c {
+            if let Some((path, _)) = self.explorer_selected_target() {
+                self.explorer_copy_path(&path, shift);
+            }
+            return Some(ExplorerKeyResult::Consumed);
+        }
+        None
     }
 
     fn dispatch_explorer_edit_key(
@@ -976,7 +1072,35 @@ impl Engine {
         }
     }
 
+    /// [`Self::dispatch_explorer_crud_on`] with no explicit target — acts
+    /// on the tree's current selection, exactly as every caller of this
+    /// name always has (a keyboard shortcut, the toolbar, the
+    /// `ExplorerPanel` menu's own "New File"/"New Folder" rows, none of
+    /// which have any row but the selection to go on).
     pub fn dispatch_explorer_crud(&mut self, action: ExplorerAction) -> ExplorerKeyResult {
+        self.dispatch_explorer_crud_on(action, None)
+    }
+
+    /// Run an explorer CRUD action against `explicit_target` (the row a
+    /// context menu was opened on) when given, instead of the tree's
+    /// current selection — so a confirmed menu action always acts on the
+    /// row the menu itself was opened on, even when a *different* row is
+    /// selected (right-clicking empty space opens the menu for the
+    /// workspace root; right-clicking a row never changes the selection).
+    /// `None` preserves the old selected-row behaviour
+    /// ([`Self::dispatch_explorer_crud`]'s only caller-visible contract).
+    ///
+    /// Rename and Delete are no-ops on the workspace root (`self.cwd`,
+    /// the tree's own depth-0 row) — `open_explorer_context_menu` already
+    /// omits both from the root's menu, but a keyboard shortcut
+    /// (`F2`/`Delete`, or a single-letter `explorer_keys` binding) can
+    /// still reach here with the root selected, so the guard lives here
+    /// too rather than only in the menu.
+    pub fn dispatch_explorer_crud_on(
+        &mut self,
+        action: ExplorerAction,
+        explicit_target: Option<(PathBuf, bool)>,
+    ) -> ExplorerKeyResult {
         // Starting a New File, New Folder or Rename while one is already
         // open first resolves the open one, exactly like a click elsewhere
         // would — never stacks a second edit session on top of the first.
@@ -989,11 +1113,28 @@ impl Engine {
             .unwrap_or(0);
         let selected_row = self.explorer_rows.get(idx).filter(|r| !r.is_placeholder);
 
+        // `target_row` is `(path, is_dir, row_index)` — `explicit_target`
+        // when given (its row index is looked up fresh, since the
+        // right-clicked row need not be the selected one), the selection
+        // otherwise.
+        let target_row: Option<(PathBuf, bool, usize)> = match explicit_target {
+            Some((path, is_dir)) => {
+                let row_idx = self
+                    .explorer_rows
+                    .iter()
+                    .position(|r| !r.is_placeholder && r.path == path)
+                    .unwrap_or(idx);
+                Some((path, is_dir, row_idx))
+            }
+            None => selected_row.map(|r| (r.path.clone(), r.is_dir, idx)),
+        };
+        let cwd = self.cwd.clone();
+
         match action {
             ExplorerAction::NewFile | ExplorerAction::NewFolder => {
-                let target_dir = match selected_row {
-                    Some(row) if row.is_dir => row.path.clone(),
-                    Some(row) => row.path.parent().unwrap_or(&self.cwd).to_path_buf(),
+                let target_dir = match &target_row {
+                    Some((path, true, _)) => path.clone(),
+                    Some((path, false, _)) => path.parent().unwrap_or(&self.cwd).to_path_buf(),
                     None => self.cwd.clone(),
                 };
                 let is_folder = action == ExplorerAction::NewFolder;
@@ -1011,8 +1152,14 @@ impl Engine {
                 } else {
                     "New file name..."
                 };
+                let viewport = self.explorer_viewport_rows.get();
                 let mut tree = self.explorer_tree.borrow_mut();
                 tree.set_selected_path(Some(tree_path.clone()));
+                // Expanding a previously-collapsed target folder can push
+                // the new placeholder row below the visible viewport —
+                // scroll it into view before focusing the edit box, so a
+                // deep/collapsed target's name box is never off-screen.
+                tree.scroll_to_visible(insert_idx, viewport);
                 tree.start_editing(
                     tree_path,
                     String::new(),
@@ -1031,33 +1178,37 @@ impl Engine {
                 self.explorer_has_focus = true;
             }
             ExplorerAction::Delete => {
-                if let Some(row) = selected_row {
-                    let path = row.path.clone();
-                    self.confirm_delete_file(&path);
+                if let Some((path, _, _)) = target_row {
+                    if path != cwd {
+                        self.confirm_delete_file(&path);
+                    }
                 }
             }
             ExplorerAction::Rename => {
-                if let Some(row) = selected_row {
-                    let target_path = row.path.clone();
-                    let name = row.name.clone();
-                    let stem_end = name.rfind('.').filter(|&i| i > 0).unwrap_or(name.len());
-                    let tree_path = vec![idx as u16];
-                    self.explorer_rename_target = Some(target_path);
-                    self.explorer_tree.borrow_mut().start_editing(
-                        tree_path,
-                        name,
-                        stem_end,
-                        Some(0),
-                        None,
-                    );
-                    // Same stale-focus hazard as the `NewFile`/`NewFolder`
-                    // arm above — see its comment.
-                    self.explorer_has_focus = true;
+                if let Some((target_path, _, row_idx)) = target_row {
+                    if target_path != cwd {
+                        let name = target_path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        let stem_end = name.rfind('.').filter(|&i| i > 0).unwrap_or(name.len());
+                        let tree_path = vec![row_idx as u16];
+                        self.explorer_rename_target = Some(target_path);
+                        self.explorer_tree.borrow_mut().start_editing(
+                            tree_path,
+                            name,
+                            stem_end,
+                            Some(0),
+                            None,
+                        );
+                        // Same stale-focus hazard as the `NewFile`/`NewFolder`
+                        // arm above — see its comment.
+                        self.explorer_has_focus = true;
+                    }
                 }
             }
             ExplorerAction::MoveFile => {
-                if let Some(row) = selected_row {
-                    let path = row.path.clone();
+                if let Some((path, _, _)) = target_row {
                     let root = self.cwd.clone();
                     self.start_move_file_dialog(&path, &root);
                 }
@@ -1889,6 +2040,241 @@ mod resync_and_placeholder_identity_tests {
             "confirm_delete_file only stages the deletion (`pending_delete`) \
              -- the real file itself must still exist on disk until a \
              confirmation actually runs"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod issue_2354_explorer_menu_shortcut_tests {
+    use super::*;
+
+    /// See `resync_and_placeholder_identity_tests::prime_tree_row_cache`'s
+    /// own doc — duplicated here rather than shared across sibling test
+    /// modules (Rust test-`mod`s are private to each other).
+    fn prime_tree_row_cache(engine: &Engine, count: usize) {
+        let rows: Vec<quadraui::TreeRow> = (0..count)
+            .map(|i| quadraui::TreeRow {
+                path: vec![i as u16],
+                indent: 0,
+                icon: None,
+                text: quadraui::StyledText::plain(String::new()),
+                badge: None,
+                is_expanded: None,
+                decoration: Default::default(),
+                edit: None,
+            })
+            .collect();
+        engine.explorer_tree.borrow_mut().set_rows(rows);
+    }
+
+    /// One scratch directory containing one extensionless file (so a
+    /// rename's stem pre-selection covers the whole name — see
+    /// `explorer_inline_edit_paste`'s identical fixture doc in
+    /// `tui_main/app_on_tui_tests.rs`), with the explorer open, populated,
+    /// focused, and that file selected.
+    fn engine_with_one_file_selected(tag: &str) -> (Engine, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "vimcode_test_2354_shortcut_{tag}_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("target");
+        std::fs::write(&file, "hi").unwrap();
+
+        let mut engine = Engine::new_for_test();
+        engine.cwd = dir.clone();
+        engine.explorer_expanded.insert(dir.clone());
+        engine.explorer_rebuild_rows();
+        prime_tree_row_cache(&engine, engine.explorer_rows.len());
+        let idx = engine
+            .explorer_rows
+            .iter()
+            .position(|r| r.path == file)
+            .expect("the file must have its own row");
+        engine
+            .explorer_tree
+            .borrow_mut()
+            .set_selected_path(Some(vec![idx as u16]));
+        engine.explorer_has_focus = true;
+        (engine, file)
+    }
+
+    /// Every row `crate::core::settings::EXPLORER_MENU_SHORTCUTS` lists
+    /// must both (a) resolve to a real `Engine::dispatch_explorer_menu_shortcut`
+    /// arm and (b) actually run the action the menu names, against the
+    /// selected file — not just return `Consumed` without doing anything.
+    /// This test parses each row's own shortcut text into the
+    /// modifiers/key it describes and drives it directly, so a table row
+    /// added without a matching dispatch arm (or with one that claims the
+    /// chord but does the wrong thing) fails here immediately.
+    #[test]
+    fn every_explorer_menu_shortcut_has_a_working_handler() {
+        for (action, shortcut) in crate::core::settings::EXPLORER_MENU_SHORTCUTS {
+            let (mut engine, file) = engine_with_one_file_selected(action);
+            let (key_name, chr, ctrl, shift, alt): (&str, Option<char>, bool, bool, bool) =
+                match *shortcut {
+                    "F2" => ("F2", None, false, false, false),
+                    "Delete" => ("Delete", None, false, false, false),
+                    "Ctrl+Enter" => ("Return", None, true, false, false),
+                    "Ctrl+Alt+R" => ("", Some('r'), true, false, true),
+                    "Shift+Alt+F" => ("", Some('F'), false, true, true),
+                    "Ctrl+Alt+C" => ("", Some('c'), true, false, true),
+                    "Ctrl+Shift+Alt+C" => ("", Some('c'), true, true, true),
+                    other => panic!(
+                        "EXPLORER_MENU_SHORTCUTS lists {action:?} -> {other:?}, which \
+                         this test's parser doesn't recognise -- add a case here (and \
+                         a matching arm in `Engine::dispatch_explorer_menu_shortcut`) \
+                         before shipping it"
+                    ),
+                };
+
+            let result = engine.dispatch_explorer_menu_shortcut(key_name, chr, ctrl, shift, alt);
+            assert_eq!(
+                result,
+                Some(ExplorerKeyResult::Consumed),
+                "the menu advertises {shortcut:?} for {action:?}, but no \
+                 `dispatch_explorer_menu_shortcut` arm claimed it"
+            );
+
+            match *action {
+                "open_side" => assert_eq!(
+                    engine.editor_groups.len(),
+                    2,
+                    "{action}: {shortcut} must open a second editor group"
+                ),
+                "reveal" => assert!(
+                    engine.pending_platform_actions.iter().any(|a| matches!(
+                        a,
+                        crate::core::engine::PendingPlatformAction::Reveal(p) if p == &file
+                    )),
+                    "{action}: {shortcut} must queue a Reveal for the selected file"
+                ),
+                "find_in_folder" => assert!(
+                    engine.picker_open,
+                    "{action}: {shortcut} must open the scoped grep picker"
+                ),
+                "copy_path" => assert_eq!(
+                    engine.message,
+                    format!("Copied: {}", file.display()),
+                    "{action}: {shortcut} must copy the absolute path"
+                ),
+                "copy_relative_path" => assert_eq!(
+                    engine.message,
+                    format!("Copied: {}", engine.copy_relative_path(&file)),
+                    "{action}: {shortcut} must copy the cwd-relative path"
+                ),
+                "rename" => assert_eq!(
+                    engine.explorer_rename_target.as_deref(),
+                    Some(file.as_path()),
+                    "{action}: {shortcut} must start renaming the selected file"
+                ),
+                "delete" => assert_eq!(
+                    engine.pending_delete.as_deref(),
+                    Some(file.as_path()),
+                    "{action}: {shortcut} must stage the selected file for deletion"
+                ),
+                other => panic!(
+                    "EXPLORER_MENU_SHORTCUTS lists an action ({other:?}) this test \
+                     doesn't know how to verify -- add a case above before shipping it"
+                ),
+            }
+
+            let _ = std::fs::remove_dir_all(file.parent().unwrap());
+        }
+    }
+
+    /// `dispatch_explorer_crud_on`'s `explicit_target` must win over the
+    /// tree's own selection for New File/New Folder/Rename — the fix for
+    /// the context menu acting on whatever row happened to be selected
+    /// instead of the row it was opened on (right-clicking empty space
+    /// opens the workspace root's menu without moving the selection off
+    /// whatever row it was already on).
+    #[test]
+    fn dispatch_explorer_crud_on_uses_the_explicit_target_not_the_stale_selection() {
+        let dir = std::env::temp_dir().join(format!(
+            "vimcode_test_2354_explicit_target_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let mut engine = Engine::new_for_test();
+        engine.cwd = dir.clone();
+        engine.explorer_expanded.insert(dir.clone());
+        engine.explorer_rebuild_rows();
+        prime_tree_row_cache(&engine, engine.explorer_rows.len());
+        let sub_idx = engine
+            .explorer_rows
+            .iter()
+            .position(|r| r.path == sub)
+            .expect("'sub' must have its own row");
+        // The tree's selection stays on "sub" -- exactly what an
+        // empty-space right-click (`render::route_tree_empty_space_context_menu`)
+        // leaves it at, since it never touches the selection.
+        engine
+            .explorer_tree
+            .borrow_mut()
+            .set_selected_path(Some(vec![sub_idx as u16]));
+
+        engine.dispatch_explorer_crud_on(ExplorerAction::NewFile, Some((dir.clone(), true)));
+        engine.explorer_finish_edit("made.txt", true);
+
+        assert!(
+            dir.join("made.txt").is_file(),
+            "New File must land in the explicit target (the workspace \
+             root the menu was opened on), not the stale selection"
+        );
+        assert!(
+            !sub.join("made.txt").exists(),
+            "New File must not land inside the stale selection ('sub')"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Rename and Delete must be no-ops on the workspace root — both via
+    /// the tree's own selection (a keyboard shortcut can reach the root
+    /// row even though the menu itself never offers either there).
+    #[test]
+    fn rename_and_delete_are_no_ops_on_the_workspace_root() {
+        let dir = std::env::temp_dir().join(format!(
+            "vimcode_test_2354_root_noop_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut engine = Engine::new_for_test();
+        engine.cwd = dir.clone();
+        engine.explorer_rebuild_rows();
+        prime_tree_row_cache(&engine, engine.explorer_rows.len());
+        // Row 0 is always the workspace root (`build_explorer_rows`).
+        engine
+            .explorer_tree
+            .borrow_mut()
+            .set_selected_path(Some(vec![0]));
+
+        engine.dispatch_explorer_crud(ExplorerAction::Rename);
+        assert!(
+            engine.explorer_rename_target.is_none(),
+            "Rename must be a no-op on the workspace root"
+        );
+        assert!(
+            !engine.explorer_tree.borrow().is_editing(),
+            "Rename must not open an inline edit box for the workspace root"
+        );
+
+        engine.dispatch_explorer_crud(ExplorerAction::Delete);
+        assert!(
+            engine.pending_delete.is_none(),
+            "Delete must be a no-op on the workspace root"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

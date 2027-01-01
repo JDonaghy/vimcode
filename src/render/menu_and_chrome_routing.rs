@@ -162,30 +162,17 @@ pub(crate) fn apply_engine_action(
 // `Engine::open_grep_picker_scoped` for `"find_in_folder"` (live-grep search
 // restricted to the clicked folder).
 //
-// `new_file`/`new_folder`/`rename` keep routing through
-// `dispatch_explorer_crud` (selected-row-based) — both backends already
-// agreed on that subset, so it is not a divergence this function needs to
-// resolve, only preserve.
+// `new_file`/`new_folder`/`rename` route through
+// `Engine::dispatch_explorer_crud_on` with `target`/`is_dir` passed
+// explicitly, so the entry created/renamed is always the row the menu was
+// opened on — never whatever the tree's own selection happens to be (that
+// can be a different row entirely: right-clicking empty space opens the
+// menu for the workspace root while some other row stays selected).
 //
 // `open_terminal_at` covers the one action that genuinely needs
 // backend-specific plumbing: `"open_terminal"` needs the live terminal
 // pane's column count. Every other action is a plain `Engine` call with no
 // backend seam.
-
-/// Resolve the "open_terminal"/"find_in_folder" target directory: `target`
-/// itself when it is already a directory, its parent otherwise (falling
-/// back to `engine.cwd` for a target with no parent).
-fn explorer_ctx_action_dir(
-    engine: &Engine,
-    target: &std::path::Path,
-    is_dir: bool,
-) -> std::path::PathBuf {
-    if is_dir {
-        target.to_path_buf()
-    } else {
-        target.parent().unwrap_or(&engine.cwd).to_path_buf()
-    }
-}
 
 /// Apply the action string [`Engine::context_menu_confirm`] returned for an
 /// explorer context menu (`target`/`is_dir` are that same confirm's
@@ -212,7 +199,7 @@ pub fn apply_explorer_context_action(
             if let Some(crud_action) =
                 crate::core::settings::ExplorerAction::from_action_str(action)
             {
-                engine.dispatch_explorer_crud(crud_action);
+                engine.dispatch_explorer_crud_on(crud_action, Some((target.to_path_buf(), is_dir)));
             }
         }
         "delete" => engine.confirm_delete_file(target),
@@ -221,11 +208,11 @@ pub fn apply_explorer_context_action(
             engine.start_move_file_dialog(target, &root);
         }
         "open_terminal" => {
-            let dir = explorer_ctx_action_dir(engine, target, is_dir);
+            let dir = engine.explorer_action_dir(target, is_dir);
             open_terminal_at(engine, dir);
         }
         "find_in_folder" => {
-            let dir = explorer_ctx_action_dir(engine, target, is_dir);
+            let dir = engine.explorer_action_dir(target, is_dir);
             engine.open_grep_picker_scoped(&dir);
         }
         _ => {}

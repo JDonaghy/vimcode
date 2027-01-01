@@ -1206,6 +1206,22 @@ impl Engine {
         bs.file_path.clone()
     }
 
+    /// Resolve the "open_terminal"/"find_in_folder" target directory for
+    /// an explorer row: `target` itself when it is already a directory,
+    /// its parent otherwise (falling back to `self.cwd` for a target with
+    /// no parent). Shared by
+    /// [`crate::render::apply_explorer_context_action`] (the context
+    /// menu's click/confirm path) and `Self::dispatch_explorer_menu_shortcut`
+    /// (`core/engine/explorer_ops.rs`, the keyboard path), so a folder
+    /// scope computed one way can't diverge from the other.
+    pub fn explorer_action_dir(&self, target: &Path, is_dir: bool) -> PathBuf {
+        if is_dir {
+            target.to_path_buf()
+        } else {
+            target.parent().unwrap_or(&self.cwd).to_path_buf()
+        }
+    }
+
     /// Open the system file manager at the given path's parent directory,
     /// with it selected. Queues a [`PendingPlatformAction::Reveal`] for the
     /// runner to carry out through `PlatformServices::reveal_in_file_manager`
@@ -1251,6 +1267,24 @@ impl Engine {
             .unwrap_or(&clean_path)
             .to_string_lossy()
             .into_owned()
+    }
+
+    /// Copy `path` (or, when `relative`, [`Self::copy_relative_path`]'s
+    /// form of it) to the system clipboard and confirm via `self.message`
+    /// — the shared body behind every "Copy Path"/"Copy Relative Path"
+    /// entry point (a clicked/confirmed context-menu row, and the
+    /// explorer's own `Ctrl+Alt+C`/`Ctrl+Shift+Alt+C` keyboard shortcuts),
+    /// so all of them report the copy identically.
+    pub fn explorer_copy_path(&mut self, path: &Path, relative: bool) {
+        let text = if relative {
+            self.copy_relative_path(path)
+        } else {
+            path.to_string_lossy().into_owned()
+        };
+        if let Some(ref cb) = self.clipboard_write {
+            let _ = cb(&text);
+        }
+        self.message = format!("Copied: {text}");
     }
 
     // ── Context menu methods ─────────────────────────────────────────────────
@@ -1461,8 +1495,18 @@ impl Engine {
         }
     }
 
-    /// Open a context menu for an explorer file/directory.
+    /// Open a context menu for an explorer file/directory. `path` is the
+    /// row the menu was opened on — every confirmed action (including
+    /// `new_file`/`new_folder`/`rename`, via
+    /// [`crate::render::apply_explorer_context_action`]) acts on this same
+    /// row, never whatever happens to be selected elsewhere in the tree.
     pub fn open_explorer_context_menu(&mut self, path: PathBuf, is_dir: bool, x: u16, y: u16) {
+        use crate::core::settings::explorer_menu_shortcut as shortcut_for;
+        // The workspace root (the tree's own depth-0 row) offers no
+        // Rename or Delete — there is nothing above it to rename it
+        // relative to, and deleting it would delete the open workspace
+        // out from under the app.
+        let is_root = is_dir && path == self.cwd;
         let mut items = vec![];
         if is_dir {
             // Folder context menu (matches VSCode folder menu)
@@ -1483,7 +1527,7 @@ impl Engine {
             items.push(ContextMenuItem {
                 label: "Open Containing Folder".into(),
                 action: "reveal".into(),
-                shortcut: "Ctrl+Alt+R".into(),
+                shortcut: shortcut_for("reveal").into(),
                 separator_after: false,
                 enabled: true,
             });
@@ -1497,44 +1541,46 @@ impl Engine {
             items.push(ContextMenuItem {
                 label: "Find in Folder...".into(),
                 action: "find_in_folder".into(),
-                shortcut: "Shift+Alt+F".into(),
+                shortcut: shortcut_for("find_in_folder").into(),
                 separator_after: true,
                 enabled: true,
             });
             items.push(ContextMenuItem {
                 label: "Copy Path".into(),
                 action: "copy_path".into(),
-                shortcut: "Ctrl+Alt+C".into(),
+                shortcut: shortcut_for("copy_path").into(),
                 separator_after: false,
                 enabled: true,
             });
             items.push(ContextMenuItem {
                 label: "Copy Relative Path".into(),
                 action: "copy_relative_path".into(),
-                shortcut: "Ctrl+Shift+Alt+C".into(),
+                shortcut: shortcut_for("copy_relative_path").into(),
                 separator_after: true,
                 enabled: true,
             });
-            items.push(ContextMenuItem {
-                label: "Rename...".into(),
-                action: "rename".into(),
-                shortcut: "F2".into(),
-                separator_after: false,
-                enabled: true,
-            });
-            items.push(ContextMenuItem {
-                label: "Delete".into(),
-                action: "delete".into(),
-                shortcut: "Delete".into(),
-                separator_after: false,
-                enabled: true,
-            });
+            if !is_root {
+                items.push(ContextMenuItem {
+                    label: "Rename...".into(),
+                    action: "rename".into(),
+                    shortcut: shortcut_for("rename").into(),
+                    separator_after: false,
+                    enabled: true,
+                });
+                items.push(ContextMenuItem {
+                    label: "Delete".into(),
+                    action: "delete".into(),
+                    shortcut: shortcut_for("delete").into(),
+                    separator_after: false,
+                    enabled: true,
+                });
+            }
         } else {
             // File context menu (matches VSCode file menu)
             items.push(ContextMenuItem {
                 label: "Open to the Side".into(),
                 action: "open_side".into(),
-                shortcut: "Ctrl+Enter".into(),
+                shortcut: shortcut_for("open_side").into(),
                 separator_after: false,
                 enabled: true,
             });
@@ -1548,7 +1594,7 @@ impl Engine {
             items.push(ContextMenuItem {
                 label: "Open Containing Folder".into(),
                 action: "reveal".into(),
-                shortcut: "Ctrl+Alt+R".into(),
+                shortcut: shortcut_for("reveal").into(),
                 separator_after: false,
                 enabled: true,
             });
@@ -1592,28 +1638,28 @@ impl Engine {
             items.push(ContextMenuItem {
                 label: "Copy Path".into(),
                 action: "copy_path".into(),
-                shortcut: "Ctrl+Alt+C".into(),
+                shortcut: shortcut_for("copy_path").into(),
                 separator_after: false,
                 enabled: true,
             });
             items.push(ContextMenuItem {
                 label: "Copy Relative Path".into(),
                 action: "copy_relative_path".into(),
-                shortcut: "Ctrl+Shift+Alt+C".into(),
+                shortcut: shortcut_for("copy_relative_path").into(),
                 separator_after: true,
                 enabled: true,
             });
             items.push(ContextMenuItem {
                 label: "Rename...".into(),
                 action: "rename".into(),
-                shortcut: "F2".into(),
+                shortcut: shortcut_for("rename").into(),
                 separator_after: false,
                 enabled: true,
             });
             items.push(ContextMenuItem {
                 label: "Delete".into(),
                 action: "delete".into(),
-                shortcut: "Delete".into(),
+                shortcut: shortcut_for("delete").into(),
                 separator_after: false,
                 enabled: true,
             });
@@ -1897,20 +1943,8 @@ impl Engine {
             }
             ContextMenuTarget::ExplorerFile { path } | ContextMenuTarget::ExplorerDir { path } => {
                 match action.as_str() {
-                    "copy_path" => {
-                        let text = path.to_string_lossy().into_owned();
-                        if let Some(ref cb) = self.clipboard_write {
-                            let _ = cb(&text);
-                        }
-                        self.message = format!("Copied: {text}");
-                    }
-                    "copy_relative_path" => {
-                        let text = self.copy_relative_path(path);
-                        if let Some(ref cb) = self.clipboard_write {
-                            let _ = cb(&text);
-                        }
-                        self.message = format!("Copied: {text}");
-                    }
+                    "copy_path" => self.explorer_copy_path(path, false),
+                    "copy_relative_path" => self.explorer_copy_path(path, true),
                     "reveal" => {
                         self.reveal_in_file_manager(path);
                     }

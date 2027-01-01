@@ -3476,7 +3476,7 @@ mod grep_scope_tests {
 
     /// Right-clicking a *file* (not a folder) must scope the grep picker
     /// to the file's parent directory. `apply_explorer_context_action`'s
-    /// `"find_in_folder"` arm resolves this via `explorer_ctx_action_dir`
+    /// `"find_in_folder"` arm resolves this via `Engine::explorer_action_dir`
     /// before calling `open_grep_picker_scoped`.
     #[test]
     fn find_in_folder_on_a_file_target_scopes_to_its_parent_directory() {

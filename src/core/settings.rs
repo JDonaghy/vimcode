@@ -1613,6 +1613,45 @@ impl ExplorerKeys {
     }
 }
 
+/// The explorer right-click menu's own action ids
+/// (`Engine::open_explorer_context_menu`) paired with the keyboard
+/// shortcut each one advertises, when that action has one a terminal can
+/// actually deliver while the explorer tree — not the menu itself — has
+/// focus.
+///
+/// This is the single place that shortcut text is spelled: the menu reads
+/// a row's `shortcut` via [`explorer_menu_shortcut`] instead of a literal
+/// string, and `Engine::dispatch_explorer_menu_shortcut`
+/// (`core/engine/explorer_ops.rs`) is hand-written to match the same combo
+/// — `tests::every_explorer_menu_shortcut_has_a_working_handler` drives
+/// each row's chord through a live engine and asserts the advertised
+/// action actually happened, so the two can't silently drift apart.
+/// `new_file`/`new_folder` have no entry: the menu shows no shortcut for
+/// either (clicking the row is the only way to start one from the menu;
+/// `explorer_keys.new_file`/`.new_folder` are the typed-character
+/// equivalents, resolved by [`ExplorerKeys::resolve`] instead).
+pub const EXPLORER_MENU_SHORTCUTS: &[(&str, &str)] = &[
+    ("open_side", "Ctrl+Enter"),
+    ("reveal", "Ctrl+Alt+R"),
+    ("find_in_folder", "Shift+Alt+F"),
+    ("copy_path", "Ctrl+Alt+C"),
+    ("copy_relative_path", "Ctrl+Shift+Alt+C"),
+    ("rename", "F2"),
+    ("delete", "Delete"),
+];
+
+/// The shortcut text [`EXPLORER_MENU_SHORTCUTS`] lists for `action`, or
+/// `""` for an action with no keyboard shortcut of its own (most menu
+/// rows — `new_folder`, `copy`/`paste`-style entries that only exist as a
+/// click).
+pub fn explorer_menu_shortcut(action: &str) -> &'static str {
+    EXPLORER_MENU_SHORTCUTS
+        .iter()
+        .find(|(a, _)| *a == action)
+        .map(|(_, s)| *s)
+        .unwrap_or("")
+}
+
 // ── Panel / global key defaults ────────────────────────────────────────────
 
 fn pk_toggle_sidebar() -> String {
