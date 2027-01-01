@@ -1496,6 +1496,102 @@ pub const SCENARIO_REGISTRY: &[ScenarioMeta] = &[
         issue: Some(2342),
         description: ":LocalHistory lists both saved versions, restores the older one as an unsaved change, and u brings the newer text back",
     },
+    ScenarioMeta {
+        name: "new_file_commits_on_editor_click",
+        area: FeatureArea::FileOps,
+        driver_cap: DriverCap::ClickInput,
+        backends: BackendSet::ALL_MACRO,
+        issue: Some(2352),
+        description: "clicking the editor while the explorer's New File box is open closes the box and creates the typed file",
+    },
+    ScenarioMeta {
+        name: "new_file_commits_on_switching_sidebar_panel",
+        area: FeatureArea::FileOps,
+        driver_cap: DriverCap::ClickInput,
+        backends: BackendSet::ALL_MACRO,
+        issue: Some(2352),
+        description: "switching sidebar panels while the explorer's New File box is open closes the box",
+    },
+    ScenarioMeta {
+        name: "new_file_with_typed_name_then_commits_and_opens_clicked_row",
+        area: FeatureArea::FileOps,
+        driver_cap: DriverCap::ClickInput,
+        backends: BackendSet::ALL_MACRO,
+        issue: Some(2352),
+        description: "clicking another explorer row while the New File box holds a name creates that file and opens the clicked row",
+    },
+    ScenarioMeta {
+        name: "new_folder_commits_on_editor_click",
+        area: FeatureArea::FileOps,
+        driver_cap: DriverCap::ClickInput,
+        backends: BackendSet::ALL_MACRO,
+        issue: Some(2352),
+        description: "clicking the editor while the explorer's New Folder box is open closes the box",
+    },
+    ScenarioMeta {
+        name: "rename_commits_on_editor_click",
+        area: FeatureArea::FileOps,
+        driver_cap: DriverCap::ClickInput,
+        backends: BackendSet::ALL_MACRO,
+        issue: Some(2352),
+        description: "clicking the editor while the explorer's Rename box is open closes the box",
+    },
+    ScenarioMeta {
+        name: "new_file_stays_open_on_own_row_click",
+        area: FeatureArea::FileOps,
+        driver_cap: DriverCap::ClickInput,
+        backends: BackendSet::ALL_MACRO,
+        issue: Some(2352),
+        description: "clicking the New File box's own row stays in edit with the typed text intact, never opens a __new__ buffer",
+    },
+    ScenarioMeta {
+        name: "new_folder_stays_open_on_own_row_click",
+        area: FeatureArea::FileOps,
+        driver_cap: DriverCap::ClickInput,
+        backends: BackendSet::ALL_MACRO,
+        issue: Some(2352),
+        description: "clicking the New Folder box's own row stays in edit with the typed text intact",
+    },
+    ScenarioMeta {
+        name: "rename_stays_open_on_own_row_click",
+        area: FeatureArea::FileOps,
+        driver_cap: DriverCap::ClickInput,
+        backends: BackendSet::ALL_MACRO,
+        issue: Some(2352),
+        description: "clicking the rename box's own row stays in edit with the typed replacement text intact",
+    },
+    ScenarioMeta {
+        name: "new_file_paste_then_enter_creates_file_on_disk",
+        area: FeatureArea::FileOps,
+        driver_cap: DriverCap::ClickInput,
+        backends: BackendSet::ALL_MACRO,
+        issue: Some(2352),
+        description: "pasting a name into the New File box and pressing Enter creates a real file named from the clipboard",
+    },
+    ScenarioMeta {
+        name: "new_file_paste_then_click_commits_on_disk",
+        area: FeatureArea::FileOps,
+        driver_cap: DriverCap::ClickInput,
+        backends: BackendSet::ALL_MACRO,
+        issue: Some(2352),
+        description: "pasting a name into the New File box and clicking the editor commits a real file named from the clipboard",
+    },
+    ScenarioMeta {
+        name: "real_dunder_new_file_can_be_renamed_while_another_new_file_box_is_open",
+        area: FeatureArea::FileOps,
+        driver_cap: DriverCap::ClickInput,
+        backends: BackendSet::ALL_MACRO,
+        issue: Some(2352),
+        description: "a real file named __new__ can be renamed correctly even while a separate New File box is open in the same folder",
+    },
+    ScenarioMeta {
+        name: "real_file_named_dunder_new_opens_like_any_other_file",
+        area: FeatureArea::FileOps,
+        driver_cap: DriverCap::ClickInput,
+        backends: BackendSet::ALL_MACRO,
+        issue: Some(2352),
+        description: "a real file named __new__ in the explorer opens like any other file instead of acting as a placeholder",
+    },
 ];
 
 /// Print the human-readable scenario table to stdout.
@@ -7897,6 +7993,206 @@ pub fn explorer_single_click_file_opens_preview_tab_replaced_by_next_click<
     );
 }
 
+/// Starting a New File, typing a name, then clicking into the editor must
+/// commit that name as a real file and close the inline box instead of
+/// leaving it open indefinitely under a placeholder path that is never a
+/// real file.
+pub fn explorer_new_file_commits_on_editor_click<D: ConformanceDriver + DriverInput>(
+    driver: &mut D,
+    editor_marker: &str,
+    typed_name: &str,
+) {
+    assert!(
+        driver.screen_has("file name"),
+        "precondition: a New File inline edit must already be open: {:?}",
+        driver.inventory()
+    );
+    driver.type_text(typed_name);
+    assert!(
+        driver.screen_has(typed_name),
+        "the typed name must be painted inside the still-open box: {:?}",
+        driver.inventory()
+    );
+
+    driver.click_text(editor_marker);
+
+    assert!(
+        !driver.screen_has("file name"),
+        "clicking into the editor must commit (or cancel) the open New \
+         File box, not leave it open indefinitely: {:?}",
+        driver.inventory()
+    );
+    assert!(
+        driver.screen_has(typed_name),
+        "the committed name must now be painted as a real tree row: {:?}",
+        driver.inventory()
+    );
+    assert!(
+        !driver.screen_has("__new__"),
+        "no row, tab or buffer may ever show the internal placeholder \
+         name: {:?}",
+        driver.inventory()
+    );
+}
+
+/// Starting a New Folder, typing a name, then clicking into the editor
+/// must commit it as a real directory and close the inline box — the
+/// `New Folder` twin of [`explorer_new_file_commits_on_editor_click`].
+pub fn explorer_new_folder_commits_on_editor_click<D: ConformanceDriver + DriverInput>(
+    driver: &mut D,
+    editor_marker: &str,
+    typed_name: &str,
+) {
+    assert!(
+        driver.screen_has("folder"),
+        "precondition: a New Folder inline edit must already be open: {:?}",
+        driver.inventory()
+    );
+    assert!(
+        !driver.screen_has(typed_name),
+        "precondition: the typed name is not painted anywhere yet"
+    );
+    driver.type_text(typed_name);
+
+    driver.click_text(editor_marker);
+
+    // Not asserting the placeholder text is gone here, unlike the New File
+    // scenario above: a successful commit's own status message ("Created
+    // folder: ...") contains the word "folder", so `!screen_has("folder")`
+    // would be true right up until commit and false again right after --
+    // the opposite of a useless assertion. The row assertion below (plus
+    // "no __new__ anywhere") is the real proof the box resolved.
+    assert!(
+        driver.screen_has(typed_name),
+        "the committed folder name must now be painted as a real tree \
+         row: {:?}",
+        driver.inventory()
+    );
+    assert!(
+        !driver.screen_has("__new__"),
+        "no row, tab or buffer may ever show the internal placeholder \
+         name: {:?}",
+        driver.inventory()
+    );
+}
+
+/// Starting a New File, typing a name, then switching the sidebar to a
+/// different panel (Search) must commit the name exactly as clicking the
+/// editor does — any way focus leaves the explorer must resolve the box,
+/// not just one of them.
+pub fn explorer_new_file_commits_on_switching_sidebar_panel<D: ConformanceDriver + DriverInput>(
+    driver: &mut D,
+    typed_name: &str,
+) {
+    assert!(
+        driver.screen_has("file name"),
+        "precondition: a New File inline edit must already be open: {:?}",
+        driver.inventory()
+    );
+    driver.type_text(typed_name);
+
+    driver.click_role(UiRole::Search);
+    assert!(
+        driver.screen_has("SEARCH") || driver.screen_has("Search"),
+        "switching sidebar panels must actually switch to Search: {:?}",
+        driver.inventory()
+    );
+    assert!(
+        !driver.screen_has("file name"),
+        "the New File box must not still be open once the sidebar has \
+         switched away from Explorer: {:?}",
+        driver.inventory()
+    );
+
+    driver.click_role(UiRole::Explorer);
+    assert!(
+        driver.screen_has(typed_name),
+        "switching back to Explorer must show the committed name as a \
+         real tree row: {:?}",
+        driver.inventory()
+    );
+    assert!(
+        !driver.screen_has("__new__"),
+        "no row may ever show the internal placeholder name: {:?}",
+        driver.inventory()
+    );
+}
+
+/// Opening the inline rename box (pre-filled, stem selected) then typing a
+/// whole new name and clicking into the editor must commit the rename —
+/// the same "click elsewhere resolves the open box" contract New File gets.
+pub fn explorer_rename_commits_on_editor_click<D: ConformanceDriver + DriverInput>(
+    driver: &mut D,
+    editor_marker: &str,
+    old_name: &str,
+    new_name: &str,
+) {
+    assert!(
+        driver.screen_has(old_name),
+        "precondition: the file being renamed must already be painted: {:?}",
+        driver.inventory()
+    );
+
+    driver.type_text(new_name);
+    assert!(
+        driver.screen_has(new_name),
+        "the typed replacement name must be painted inside the still-open \
+         rename box: {:?}",
+        driver.inventory()
+    );
+
+    driver.click_text(editor_marker);
+
+    assert!(
+        driver.screen_has(new_name) && !driver.screen_has(old_name),
+        "clicking into the editor must commit the rename instead of \
+         leaving the box open with the file still under its old name: {:?}",
+        driver.inventory()
+    );
+}
+
+/// Clicking a *different* file's row while a New File box is open (with a
+/// name already typed) must commit that name and then still perform the
+/// click's own normal job — opening the other file's preview — rather than
+/// swallowing the click or leaving the box open.
+pub fn explorer_new_file_commits_then_opens_the_clicked_row<D: ConformanceDriver + DriverInput>(
+    driver: &mut D,
+    typed_name: &str,
+    other_file: &str,
+    other_file_contents: &str,
+) {
+    assert!(
+        driver.screen_has("file name"),
+        "precondition: a New File inline edit must already be open: {:?}",
+        driver.inventory()
+    );
+    driver.type_text(typed_name);
+    assert!(
+        !driver.screen_has(other_file_contents),
+        "precondition: the other file's content is not open yet"
+    );
+
+    driver.click_text(other_file);
+
+    assert!(
+        !driver.screen_has("file name"),
+        "clicking another file's row must resolve the open New File box \
+         instead of leaving it open: {:?}",
+        driver.inventory()
+    );
+    assert!(
+        driver.screen_has(typed_name),
+        "the typed name must have been committed as a real row: {:?}",
+        driver.inventory()
+    );
+    assert!(
+        driver.screen_has(other_file_contents),
+        "the click must still do its own normal job -- opening the file \
+         it actually landed on -- once the open box is out of the way: {:?}",
+        driver.inventory()
+    );
+}
+
 // ── Explorer + Sidebar cross-backend wiring ───────────────────────────
 #[cfg(test)]
 mod explorer_and_sidebar_conformance {
@@ -8075,6 +8371,587 @@ mod explorer_and_sidebar_conformance {
                 driver,
                 "prev_a.txt",
                 "prev_b.txt",
+            );
+        },
+    }
+}
+
+// ── Explorer inline-edit box resolves on blur ─────────────────
+//
+// While New File/New Folder/Rename's inline box is open, clicking
+// elsewhere (another row, the editor, a different sidebar panel) must
+// resolve it rather than leaving it open indefinitely with its row
+// standing in for a placeholder path (`<dir>/__new__`) the rest of the
+// editor would otherwise treat as real. These scenarios drive the real
+// gestures and assert on painted output that the box always resolves, and
+// that no `__new__` artifact is ever left behind.
+#[cfg(test)]
+mod explorer_inline_edit_blur_2352 {
+    use super::*;
+
+    /// One file (`marker2352.txt`, already open in the editor with unique
+    /// content) plus an explorer whose right-click context menu is already
+    /// open on the workspace root with "New File..." selected (idx 0 — see
+    /// `Engine::open_explorer_context_menu`'s folder-menu ordering).
+    /// Pressing Enter (mirroring `context_menu_new_file_starts_inline_edit`
+    /// above) is left to each scenario body, so the box's "just opened,
+    /// nothing typed yet" state is visible to it too.
+    fn engine_with_marker_and_new_file_ctx_menu(tag: &str) -> crate::core::Engine {
+        let dir = scratch_dir(&format!("vimcode_test_2352_newfile_{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("marker2352.txt");
+        std::fs::write(&marker, "MARKER2352_CONTENT").unwrap();
+
+        let mut engine = crate::core::Engine::new_for_test();
+        engine.settings.use_nerd_fonts = Some(false);
+        engine.cwd = dir.clone();
+        engine.explorer_expanded.insert(dir.clone());
+        engine.explorer_rebuild_rows();
+        engine.session.explorer_visible = true;
+        engine.app_shell.show_panel(&quadraui::WidgetId::new(
+            crate::core::engine::sidebar::PANEL_EXPLORER,
+        ));
+        engine.open_file_in_tab(&marker);
+        engine.open_explorer_context_menu(dir, true, 5, 5);
+        engine
+    }
+
+    crate::backend_conformance! {
+        label: new_file_commits_on_editor_click,
+        backends: [gtk, tui, tui_prod],
+        engine: engine_with_marker_and_new_file_ctx_menu("editor_click"),
+        size: (800, 480),
+        body: |driver| {
+            assert!(
+                driver.screen_has("MARKER2352_CONTENT"),
+                "precondition: the marker file is already open in the editor"
+            );
+            driver.press_named(NamedKey::Enter);
+            crate::harness::explorer_new_file_commits_on_editor_click(
+                driver,
+                "MARKER2352_CONTENT",
+                "fresh2352.txt",
+            );
+            let dir = crate::harness::scratch_dir("vimcode_test_2352_newfile_editor_click");
+            assert!(
+                dir.join("fresh2352.txt").is_file(),
+                "the committed name must be a real file on disk, not just a \
+                 painted row: dir contains {:?}",
+                std::fs::read_dir(&dir)
+                    .map(|rd| rd.filter_map(|e| e.ok().map(|e| e.file_name()))
+                        .collect::<Vec<_>>())
+            );
+            assert!(
+                !dir.join("__new__").exists(),
+                "the internal placeholder sentinel must never exist on disk"
+            );
+        },
+    }
+
+    crate::backend_conformance! {
+        label: new_file_commits_on_switching_sidebar_panel,
+        backends: [gtk, tui, tui_prod],
+        engine: engine_with_marker_and_new_file_ctx_menu("switch_panel"),
+        size: (800, 480),
+        body: |driver| {
+            driver.press_named(NamedKey::Enter);
+            crate::harness::explorer_new_file_commits_on_switching_sidebar_panel(
+                driver,
+                "switched2352.txt",
+            );
+            let dir = crate::harness::scratch_dir("vimcode_test_2352_newfile_switch_panel");
+            assert!(
+                dir.join("switched2352.txt").is_file(),
+                "the committed name must be a real file on disk"
+            );
+            assert!(
+                !dir.join("__new__").exists(),
+                "the internal placeholder sentinel must never exist on disk"
+            );
+        },
+    }
+
+    crate::backend_conformance! {
+        label: new_file_with_typed_name_then_commits_and_opens_clicked_row,
+        backends: [gtk, tui, tui_prod],
+        engine: {
+            let mut engine = engine_with_marker_and_new_file_ctx_menu("click_other_row");
+            let other = engine.cwd.join("other2352.txt");
+            std::fs::write(&other, "OTHER2352_CONTENT").unwrap();
+            // Rebuilding rows after writing `other2352.txt` only changes
+            // `explorer_rows`, not the already-open `context_menu` (a
+            // separate field, still targeting the workspace root with
+            // "New File..." selected) -- no need to reopen it.
+            engine.explorer_rebuild_rows();
+            engine
+        },
+        size: (800, 480),
+        body: |driver| {
+            driver.press_named(NamedKey::Enter);
+            crate::harness::explorer_new_file_commits_then_opens_the_clicked_row(
+                driver,
+                "other_target2352.txt",
+                "other2352.txt",
+                "OTHER2352_CONTENT",
+            );
+            let dir = crate::harness::scratch_dir("vimcode_test_2352_newfile_click_other_row");
+            assert!(
+                dir.join("other_target2352.txt").is_file(),
+                "the committed name must be a real file on disk"
+            );
+            assert!(
+                !dir.join("__new__").exists(),
+                "the internal placeholder sentinel must never exist on disk"
+            );
+        },
+    }
+
+    /// Same fixture shape as `engine_with_marker_and_new_file_ctx_menu`,
+    /// but the context menu opens on a directory with "New Folder..."
+    /// selected (idx 1) instead of "New File...".
+    fn engine_with_marker_and_new_folder_ctx_menu(tag: &str) -> crate::core::Engine {
+        let mut engine = engine_with_marker_and_new_file_ctx_menu(tag);
+        engine.context_menu.as_mut().unwrap().selected = 1;
+        engine
+    }
+
+    crate::backend_conformance! {
+        label: new_folder_commits_on_editor_click,
+        backends: [gtk, tui, tui_prod],
+        engine: engine_with_marker_and_new_folder_ctx_menu("new_folder_editor_click"),
+        size: (800, 480),
+        body: |driver| {
+            driver.press_named(NamedKey::Enter);
+            crate::harness::explorer_new_folder_commits_on_editor_click(
+                driver,
+                "MARKER2352_CONTENT",
+                "freshdir2352",
+            );
+            let dir =
+                crate::harness::scratch_dir("vimcode_test_2352_newfile_new_folder_editor_click");
+            assert!(
+                dir.join("freshdir2352").is_dir(),
+                "the committed name must be a real directory on disk"
+            );
+            assert!(
+                !dir.join("__new__").exists(),
+                "the internal placeholder sentinel must never exist on disk"
+            );
+        },
+    }
+
+    /// Two files with distinct content, no extension on either (so a
+    /// rename's stem-selection selects the whole name — see
+    /// `explorer_inline_edit_paste`'s matching fixture doc), the second
+    /// (`rnmarker2352`) already open in the editor and the first
+    /// (`rnold2352`)'s context menu open with "Rename..." selected (idx 7
+    /// — the folder-menu ordering doesn't apply to a file target, so this
+    /// looks the index up by action name instead of hard-coding the file
+    /// menu's own, longer, conditional ordering).
+    fn engine_with_two_files_and_rename_ctx_menu(tag: &str) -> crate::core::Engine {
+        let dir = scratch_dir(&format!("vimcode_test_2352_rename_{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("rnold2352");
+        let marker = dir.join("rnmarker2352");
+        std::fs::write(&old, "RN_OLD_CONTENT").unwrap();
+        std::fs::write(&marker, "RNMARKER2352_CONTENT").unwrap();
+
+        let mut engine = crate::core::Engine::new_for_test();
+        engine.settings.use_nerd_fonts = Some(false);
+        engine.cwd = dir.clone();
+        engine.explorer_expanded.insert(dir.clone());
+        engine.explorer_rebuild_rows();
+        engine.session.explorer_visible = true;
+        engine.app_shell.show_panel(&quadraui::WidgetId::new(
+            crate::core::engine::sidebar::PANEL_EXPLORER,
+        ));
+        engine.open_file_in_tab(&marker);
+        // `apply_explorer_context_action`'s own doc: its "new_file"/
+        // "new_folder"/"rename" arm dispatches through `dispatch_explorer_
+        // crud`, which acts on the tree's *current selection* rather than
+        // the context menu's own target -- the two "can disagree" (that
+        // function's doc). Select `old`'s own row explicitly so Rename
+        // lands on the file this fixture's context menu was opened for.
+        let old_idx = engine
+            .explorer_rows
+            .iter()
+            .position(|r| r.path == old)
+            .expect("the renamed-from file must have its own row");
+        engine
+            .explorer_tree
+            .borrow_mut()
+            .set_selected_path(Some(vec![old_idx as u16]));
+        engine.open_explorer_context_menu(old, false, 5, 5);
+        let rename_idx = engine
+            .context_menu
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .position(|item| item.action == "rename")
+            .expect("the file context menu must offer a Rename action");
+        engine.context_menu.as_mut().unwrap().selected = rename_idx;
+        engine
+    }
+
+    crate::backend_conformance! {
+        label: rename_commits_on_editor_click,
+        backends: [gtk, tui, tui_prod],
+        engine: engine_with_two_files_and_rename_ctx_menu("editor_click"),
+        size: (800, 480),
+        body: |driver| {
+            driver.press_named(NamedKey::Enter);
+            crate::harness::explorer_rename_commits_on_editor_click(
+                driver,
+                "RNMARKER2352_CONTENT",
+                "rnold2352",
+                "rnnew2352",
+            );
+            let dir = crate::harness::scratch_dir("vimcode_test_2352_rename_editor_click");
+            assert!(
+                dir.join("rnnew2352").is_file(),
+                "the renamed-to name must be a real file on disk"
+            );
+            assert!(
+                !dir.join("rnold2352").exists(),
+                "the renamed-from name must no longer exist on disk"
+            );
+        },
+    }
+
+    /// Typing (or pasting) a name into a New File/Folder/Rename box and then
+    /// clicking the box's own row — the row the box is actually painted on,
+    /// located here by the text just typed into it — is the issue's
+    /// headline repro: it must stay in edit with the typed text intact,
+    /// never open a `<dir>/__new__` buffer or otherwise navigate away.
+    crate::backend_conformance! {
+        label: new_file_stays_open_on_own_row_click,
+        backends: [gtk, tui, tui_prod],
+        engine: engine_with_marker_and_new_file_ctx_menu("own_row_click"),
+        size: (800, 480),
+        body: |driver| {
+            driver.press_named(NamedKey::Enter);
+            driver.type_text("ownrow2352");
+            assert!(
+                driver.screen_has("ownrow2352"),
+                "precondition: the typed name is painted inside the open box"
+            );
+
+            driver.click_text("ownrow2352");
+
+            assert!(
+                driver.screen_has("ownrow2352"),
+                "clicking the box's own row must leave the typed text in \
+                 place: {:?}",
+                driver.inventory()
+            );
+            assert!(
+                driver.screen_has("MARKER2352_CONTENT"),
+                "clicking the box's own row must not navigate the editor \
+                 away from whatever was already open: {:?}",
+                driver.inventory()
+            );
+            let dir = crate::harness::scratch_dir("vimcode_test_2352_newfile_own_row_click");
+            assert!(
+                !dir.join("__new__").exists(),
+                "clicking the box's own row must never create a file \
+                 literally named '__new__' on disk"
+            );
+            assert!(
+                !dir.join("ownrow2352").exists(),
+                "the box must still be open (uncommitted), so the typed \
+                 name must not exist on disk yet"
+            );
+        },
+    }
+
+    crate::backend_conformance! {
+        label: new_folder_stays_open_on_own_row_click,
+        backends: [gtk, tui, tui_prod],
+        engine: engine_with_marker_and_new_folder_ctx_menu("folder_own_row_click"),
+        size: (800, 480),
+        body: |driver| {
+            driver.press_named(NamedKey::Enter);
+            driver.type_text("ownrowdir2352");
+            assert!(
+                driver.screen_has("ownrowdir2352"),
+                "precondition: the typed name is painted inside the open box"
+            );
+
+            driver.click_text("ownrowdir2352");
+
+            assert!(
+                driver.screen_has("ownrowdir2352"),
+                "clicking the box's own row must leave the typed text in \
+                 place: {:?}",
+                driver.inventory()
+            );
+            let dir =
+                crate::harness::scratch_dir("vimcode_test_2352_newfile_folder_own_row_click");
+            assert!(
+                !dir.join("ownrowdir2352").exists(),
+                "the box must still be open (uncommitted), so the typed \
+                 name must not exist on disk yet"
+            );
+        },
+    }
+
+    crate::backend_conformance! {
+        label: rename_stays_open_on_own_row_click,
+        backends: [gtk, tui, tui_prod],
+        engine: engine_with_two_files_and_rename_ctx_menu("own_row_click"),
+        size: (800, 480),
+        body: |driver| {
+            driver.press_named(NamedKey::Enter);
+            driver.type_text("ownrowrn2352");
+            assert!(
+                driver.screen_has("ownrowrn2352"),
+                "precondition: the typed replacement name is painted inside \
+                 the open rename box"
+            );
+
+            driver.click_text("ownrowrn2352");
+
+            assert!(
+                driver.screen_has("ownrowrn2352"),
+                "clicking the rename box's own row must leave the typed \
+                 text in place: {:?}",
+                driver.inventory()
+            );
+            let dir = crate::harness::scratch_dir("vimcode_test_2352_rename_own_row_click");
+            assert!(
+                dir.join("rnold2352").exists(),
+                "the rename must still be uncommitted, so the original \
+                 file must still exist under its old name"
+            );
+            assert!(
+                !dir.join("ownrowrn2352").exists(),
+                "the rename must still be uncommitted, so the typed \
+                 replacement name must not exist on disk yet"
+            );
+        },
+    }
+
+    /// A paste delivered into an open New File box, followed by Enter, must
+    /// create a real file named from the clipboard — the same contract
+    /// `type_text` already gets, exercised through `UiEvent::ClipboardPaste`
+    /// instead (the real bracketed-paste/OS-clipboard path, not synthetic
+    /// per-character key presses).
+    crate::backend_conformance! {
+        label: new_file_paste_then_enter_creates_file_on_disk,
+        backends: [gtk, tui, tui_prod],
+        engine: engine_with_marker_and_new_file_ctx_menu("paste_enter"),
+        size: (800, 480),
+        body: |driver| {
+            driver.press_named(NamedKey::Enter);
+            driver.dispatch(quadraui::UiEvent::ClipboardPaste("pasted2352.txt".to_string()));
+            assert!(
+                driver.screen_has("pasted2352.txt"),
+                "the pasted text must be painted inside the still-open box: {:?}",
+                driver.inventory()
+            );
+
+            driver.press_named(NamedKey::Enter);
+
+            assert!(
+                !driver.screen_has("file name"),
+                "Enter must commit the pasted name and close the box: {:?}",
+                driver.inventory()
+            );
+            let dir = crate::harness::scratch_dir("vimcode_test_2352_newfile_paste_enter");
+            assert!(
+                dir.join("pasted2352.txt").is_file(),
+                "the pasted name must become a real file on disk"
+            );
+            assert!(
+                !dir.join("__new__").exists(),
+                "the internal placeholder sentinel must never exist on disk"
+            );
+        },
+    }
+
+    /// A paste delivered into an open New File box, followed by clicking
+    /// into the editor (rather than pressing Enter), must still commit the
+    /// pasted name — the paste-then-blur twin of `new_file_paste_then_
+    /// enter_creates_file_on_disk` above.
+    crate::backend_conformance! {
+        label: new_file_paste_then_click_commits_on_disk,
+        backends: [gtk, tui, tui_prod],
+        engine: engine_with_marker_and_new_file_ctx_menu("paste_click"),
+        size: (800, 480),
+        body: |driver| {
+            driver.press_named(NamedKey::Enter);
+            driver.dispatch(quadraui::UiEvent::ClipboardPaste("pclick2352.txt".to_string()));
+            assert!(
+                driver.screen_has("pclick2352.txt"),
+                "the pasted text must be painted inside the still-open box: {:?}",
+                driver.inventory()
+            );
+
+            driver.click_text("MARKER2352_CONTENT");
+
+            assert!(
+                !driver.screen_has("file name"),
+                "clicking into the editor must commit the pasted name and \
+                 close the box: {:?}",
+                driver.inventory()
+            );
+            let dir = crate::harness::scratch_dir("vimcode_test_2352_newfile_paste_click");
+            assert!(
+                dir.join("pclick2352.txt").is_file(),
+                "the pasted name must become a real file on disk"
+            );
+            assert!(
+                !dir.join("__new__").exists(),
+                "the internal placeholder sentinel must never exist on disk"
+            );
+        },
+    }
+
+    /// A real file literally named `__new__` must behave exactly like any
+    /// other file: clicking it opens its own content, and it can be
+    /// renamed — the placeholder row's sentinel path never collides with a
+    /// genuine file of that name.
+    fn engine_with_real_dunder_new_file(tag: &str) -> crate::core::Engine {
+        let dir = scratch_dir(&format!("vimcode_test_2352_real_dunder_new_{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("__new__"), "REAL_DUNDER_NEW_CONTENT").unwrap();
+
+        let mut engine = crate::core::Engine::new_for_test();
+        engine.settings.use_nerd_fonts = Some(false);
+        engine.cwd = dir.clone();
+        engine.explorer_expanded.insert(dir.clone());
+        engine.explorer_rebuild_rows();
+        engine.session.explorer_visible = true;
+        engine.app_shell.show_panel(&quadraui::WidgetId::new(
+            crate::core::engine::sidebar::PANEL_EXPLORER,
+        ));
+        engine
+    }
+
+    crate::backend_conformance! {
+        label: real_file_named_dunder_new_opens_like_any_other_file,
+        backends: [gtk, tui, tui_prod],
+        engine: engine_with_real_dunder_new_file("open"),
+        size: (800, 480),
+        body: |driver| {
+            assert!(
+                driver.screen_has("__new__"),
+                "precondition: the real file's own name must be painted \
+                 as an explorer row: {:?}",
+                driver.inventory()
+            );
+            assert!(
+                !driver.screen_has("REAL_DUNDER_NEW_CONTENT"),
+                "precondition: nothing has opened the file's content yet"
+            );
+
+            driver.click_text("__new__");
+
+            assert!(
+                driver.screen_has("REAL_DUNDER_NEW_CONTENT"),
+                "clicking a real file literally named '__new__' must open \
+                 its own content like any other file: {:?}",
+                driver.inventory()
+            );
+        },
+    }
+
+    /// Same real `__new__` file as above, plus a second file whose context
+    /// menu is already open with "New File..." selected — so a genuine
+    /// placeholder row (also sentinel-pathed at `<dir>/__new__`) can be
+    /// opened *in the same folder* as the real file. Renaming the real row
+    /// must resolve that still-open, empty box first (discarding it, since
+    /// nothing was typed) and then act on the real file's own identity, not
+    /// the placeholder's.
+    fn engine_with_real_dunder_new_file_and_new_file_ctx_menu(tag: &str) -> crate::core::Engine {
+        let dir = scratch_dir(&format!("vimcode_test_2352_real_dunder_new_{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("__new__"), "REAL_DUNDER_NEW_CONTENT").unwrap();
+        let marker = dir.join("marker2352d.txt");
+        std::fs::write(&marker, "MARKER2352D_CONTENT").unwrap();
+
+        let mut engine = crate::core::Engine::new_for_test();
+        engine.settings.use_nerd_fonts = Some(false);
+        engine.cwd = dir.clone();
+        engine.explorer_expanded.insert(dir.clone());
+        engine.explorer_rebuild_rows();
+        engine.session.explorer_visible = true;
+        engine.app_shell.show_panel(&quadraui::WidgetId::new(
+            crate::core::engine::sidebar::PANEL_EXPLORER,
+        ));
+        engine.open_file_in_tab(&marker);
+        engine.open_explorer_context_menu(dir, true, 5, 5);
+        engine
+    }
+
+    crate::backend_conformance! {
+        label: real_dunder_new_file_can_be_renamed_while_another_new_file_box_is_open,
+        backends: [gtk, tui, tui_prod],
+        engine: engine_with_real_dunder_new_file_and_new_file_ctx_menu("ctx_rename"),
+        size: (800, 480),
+        body: |driver| {
+            assert!(
+                driver.screen_has("__new__") && driver.screen_has("MARKER2352D_CONTENT"),
+                "precondition: the real file's own row is painted and the \
+                 marker file is already open: {:?}",
+                driver.inventory()
+            );
+
+            // Open an empty New File box elsewhere in the same folder.
+            driver.press_named(NamedKey::Enter);
+            assert!(
+                driver.screen_has("file name"),
+                "precondition: the New File box is now open, nothing typed"
+            );
+
+            // Clicking the real `__new__` row must resolve (discard) that
+            // empty box first, then open this row's own content -- not the
+            // placeholder's.
+            driver.click_text("__new__");
+            assert!(
+                !driver.screen_has("file name"),
+                "clicking a different row must close the still-open, \
+                 empty New File box: {:?}",
+                driver.inventory()
+            );
+            assert!(
+                driver.screen_has("REAL_DUNDER_NEW_CONTENT"),
+                "the click must open the real file's own content: {:?}",
+                driver.inventory()
+            );
+
+            // Rename the real file from its own row. Committing via a
+            // click into the editor must target content that is actually
+            // still on screen -- the click above already replaced the
+            // editor's content with the real file's own preview, so
+            // `REAL_DUNDER_NEW_CONTENT` (not the marker's, which the
+            // preview replaced) is what's there to click.
+            driver.type_text("r");
+            driver.type_text("rn_dunder2352");
+            driver.click_text("REAL_DUNDER_NEW_CONTENT");
+
+            assert!(
+                driver.screen_has("rn_dunder2352") && !driver.screen_has("__new__"),
+                "the real file must be renamed, and no row may show the \
+                 internal placeholder name afterwards: {:?}",
+                driver.inventory()
+            );
+            let dir = crate::harness::scratch_dir("vimcode_test_2352_real_dunder_new_ctx_rename");
+            assert_eq!(
+                std::fs::read_to_string(dir.join("rn_dunder2352")).ok(),
+                Some("REAL_DUNDER_NEW_CONTENT".to_string()),
+                "the renamed file on disk must be the real file, with its \
+                 original content intact"
+            );
+            assert!(
+                !dir.join("__new__").exists(),
+                "no file literally named '__new__' may exist on disk \
+                 afterwards"
             );
         },
     }
