@@ -583,6 +583,125 @@ external_case!(
     body: refresh_during_rename,
 );
 
+// ── vimcode's own Rename / New Folder keep the selection on the result ──
+
+fn own_rename(mode: Mode) -> Engine {
+    let mut engine = workspace("ownrename", mode, |d| {
+        std::fs::write(d.join("ra53.txt"), "RA53_BODY").unwrap();
+        std::fs::write(d.join("rb53.txt"), "RB53_BODY").unwrap();
+        std::fs::write(d.join("rc53.txt"), "RC53_BODY").unwrap();
+    });
+    let dir = engine.cwd.clone();
+    let target = dir.join("rb53.txt");
+    let idx = engine
+        .explorer_rows
+        .iter()
+        .position(|r| r.path == target)
+        .unwrap();
+    engine
+        .explorer_tree
+        .borrow_mut()
+        .set_selected_path(Some(vec![idx as u16]));
+    engine.explorer_has_focus = true;
+    engine.open_explorer_context_menu(target, false, 5, 5);
+    let rename_idx = engine
+        .context_menu
+        .as_ref()
+        .unwrap()
+        .items
+        .iter()
+        .position(|item| item.action == "rename")
+        .unwrap();
+    engine.context_menu.as_mut().unwrap().selected = rename_idx;
+    engine
+}
+
+/// Enter right after an in-app rename opens the renamed file, not the
+/// row that took its old place in the list.
+fn enter_after_rename_opens_renamed<D: ConformanceDriver + DrivesIdle>(
+    driver: &mut D,
+    engine: &RefCell<Engine>,
+) {
+    let dir = root(engine);
+    driver.press_named(NamedKey::Enter);
+    // The box preselects the stem, so this replaces `rb53` — the new
+    // name sorts where the old one did.
+    driver.type_text("rb53x");
+    driver.press_named(NamedKey::Enter);
+    assert_eq!(listing(&dir), vec!["ra53.txt", "rb53x.txt", "rc53.txt"]);
+    wait_for(driver, engine, "renamed file listed", |d| {
+        d.screen_has("rb53x.txt")
+    });
+    engine.borrow_mut().explorer_has_focus = true;
+    driver.press_named(NamedKey::Enter);
+    assert!(
+        driver.screen_has("RB53_BODY") && !driver.screen_has("RC53_BODY"),
+        "Enter after a rename opens the renamed file: {:?}",
+        driver.inventory()
+    );
+}
+
+external_case!(
+    own_rename_keeps_selection,
+    modes: watch,
+    fixture: own_rename,
+    body: enter_after_rename_opens_renamed,
+);
+
+fn own_new_folder(mode: Mode) -> Engine {
+    let mut engine = workspace("ownnewfolder", mode, |d| {
+        std::fs::create_dir_all(d.join("nz53")).unwrap();
+        std::fs::write(d.join("nz53").join("nzchild53.txt"), "n").unwrap();
+    });
+    let dir = engine.cwd.clone();
+    engine.explorer_has_focus = true;
+    engine.open_explorer_context_menu(dir, true, 5, 5);
+    let idx = engine
+        .context_menu
+        .as_ref()
+        .unwrap()
+        .items
+        .iter()
+        .position(|item| item.action == "new_folder")
+        .unwrap();
+    engine.context_menu.as_mut().unwrap().selected = idx;
+    engine
+}
+
+/// Enter right after New Folder acts on the new folder, not on a
+/// neighbouring one.
+fn enter_after_new_folder_acts_on_it<D: ConformanceDriver + DrivesIdle>(
+    driver: &mut D,
+    engine: &RefCell<Engine>,
+) {
+    let dir = root(engine);
+    driver.press_named(NamedKey::Enter);
+    driver.type_text("nf53");
+    driver.press_named(NamedKey::Enter);
+    assert!(dir.join("nf53").is_dir(), "{:?}", listing(&dir));
+    wait_for(driver, engine, "new folder listed", |d| {
+        d.screen_has("nf53")
+    });
+    std::fs::write(dir.join("nf53").join("inner53.txt"), "i").unwrap();
+    engine.borrow_mut().explorer_has_focus = true;
+    driver.press_named(NamedKey::Enter);
+    wait_for(driver, engine, "Enter expands the new folder", |d| {
+        d.screen_has("inner53.txt")
+    });
+    assert!(
+        !driver.screen_has("nzchild53.txt"),
+        "Enter after New Folder must not expand the neighbouring folder: {:?}",
+        driver.inventory()
+    );
+}
+
+external_case!(
+    own_new_folder_keeps_selection,
+    modes: watch,
+    fixture: own_new_folder,
+    body: enter_after_new_folder_acts_on_it,
+);
+
 // ── An open file deleted, then recreated ────────────────────────────────
 
 fn open_doc(mode: Mode) -> Engine {
