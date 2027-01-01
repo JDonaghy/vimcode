@@ -393,6 +393,13 @@ fn host_context_with_hooks(engine: &Engine) -> (HostContext, std::rc::Rc<Vimcode
     ctx.ignorecase = settings.ignorecase;
     ctx.smartcase = settings.smartcase;
     ctx.wrapscan = settings.wrapscan;
+    ctx.smarttab = settings.smarttab;
+    // A negative `'softtabstop'` means "use `'shiftwidth'`".
+    ctx.softtabstop = if settings.softtabstop < 0 {
+        settings.shift_width as usize
+    } else {
+        settings.softtabstop as usize
+    };
     (ctx, hooks)
 }
 

@@ -2,16 +2,6 @@
 # Insert-mode features quadraui_vim 0.1.3 does not implement: none of these
 # goes through a host hook src/core/vim_bridge.rs could supply.
 
-# 'smarttab'/'softtabstop' are not HostContext options: <Tab>/<BS> work in
-# single 'tabstop' columns.
-ins:BS mid indent
-ins:BS over indent (nvim smarttab)
-ins:BS over softtabstop removes a whole soft-tab
-ins:Tab at start (smarttab)
-ins:Tab uses softtabstop not tabstop
-# <BS> over an autoindent at the start of a line joins it to the previous
-# line, keeping the indent (Neovim deletes the indent first).
-ins:BS join with autoindent
 # Ctrl-Left/Ctrl-Right/Shift-Left/Shift-Right word motions in Insert.
 ins:C-Left in macro
 ins:C-Left then dot
@@ -21,9 +11,6 @@ ins:C-Right last word
 ins:C-Right word fwd
 ins:S-Left word back
 ins:S-Right word fwd
-# Ctrl-E/Ctrl-Y (insert the character below/above).
-ins:C-e
-ins:C-y
 # Ctrl-R inserts a register's tab literally instead of as typed text
 # (expandtab turns it into spaces in Neovim).
 ins:C-r with tab in register

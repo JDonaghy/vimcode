@@ -9,10 +9,7 @@ op:== single
 op:=G braces
 op:=ip flat
 op:Vgq
-op:[p
-op:]p
 op:gqip tw20
-op:gqj joins short
 op:gqq cursor
 op:gqq indented
 op:gqq tw20

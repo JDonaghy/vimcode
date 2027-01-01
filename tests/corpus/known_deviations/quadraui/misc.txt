@@ -10,9 +10,7 @@ misc:R at eol then BS
 misc:count then : then range
 misc:dot after @: 
 misc:g& after range
-misc:gR spans a tab's full width
 misc:gp charwise multi
 misc:gqgq
 misc:gv after p
 misc:gwgw
-misc:r Tab
