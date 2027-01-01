@@ -634,6 +634,80 @@ fn colon_tabs_then_tab_then_escape_restores_the_origin() {
 }
 
 #[test]
+fn colon_tabs_then_tab_lands_on_the_highlighted_row_with_two_tabs() {
+    let mut e = engine_with("a\n");
+    exec(&mut e, "tabnew"); // tab 1 (active), origin
+    e.open_tab_switcher();
+    assert_eq!(e.tab_switcher_selected, 1);
+    assert_eq!(e.active_group().active_tab, 1);
+
+    // The first Tab after `:tabs` lands on the row the popup highlighted
+    // (the previous tab), rather than stepping past it back to the origin.
+    press_key(&mut e, "Tab");
+    assert!(e.tab_switcher_open);
+    assert_eq!(e.tab_switcher_selected, 1);
+    assert_eq!(
+        e.active_group().active_tab,
+        0,
+        "Tab after :tabs must land on the highlighted row"
+    );
+
+    // The next Tab steps on from there, wrapping to the origin.
+    press_key(&mut e, "Tab");
+    assert_eq!(e.tab_switcher_selected, 0);
+    assert_eq!(e.active_group().active_tab, 1);
+}
+
+#[test]
+fn colon_tabs_then_tab_lands_on_the_highlighted_row_with_three_tabs() {
+    let mut e = engine_with("a\n");
+    exec(&mut e, "tabnew"); // tab 1
+    exec(&mut e, "tabnew"); // tab 2 (active), origin
+    let origin = e.active_group().active_tab;
+    assert_eq!(origin, 2);
+    e.open_tab_switcher();
+    let highlighted = e.tab_mru[e.tab_switcher_selected];
+
+    press_key(&mut e, "Tab");
+    assert_eq!(
+        (e.active_group, e.active_tab().id),
+        highlighted,
+        "Tab after :tabs must land on the highlighted row, not the one after it"
+    );
+    assert_eq!(e.active_group().active_tab, 1);
+}
+
+#[test]
+fn colon_tabs_then_shift_tab_lands_on_the_highlighted_row() {
+    let mut e = engine_with("a\n");
+    exec(&mut e, "tabnew"); // tab 1
+    exec(&mut e, "tabnew"); // tab 2 (active), origin
+    e.open_tab_switcher();
+    let highlighted = e.tab_mru[e.tab_switcher_selected];
+
+    press_key(&mut e, "ISO_Left_Tab");
+    assert!(e.tab_switcher_open);
+    assert_eq!((e.active_group, e.active_tab().id), highlighted);
+}
+
+#[test]
+fn colon_tabs_then_ctrl_tab_lands_on_the_highlighted_row() {
+    let mut e = engine_with("a\n");
+    exec(&mut e, "tabnew"); // tab 1
+    exec(&mut e, "tabnew"); // tab 2 (active), origin
+    e.open_tab_switcher();
+    let highlighted = e.tab_mru[e.tab_switcher_selected];
+
+    e.handle_key("Tab", None, true);
+    assert!(e.tab_switcher_open);
+    assert_eq!((e.active_group, e.active_tab().id), highlighted);
+
+    // A Ctrl+Tab-opened cycle is unaffected: each press steps once.
+    e.handle_key("Tab", None, true);
+    assert_eq!(e.active_group().active_tab, 0);
+}
+
+#[test]
 fn ctrl_tab_mid_insert_leaves_normal_mode_on_the_landed_tab() {
     let mut e = engine_with("a\n");
     exec(&mut e, "tabnew"); // tab 1 (active)
