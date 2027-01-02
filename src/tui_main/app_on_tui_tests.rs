@@ -7964,6 +7964,273 @@ mod tests {
             );
         }
 
+        // Ctrl+Tab immediate-switch cycle
+
+        /// Two file tabs with distinct content (tab b active, a is the
+        /// other, most-recently-used-before-b tab) — distinct text, unlike
+        /// `engine_with_two_file_tabs_and_switcher_open`'s identical
+        /// fixture, so a test can tell from painted content alone which
+        /// tab is showing.
+        fn engine_with_two_distinct_file_tabs() -> crate::core::Engine {
+            let dir = std::env::temp_dir().join(format!(
+                "vimcode_test_2366_tab_switcher_{}_{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let file_a = dir.join("a2366.txt");
+            let file_b = dir.join("b2366.txt");
+            std::fs::write(&file_a, "AAA2366 content\n").unwrap();
+            std::fs::write(&file_b, "BBB2366 content\n").unwrap();
+
+            let mut engine = plain_engine();
+            engine
+                .open_file_with_mode(&file_a, crate::core::engine::OpenMode::Permanent)
+                .unwrap();
+            engine.new_tab(Some(&file_b));
+            engine
+        }
+
+        fn press_ctrl_tab(driver: &mut quadraui::tui::testing::TuiDriver<impl quadraui::AppLogic>) {
+            driver.dispatch(quadraui::UiEvent::KeyPressed {
+                key: quadraui::Key::Named(quadraui::NamedKey::Tab),
+                modifiers: quadraui::Modifiers {
+                    ctrl: true,
+                    ..quadraui::Modifiers::default()
+                },
+                repeat: false,
+            });
+        }
+
+        /// The first Ctrl+Tab press must switch the editor to the
+        /// next-most-recently-used tab right away, with the popup painted
+        /// over it, rather than waiting for Enter.
+        #[test]
+        fn ctrl_tab_switches_the_editor_immediately_via_shell_app() {
+            let mut h = harness_no_sidebar(engine_with_two_distinct_file_tabs());
+            let driver = &mut h.driver;
+
+            known_bug_gate(
+                "app_on_tui::ctrl_tab_switches_the_editor_immediately_via_shell_app",
+                || {
+                    assert!(
+                        driver.screen_contains("BBB2366"),
+                        "precondition: tab b is active"
+                    );
+
+                    press_ctrl_tab(driver);
+                    driver.render();
+
+                    let screen = driver.screen();
+                    assert!(
+                        screen.contains("AAA2366"),
+                        "the first Ctrl+Tab press must switch the editor \
+                         to the previous tab right away, before Enter; \
+                         screen:\n{screen}"
+                    );
+                    assert!(
+                        screen.contains("Open Tabs"),
+                        "the popup must still paint over the switched \
+                         editor; screen:\n{screen}"
+                    );
+                },
+            );
+        }
+
+        /// With only two tabs, a second Ctrl+Tab press wraps back to the
+        /// tab the cycle started from; Escape then restores that same tab
+        /// (a no-op cancel here, but proves Escape's restore path runs).
+        #[test]
+        fn ctrl_tab_wraps_and_escape_restores_the_original_tab_via_shell_app() {
+            let mut h = harness_no_sidebar(engine_with_two_distinct_file_tabs());
+            let driver = &mut h.driver;
+
+            known_bug_gate(
+                "app_on_tui::ctrl_tab_wraps_and_escape_restores_the_original_tab_via_shell_app",
+                || {
+                    press_ctrl_tab(driver);
+                    driver.render();
+                    assert!(driver.screen_contains("AAA2366"));
+
+                    press_ctrl_tab(driver);
+                    driver.render();
+                    assert!(
+                        driver.screen_contains("BBB2366"),
+                        "a second Ctrl+Tab with only two tabs must wrap \
+                         back to the one the cycle started from"
+                    );
+
+                    driver.press_named(quadraui::NamedKey::Escape);
+                    driver.render();
+
+                    let screen = driver.screen();
+                    assert!(
+                        !screen.contains("Open Tabs"),
+                        "Escape must close the popup; screen:\n{screen}"
+                    );
+                    assert!(
+                        screen.contains("BBB2366"),
+                        "Escape must restore the tab the cycle started \
+                         from; screen:\n{screen}"
+                    );
+                },
+            );
+        }
+
+        /// A key the switcher doesn't recognise (here, `x`) must end the
+        /// cycle *and* still act normally on the tab the cycle landed on —
+        /// not be swallowed.
+        #[test]
+        fn ctrl_tab_other_key_ends_the_cycle_and_still_reaches_the_landed_buffer_via_shell_app() {
+            let mut h = harness_no_sidebar(engine_with_two_distinct_file_tabs());
+            let driver = &mut h.driver;
+
+            known_bug_gate(
+                "app_on_tui::ctrl_tab_other_key_ends_the_cycle_and_still_reaches_the_landed_buffer_via_shell_app",
+                || {
+                    press_ctrl_tab(driver);
+                    driver.render();
+                    assert!(driver.screen_contains("AAA2366"));
+
+                    // 'x' (delete char under cursor) is not a switcher key.
+                    driver.type_char('x');
+                    driver.render();
+
+                    let screen = driver.screen();
+                    assert!(
+                        !screen.contains("Open Tabs"),
+                        "any other key must end the cycle; screen:\n{screen}"
+                    );
+                    assert!(
+                        !screen.contains("AAA2366") && screen.contains("AA2366 content"),
+                        "the key that ended the cycle must still reach the \
+                         landed buffer (deleting the leading 'A'); \
+                         screen:\n{screen}"
+                    );
+                },
+            );
+        }
+
+        /// About one second with no cycling key ends the cycle with no
+        /// further key needed — driven through `Engine::poll_idle`'s real
+        /// tick path (`driver.tick()`), with the deadline forced into the
+        /// past instead of sleeping.
+        #[test]
+        fn ctrl_tab_idle_timeout_closes_the_popup_via_shell_app() {
+            let mut h = harness_no_sidebar(engine_with_two_distinct_file_tabs());
+            let engine = h.engine.clone();
+            let driver = &mut h.driver;
+
+            known_bug_gate(
+                "app_on_tui::ctrl_tab_idle_timeout_closes_the_popup_via_shell_app",
+                || {
+                    press_ctrl_tab(driver);
+                    driver.render();
+                    assert!(driver.screen_contains("Open Tabs"));
+                    assert!(driver.screen_contains("AAA2366"));
+
+                    engine.borrow_mut().tab_switcher_deadline =
+                        Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+                    driver.tick();
+                    driver.render();
+
+                    let screen = driver.screen();
+                    assert!(
+                        !screen.contains("Open Tabs"),
+                        "an idle tick past the timeout must close the \
+                         popup; screen:\n{screen}"
+                    );
+                    assert!(
+                        screen.contains("AAA2366"),
+                        "the tab the cycle had landed on stays active \
+                         after the idle timeout; screen:\n{screen}"
+                    );
+                },
+            );
+        }
+
+        fn press_alt_t(
+            driver: &mut quadraui::tui::testing::TuiDriver<impl quadraui::AppLogic>,
+            shift: bool,
+        ) {
+            driver.dispatch(quadraui::UiEvent::KeyPressed {
+                key: quadraui::Key::Char(if shift { 'T' } else { 't' }),
+                modifiers: quadraui::Modifiers {
+                    alt: true,
+                    shift,
+                    ..quadraui::Modifiers::default()
+                },
+                repeat: false,
+            });
+        }
+
+        /// Alt+t continues an already-open MRU cycle exactly like
+        /// Ctrl+Tab, through the full `App::handle_dispatch` stack —
+        /// proving `render::tab_switcher_claims_alt_chord` pre-empts the
+        /// menu-bar reveal shim and `AppMenu` intercept ahead of it while
+        /// the switcher is open, on TUI as well as GTK.
+        #[test]
+        fn alt_t_continues_an_open_cycle_like_ctrl_tab_via_shell_app() {
+            let mut h = harness_no_sidebar(engine_with_two_distinct_file_tabs());
+            let driver = &mut h.driver;
+
+            known_bug_gate(
+                "app_on_tui::alt_t_continues_an_open_cycle_like_ctrl_tab_via_shell_app",
+                || {
+                    press_ctrl_tab(driver); // open the cycle, land on a
+                    driver.render();
+                    assert!(driver.screen_contains("AAA2366"));
+
+                    press_alt_t(driver, false); // continue forward, wraps to b
+                    driver.render();
+                    let screen = driver.screen();
+                    assert!(
+                        screen.contains("BBB2366") && screen.contains("Open Tabs"),
+                        "Alt+t must continue the already-open cycle \
+                         exactly like Ctrl+Tab, not be swallowed by the \
+                         Terminal menu's own Alt+T mnemonic; \
+                         screen:\n{screen}"
+                    );
+
+                    press_alt_t(driver, true); // Alt+Shift+t cycles backward
+                    driver.render();
+                    assert!(
+                        driver.screen_contains("AAA2366"),
+                        "Alt+Shift+t must cycle backward; screen:\n{}",
+                        driver.screen()
+                    );
+                },
+            );
+        }
+
+        /// With the switcher closed, Alt+T must still reveal and open the
+        /// "Terminal" menu — the one case `tab_switcher_claims_alt_chord`
+        /// must NOT pre-empt, since there is no cycle yet to continue.
+        #[test]
+        fn alt_t_opens_the_terminal_menu_while_the_switcher_is_closed_via_shell_app() {
+            let mut h = harness_no_sidebar(engine_with_two_distinct_file_tabs());
+            let driver = &mut h.driver;
+
+            known_bug_gate(
+                "app_on_tui::alt_t_opens_the_terminal_menu_while_the_switcher_is_closed_via_shell_app",
+                || {
+                    assert!(!driver.screen_contains("Open Tabs"));
+
+                    press_alt_t(driver, false);
+                    driver.render();
+
+                    let screen = driver.screen();
+                    assert!(
+                        screen.contains("New Terminal") && !screen.contains("Open Tabs"),
+                        "Alt+T with the switcher closed must open the \
+                         Terminal menu, not the tab switcher; \
+                         screen:\n{screen}"
+                    );
+                },
+            );
+        }
+
         // Unified-picker row clicks
 
         /// Mirrors `shell_app.rs`'s test of the same name: a click on the

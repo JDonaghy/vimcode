@@ -1,5 +1,5 @@
 # Labels in tests/corpus/ins.toml that Quadraui does not yet match.
-# Insert-mode features quadraui_vim 0.1.3 does not implement: none of these
+# Insert-mode features quadraui_vim 0.2.0 does not implement: none of these
 # goes through a host hook src/core/vim_bridge.rs could supply.
 
 # Ctrl-Left/Ctrl-Right/Shift-Left/Shift-Right word motions in Insert.

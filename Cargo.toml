@@ -1,6 +1,6 @@
 [package]
 name = "vimcode"
-version = "0.18.0"
+version = "0.19.0"
 edition = "2021"
 description = "Vim-like code editor with GTK4 and tree-sitter"
 license = "MIT"
@@ -346,8 +346,8 @@ png = "0.18"
 # Both are also pulled in transitively by `quadraui`'s own `quadraui-editor`
 # dependency; these direct requirements match the versions that `quadraui`
 # line resolves.
-quadraui-vim = "0.2.0"
-quadraui-text = "0.2.0"
+quadraui-vim = "0.2"
+quadraui-text = "0.2"
 # #2324: `src/core/vscode_bridge.rs` is the VS Code-mode sibling of
 # `vim_bridge.rs` above — it runs `quadraui_edit::EditEngine` beside
 # `handle_vscode_key` (`src/core/engine/vscode.rs`), either on a snapshot
@@ -358,7 +358,7 @@ quadraui-text = "0.2.0"
 # Tab/auto-indent, undo-group effects and an explicit unhandled-key result —
 # the live path needs all three. Also pulled in transitively (same
 # `quadraui-editor` chain as `quadraui-vim`/`quadraui-text` above).
-quadraui-edit = "0.2.0"
+quadraui-edit = "0.2"
 
 [dev-dependencies]
 # Self-dependency that activates `test-build-guard` (see that feature's

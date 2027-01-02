@@ -8,8 +8,6 @@
 misc:gp charwise multi
 misc:R at eol then BS
 misc:gv after p
-misc:gqgq
-misc:gwgw
 misc:. after :normal
 misc:. after :g normal
 misc:dot after @:

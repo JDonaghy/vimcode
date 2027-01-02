@@ -6,7 +6,6 @@
 # Also listed in quadraui/vis.txt: shared-engine gaps already tracked
 # against Neovim there.
 vis:Vj:normal
-vis:vjgq
 vis:vj: shows range then s
 
 # Shadow-only: an intermediate state or an unasserted register differs

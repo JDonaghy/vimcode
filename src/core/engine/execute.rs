@@ -1824,23 +1824,19 @@ impl Engine {
         // Handle :e[dit]! — reload current file from disk (discard changes)
         if cmd == "edit!" {
             let buf_id = self.active_buffer_id();
-            let undoreload = self.settings.undoreload;
-            let local_history = self.local_history_config();
-            let state = self.buffer_manager.get_mut(buf_id).unwrap();
-            match state.reload_from_disk(undoreload, &local_history) {
+            match self.reload_buffer_from_disk(buf_id) {
                 Ok(outcome) => {
-                    let name = state.display_name();
-                    self.clamp_views_to_buffer(buf_id);
+                    let name = self
+                        .buffer_manager
+                        .get(buf_id)
+                        .map(|s| s.display_name())
+                        .unwrap_or_default();
                     let hint = if outcome == crate::core::buffer_manager::ReloadOutcome::Replaced {
                         " (u to restore)"
                     } else {
                         ""
                     };
                     self.message = format!("\"{}\" reloaded{}", name, hint);
-                    // Re-sync the buffer with the LSP server so
-                    // semantic_tokens (which override tree-sitter for
-                    // Rust) are refreshed against the new content.
-                    self.lsp_dirty_buffers.insert(buf_id, true);
                 }
                 Err(e) => {
                     self.message = format!("Error: {}", e);
@@ -2084,6 +2080,18 @@ impl Engine {
         // Handle :TabSwitcher / :tabs — open MRU tab switcher popup
         if cmd == "TabSwitcher" || cmd == "tabswitcher" || cmd == "tabs" {
             self.open_tab_switcher();
+            return EngineAction::None;
+        }
+
+        // Handle :TabSwitcherNext / :TabSwitcherPrev — the command-palette
+        // entry points for "Go: Next/Previous Recently Used Tab", sharing
+        // `Engine::tab_switcher_cycle` with Ctrl+Tab/Ctrl+Shift+Tab.
+        if cmd == "TabSwitcherNext" || cmd == "tabswitchernext" {
+            self.tab_switcher_cycle(true);
+            return EngineAction::None;
+        }
+        if cmd == "TabSwitcherPrev" || cmd == "tabswitcherprev" {
+            self.tab_switcher_cycle(false);
             return EngineAction::None;
         }
 

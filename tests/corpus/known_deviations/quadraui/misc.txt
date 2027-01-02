@@ -11,6 +11,4 @@ misc:count then : then range
 misc:dot after @: 
 misc:g& after range
 misc:gp charwise multi
-misc:gqgq
 misc:gv after p
-misc:gwgw

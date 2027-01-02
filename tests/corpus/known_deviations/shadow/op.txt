@@ -5,12 +5,6 @@
 
 # Also listed in quadraui/op.txt: shared-engine gaps already tracked
 # against Neovim there.
-op:gqq tw20
-op:gqip tw20
-op:gwip cursor
-op:gqq cursor
-op:gqq indented
-op:Vgq
 op:!Gsort
 op:!!tr
 op:2O
@@ -33,6 +27,8 @@ op:g~iw
 op:gUap
 op:gUiw then w .
 op:>ip
+op:gqip tw20
+op:gwip cursor
 # The buffer/selection outcome matches (removed from the `quadraui/`
 # list above), but the register quadraui_vim leaves is blockwise while
 # the built-in engine's is charwise for this one-column block.

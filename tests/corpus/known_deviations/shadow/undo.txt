@@ -18,3 +18,6 @@ undo:UU
 # makes it linewise), or the key needs a host hook the shared engine
 # has no equivalent of yet (folds, `<C-o>` mode reporting, macro replay).
 undo:u after macro
+# quadraui_vim matches Neovim here; the built-in engine does not (see
+# builtin/undo.txt).
+undo:UU

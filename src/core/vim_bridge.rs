@@ -398,6 +398,12 @@ fn host_context_with_hooks(engine: &Engine) -> (HostContext, std::rc::Rc<Vimcode
     ctx.shiftround = settings.shiftround;
     ctx.tabstop = settings.tabstop as usize;
     ctx.expandtab = settings.expand_tab;
+    // 'smartindent' and 'cindent' indent a new line on their own, so any of
+    // the three turns on the hook that supplies the indent.
+    ctx.autoindent = settings.auto_indent || settings.smartindent || settings.cindent;
+    ctx.smarttab = settings.smarttab;
+    ctx.softtabstop = engine.effective_softtabstop();
+    ctx.textwidth = settings.textwidth;
     ctx.iskeyword = settings.iskeyword.clone();
     ctx.whichwrap = settings.whichwrap.clone();
     ctx.startofline = settings.startofline;

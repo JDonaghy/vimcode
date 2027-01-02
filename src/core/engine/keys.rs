@@ -236,74 +236,66 @@ impl Engine {
             }
         }
 
-        // Ctrl+Tab opens the tab switcher (or cycles forward if already open).
+        // Ctrl+Tab / Ctrl+Shift+Tab: open (or continue) the MRU tab-switcher
+        // cycle, switching immediately rather than waiting for Enter. Both
+        // chords, and every other entry point (plain Tab/Shift-Tab while
+        // already cycling below, Alt+t/Alt+Shift+t continuing a cycle
+        // already open via `render::route_alt_key`, and the "Go:
+        // Previous/Next Recently Used Tab" palette/Ex commands) share the
+        // one `tab_switcher_cycle` implementation.
         if ctrl && key_name == "Tab" {
-            if self.tab_switcher_open {
-                let len = self.tab_mru.len();
-                if len > 0 {
-                    self.tab_switcher_selected = (self.tab_switcher_selected + 1) % len;
-                }
-            } else {
-                self.open_tab_switcher();
-            }
+            self.tab_switcher_cycle(true);
             return EngineAction::None;
         }
-        // Ctrl+Shift+Tab cycles backward.
         if ctrl && key_name == "ISO_Left_Tab" {
-            if self.tab_switcher_open {
-                let len = self.tab_mru.len();
-                if len > 0 {
-                    self.tab_switcher_selected = if self.tab_switcher_selected == 0 {
-                        len - 1
-                    } else {
-                        self.tab_switcher_selected - 1
-                    };
-                }
-            } else {
-                self.open_tab_switcher();
-                let len = self.tab_mru.len();
-                if len > 0 {
-                    self.tab_switcher_selected = len - 1;
-                }
-            }
+            self.tab_switcher_cycle(false);
             return EngineAction::None;
         }
 
         // Tab switcher intercepts all keys when open.
         if self.tab_switcher_open {
             match key_name {
+                // Plain Tab/Shift-Tab (ctrl already released, but the chord
+                // is still a deliberate cycling key) keeps cycling.
                 "Tab" => {
-                    // Tab (no ctrl): cycle forward
-                    let len = self.tab_mru.len();
-                    if len > 0 {
-                        self.tab_switcher_selected = (self.tab_switcher_selected + 1) % len;
-                    }
+                    self.tab_switcher_cycle(true);
                     return EngineAction::None;
                 }
                 "ISO_Left_Tab" => {
-                    // Shift-Tab: cycle backward
-                    let len = self.tab_mru.len();
-                    if len > 0 {
-                        self.tab_switcher_selected = if self.tab_switcher_selected == 0 {
-                            len - 1
-                        } else {
-                            self.tab_switcher_selected - 1
-                        };
-                    }
+                    self.tab_switcher_cycle(false);
                     return EngineAction::None;
                 }
                 "Escape" => {
-                    self.tab_switcher_open = false;
+                    self.tab_switcher_cancel();
                     return EngineAction::None;
                 }
                 "Return" => {
-                    self.tab_switcher_confirm();
+                    // `tab_switcher_goto_selected` is a no-op if Ctrl+Tab
+                    // already landed on this row (the common case); it is
+                    // load-bearing for `:tabs`/`:TabSwitcher`, whose
+                    // `open_tab_switcher` only highlights the row without
+                    // switching — without this call, Enter there closed
+                    // the popup and left the editor on whichever tab was
+                    // active before it opened.
+                    self.tab_switcher_goto_selected();
+                    self.tab_switcher_end_cycle();
+                    return EngineAction::None;
+                }
+                // Bare modifier keys (GTK/TUI report Ctrl/Shift/Alt release
+                // as their own key event) must not end the cycle — the
+                // chord that opened it is still physically held.
+                "Control_L" | "Control_R" | "Shift_L" | "Shift_R" | "Alt_L" | "Alt_R"
+                | "Super_L" | "Super_R" | "Meta_L" | "Meta_R" | "ISO_Level3_Shift" => {
                     return EngineAction::None;
                 }
                 _ => {
-                    // Any other key confirms and is consumed
-                    self.tab_switcher_confirm();
-                    return EngineAction::None;
+                    // Any other key lands on the highlighted row (see the
+                    // "Return" arm just above for why this call is not a
+                    // no-op) and ends the cycle, committing it, but is NOT
+                    // consumed — it falls through to act normally in the
+                    // tab the cycle just landed on.
+                    self.tab_switcher_goto_selected();
+                    self.tab_switcher_end_cycle();
                 }
             }
         }
