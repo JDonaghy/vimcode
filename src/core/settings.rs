@@ -118,10 +118,18 @@ impl VimEngineKind {
 ///
 /// **Experimental.** `builtin` is vimcode's own VS Code-mode dispatch
 /// (`handle_vscode_key`, `src/core/engine/vscode.rs`) and the only one that
-/// ever edits text. `shadow` keeps `builtin` authoritative but also runs
-/// every eligible key through `quadraui_edit::EditEngine` on a snapshot of
-/// the buffer and selection, discarding its effects, and records any
-/// difference between the two (see `crate::core::vscode_bridge`).
+/// ever edits text under `shadow`. `shadow` keeps `builtin` authoritative
+/// but also runs every eligible key through `quadraui_edit::EditEngine` on
+/// a snapshot of the buffer and selection, discarding its effects, and
+/// records any difference between the two (see `crate::core::vscode_bridge`).
+/// `quadraui` lets that same `EditEngine` actually drive the buffer: for
+/// every key it has a binding for, its edits land for real (through
+/// `Engine::insert_with_undo`/`delete_with_undo`, so they stay inside
+/// `builtin`'s own undo/mark bookkeeping) and `builtin`'s dispatch never
+/// runs; for everything `EditEngine` declines (`KeyOutcome::Unhandled` —
+/// workbench chords, clipboard, completion, AI ghost text, a dialog/picker
+/// open, multi-cursor) `handle_vscode_key` falls through to `builtin`'s own
+/// match arms exactly as `builtin` itself would.
 ///
 /// Shadow-mode difference logs are JSON lines that contain **buffer text**:
 /// they are written only to the local data dir
@@ -136,6 +144,9 @@ pub enum VscodeEngineKind {
     /// The built-in dispatch, with `quadraui_edit::EditEngine` run alongside
     /// it on a snapshot and every difference logged locally.
     Shadow,
+    /// `quadraui_edit::EditEngine` drives every key it binds; `builtin`
+    /// handles the rest. Experimental — see this type's own doc.
+    Quadraui,
 }
 
 impl VscodeEngineKind {
@@ -143,6 +154,7 @@ impl VscodeEngineKind {
         match self {
             VscodeEngineKind::Builtin => "builtin",
             VscodeEngineKind::Shadow => "shadow",
+            VscodeEngineKind::Quadraui => "quadraui",
         }
     }
 
@@ -150,7 +162,10 @@ impl VscodeEngineKind {
         match value {
             "builtin" => Ok(VscodeEngineKind::Builtin),
             "shadow" => Ok(VscodeEngineKind::Shadow),
-            _ => Err(format!("Unknown vscode_engine '{value}' (builtin|shadow)")),
+            "quadraui" => Ok(VscodeEngineKind::Quadraui),
+            _ => Err(format!(
+                "Unknown vscode_engine '{value}' (builtin|shadow|quadraui)"
+            )),
         }
     }
 }

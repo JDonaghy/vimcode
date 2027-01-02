@@ -40,11 +40,28 @@ use super::engine::{Engine, RegType};
 /// tracking).
 pub struct EngineTextBuffer<'a> {
     engine: &'a mut Engine,
+    /// Set the first time [`Self::apply`] actually inserts or deletes text —
+    /// never for a call that only reads the buffer. [`Engine::vscode_live_key`]
+    /// reads this after a key to tell a real edit (VS Code's "changed",
+    /// which should mark the buffer dirty and re-trigger completion) apart
+    /// from a pure cursor/selection move an engine consumed but never wrote
+    /// through, since `quadraui_text::Effect` carries no "I edited" variant
+    /// of its own to check instead (see its `KeyOutcome::Consumed` doc).
+    wrote: bool,
 }
 
 impl<'a> EngineTextBuffer<'a> {
     pub fn new(engine: &'a mut Engine) -> Self {
-        Self { engine }
+        Self {
+            engine,
+            wrote: false,
+        }
+    }
+
+    /// Whether [`Self::apply`] actually inserted or deleted text since this
+    /// buffer was built.
+    pub fn wrote(&self) -> bool {
+        self.wrote
     }
 
     /// `pos`'s absolute char offset into the rope, or `None` if `pos` names
@@ -102,6 +119,7 @@ impl<'a> TextBuffer for EngineTextBuffer<'a> {
                     .pos_to_char(pos)
                     .ok_or(EditError::PosOutOfBounds(pos))?;
                 self.engine.insert_with_undo(at, &text);
+                self.wrote = true;
                 Ok(())
             }
             Edit::Delete { range } => {
@@ -112,6 +130,7 @@ impl<'a> TextBuffer for EngineTextBuffer<'a> {
                     .pos_to_char(range.end)
                     .ok_or(EditError::RangeOutOfBounds(range))?;
                 self.engine.delete_with_undo(start, end);
+                self.wrote = true;
                 Ok(())
             }
             // `Edit` is `#[non_exhaustive]` in `quadraui-text`: a future
@@ -399,6 +418,13 @@ fn host_context_with_hooks(engine: &Engine) -> (HostContext, std::rc::Rc<Vimcode
     ctx.ignorecase = settings.ignorecase;
     ctx.smartcase = settings.smartcase;
     ctx.wrapscan = settings.wrapscan;
+    ctx.smarttab = settings.smarttab;
+    // A negative `'softtabstop'` means "use `'shiftwidth'`".
+    ctx.softtabstop = if settings.softtabstop < 0 {
+        settings.shift_width as usize
+    } else {
+        settings.softtabstop as usize
+    };
     (ctx, hooks)
 }
 

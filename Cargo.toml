@@ -348,12 +348,15 @@ png = "0.18"
 # line resolves.
 quadraui-vim = "0.2"
 quadraui-text = "0.2"
-# #2322 (test-only step of #2320): `src/core/vscode_bridge.rs` is the VS
-# Code-mode sibling of `vim_bridge.rs` above — it runs
-# `quadraui_edit::EditEngine` on a snapshot beside `handle_vscode_key`
-# (`src/core/engine/vscode.rs`) and records differences, installed only by
-# `tests/vscode_mode.rs`/`tests/vscode_keybinding_parity.rs` via
-# `Engine::vscode_shadow_install`. Also pulled in transitively (same
+# #2324: `src/core/vscode_bridge.rs` is the VS Code-mode sibling of
+# `vim_bridge.rs` above — it runs `quadraui_edit::EditEngine` beside
+# `handle_vscode_key` (`src/core/engine/vscode.rs`), either on a snapshot
+# only (`settings.vscode_engine = "shadow"`, recording differences,
+# installed by `tests/vscode_mode.rs`/`tests/vscode_keybinding_parity.rs` via
+# `Engine::vscode_shadow_install`) or live, actually applying its edits
+# (`settings.vscode_engine = "quadraui"`). The 0.2 line is the first to carry
+# Tab/auto-indent, undo-group effects and an explicit unhandled-key result —
+# the live path needs all three. Also pulled in transitively (same
 # `quadraui-editor` chain as `quadraui-vim`/`quadraui-text` above).
 quadraui-edit = "0.2"
 

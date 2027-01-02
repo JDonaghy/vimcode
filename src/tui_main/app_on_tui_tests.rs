@@ -1260,6 +1260,322 @@ mod tests {
             );
         }
 
+        /// `vscode_engine = "quadraui"` (the live `quadraui_edit::EditEngine`
+        /// wiring, `Engine::vscode_live_key` in
+        /// `src/core/vscode_bridge.rs`) actually drives the buffer instead
+        /// of only comparing against it the way `"shadow"` (just above)
+        /// does: typing `{` then `<CR>` inside the resulting empty pair
+        /// splits it across three lines with the inner line indented (VS
+        /// Code's own `IndentAction::IndentOutdent`) — `builtin` only ever
+        /// breaks the line once, leaving `}` at column 0 (see
+        /// `shadow_records_a_real_difference`,
+        /// `src/core/vscode_bridge.rs`, which documents that same gap).
+        /// `Ctrl+Z` undoing back to `{}` on one line afterward proves the
+        /// live edits landed through `builtin`'s own
+        /// `insert_with_undo`/`delete_with_undo` undo tree, not a separate
+        /// history the shared engine would have to keep itself (it keeps
+        /// none — see this module's own top doc).
+        ///
+        /// Fails on unfixed `develop`, where `vscode_engine = "quadraui"`
+        /// is an unknown `:set` option (painting an error on the command
+        /// line) and the brace pair only ever breaks onto two lines.
+        #[test]
+        fn render_content_paints_a_live_quadraui_engine_edit_via_shell_app() {
+            let mut engine = plain_engine();
+            engine.settings.editor_mode = crate::core::settings::EditorMode::Vscode;
+            engine.mode = crate::core::Mode::Insert;
+            let mut h = harness_no_sidebar(engine);
+            let driver = &mut h.driver;
+
+            let ctrl_g = quadraui::UiEvent::KeyPressed {
+                key: quadraui::Key::Char('g'),
+                modifiers: quadraui::Modifiers {
+                    ctrl: true,
+                    ..quadraui::Modifiers::default()
+                },
+                repeat: false,
+            };
+            driver.dispatch(ctrl_g);
+            for c in "set vscode_engine=quadraui".chars() {
+                driver.type_char(c);
+            }
+            driver.press_named(quadraui::NamedKey::Enter);
+
+            // Back in VS Code mode's own Insert state.
+            driver.type_char('{');
+            driver.press_named(quadraui::NamedKey::Enter);
+
+            let screen = driver.screen();
+            // Three lines, gutter-numbered `1`/`2`/`3`: the opening brace
+            // alone, a blank (indented) middle line the cursor now sits on,
+            // and the closing brace alone — `builtin` only ever produces
+            // two (`{` then `}`, no middle line).
+            assert!(
+                screen.lines().any(|l| l.trim_end().ends_with("1 {")),
+                "line 1 should hold only the opening brace; screen:\n{screen}"
+            );
+            assert!(
+                screen.lines().any(|l| l.trim_end().ends_with("3 }")),
+                "the closing brace should paint on its own line 3 (a \
+                 `builtin`-only split leaves it on line 2); screen:\n{screen}"
+            );
+            // `Col 5`: the cursor landed after 4 leading spaces on the
+            // blank middle line — VS Code's own indent-one-level-deeper
+            // `IndentAction::IndentOutdent`, not `builtin`'s un-indented
+            // line break.
+            assert!(
+                screen.contains("Ln 2, Col 5"),
+                "the cursor should land indented on the new middle line; \
+                 screen:\n{screen}"
+            );
+
+            let ctrl_z = quadraui::UiEvent::KeyPressed {
+                key: quadraui::Key::Char('z'),
+                modifiers: quadraui::Modifiers {
+                    ctrl: true,
+                    ..quadraui::Modifiers::default()
+                },
+                repeat: false,
+            };
+            // One undo step per `handle_vscode_key`'s own undo grouping
+            // (the `<CR>` above was its own one-shot group) — one `Ctrl+Z`
+            // suffices to collapse the three lines back to one.
+            driver.dispatch(ctrl_z);
+
+            let screen = driver.screen();
+            assert!(
+                screen.lines().any(|l| l.trim_end().ends_with("1 {}")),
+                "Ctrl+Z should undo the live split back to `{{}}` on one \
+                 line; screen:\n{screen}"
+            );
+        }
+
+        /// `vscode_engine = "quadraui"`'s own `Ctrl+<letter>` event, for the
+        /// tests below — mirrors the inline `ctrl_g`/`ctrl_z` events the
+        /// test above builds by hand.
+        fn quadraui_ctrl_key(c: char) -> quadraui::UiEvent {
+            quadraui::UiEvent::KeyPressed {
+                key: quadraui::Key::Char(c),
+                modifiers: quadraui::Modifiers {
+                    ctrl: true,
+                    ..quadraui::Modifiers::default()
+                },
+                repeat: false,
+            }
+        }
+
+        /// A live-handled pure cursor motion (`Right`) must not mark the
+        /// buffer modified — the `"[+]"` tab-bar marker a real edit paints.
+        /// Regression test for the bug where `vscode_live_key` set
+        /// `*changed = true` unconditionally for every `Consumed` key,
+        /// including cursor motions.
+        #[test]
+        fn render_content_leaves_the_buffer_clean_after_an_arrow_key_via_shell_app() {
+            let mut engine = plain_engine();
+            engine.settings.editor_mode = crate::core::settings::EditorMode::Vscode;
+            engine.settings.vscode_engine = crate::core::settings::VscodeEngineKind::Quadraui;
+            engine.mode = crate::core::Mode::Insert;
+            engine.buffer_mut().insert(0, "hello\n");
+            let mut h = harness_no_sidebar(engine);
+            let driver = &mut h.driver;
+
+            driver.press_named(quadraui::NamedKey::Right);
+            driver.press_named(quadraui::NamedKey::Right);
+
+            let screen = driver.screen();
+            assert!(
+                !screen.contains("[+]"),
+                "an arrow key must not mark the buffer modified under \
+                 `vscode_engine = \"quadraui\"`; screen:\n{screen}"
+            );
+        }
+
+        /// `Ctrl+D` (add next occurrence) must fall through to `builtin`'s
+        /// own multi-cursor implementation under `vscode_engine =
+        /// "quadraui"` — `EditEngine` answers it by growing its own
+        /// `Selections` to more than one entry, which
+        /// `Engine::vscode_live_key` cannot translate onto vimcode's
+        /// `view.extra_cursors` model, so the key must be skipped outright
+        /// (see `vscode_live_skip_reason`, `src/core/vscode_bridge.rs`).
+        #[test]
+        fn render_content_edits_at_both_ctrl_d_cursors_via_shell_app() {
+            let mut engine = plain_engine();
+            engine.settings.editor_mode = crate::core::settings::EditorMode::Vscode;
+            engine.settings.vscode_engine = crate::core::settings::VscodeEngineKind::Quadraui;
+            engine.mode = crate::core::Mode::Insert;
+            engine.buffer_mut().insert(0, "foo bar foo\n");
+            let mut h = harness_no_sidebar(engine);
+            let driver = &mut h.driver;
+
+            driver.dispatch(quadraui::UiEvent::KeyPressed {
+                key: quadraui::Key::Named(quadraui::NamedKey::Home),
+                modifiers: quadraui::Modifiers::default(),
+                repeat: false,
+            });
+            driver.dispatch(quadraui_ctrl_key('d')); // select first "foo"
+            driver.dispatch(quadraui_ctrl_key('d')); // add cursor at second "foo"
+            driver.type_char('X'); // replace both selections at once
+
+            let screen = driver.screen();
+            assert!(
+                screen.lines().any(|l| l.trim_end().ends_with("1 X bar X")),
+                "Ctrl+D Ctrl+D then typing must replace both occurrences of \
+                 \"foo\"; screen:\n{screen}"
+            );
+        }
+
+        /// `Ctrl+V` never reaches `Engine::handle_key` at all on a real
+        /// terminal — quadraui's runner reads the system clipboard itself
+        /// and redelivers it as `UiEvent::ClipboardPaste`
+        /// (`App::handle_dispatch`'s own arm, `src/app/dispatch.rs`),
+        /// routed through `Engine::route_paste`, entirely independent of
+        /// `vscode_live_key`/`vscode_live_skip_reason`. Confirms a paste
+        /// still lands in the buffer with `vscode_engine = "quadraui"`
+        /// active — the live engine has no code path that could intercept
+        /// it either way, but the issue's acceptance calls out "paste" by
+        /// name.
+        #[test]
+        fn render_content_pastes_via_clipboard_paste_event_with_the_live_engine_via_shell_app() {
+            let mut engine = plain_engine();
+            engine.settings.editor_mode = crate::core::settings::EditorMode::Vscode;
+            engine.settings.vscode_engine = crate::core::settings::VscodeEngineKind::Quadraui;
+            engine.mode = crate::core::Mode::Insert;
+            engine.buffer_mut().insert(0, "abc\n");
+            let mut h = harness_no_sidebar(engine);
+            let driver = &mut h.driver;
+
+            driver.press_named(quadraui::NamedKey::End);
+            driver.dispatch(quadraui::UiEvent::ClipboardPaste("XYZ".to_string()));
+
+            let screen = driver.screen();
+            assert!(
+                screen.lines().any(|l| l.trim_end().ends_with("1 abcXYZ")),
+                "a `ClipboardPaste` event must still insert its text with \
+                 `vscode_engine = \"quadraui\"` active; screen:\n{screen}"
+            );
+        }
+
+        /// `Ctrl+C` after a live-handled `Shift+Right` selection must copy
+        /// the selected text, proving `vscode_live_key` keeps `self.mode`
+        /// in lockstep with `visual_anchor` — `get_visual_selection_text`
+        /// (`src/core/engine/visual.rs`) branches on `self.mode`, so
+        /// leaving it at `Insert` after a live selection would make
+        /// `builtin`'s own `Ctrl+C` (still `builtin`'s, since clipboard
+        /// keys are skipped by `vscode_live_skip_reason`) see no selection
+        /// at all and copy nothing.
+        #[test]
+        fn render_content_copies_a_live_handled_selection_via_shell_app() {
+            let mut engine = plain_engine();
+            engine.settings.editor_mode = crate::core::settings::EditorMode::Vscode;
+            engine.settings.vscode_engine = crate::core::settings::VscodeEngineKind::Quadraui;
+            engine.mode = crate::core::Mode::Insert;
+            engine.buffer_mut().insert(0, "abc\n");
+            let mut h = harness_no_sidebar(engine);
+            let driver = &mut h.driver;
+
+            driver.dispatch(quadraui::UiEvent::KeyPressed {
+                key: quadraui::Key::Named(quadraui::NamedKey::Home),
+                modifiers: quadraui::Modifiers::default(),
+                repeat: false,
+            });
+            // `Shift+Right` x3: live-handled selection extension — selects
+            // "abc" in full.
+            for _ in 0..3 {
+                driver.dispatch(quadraui::UiEvent::KeyPressed {
+                    key: quadraui::Key::Named(quadraui::NamedKey::Right),
+                    modifiers: quadraui::Modifiers {
+                        shift: true,
+                        ..quadraui::Modifiers::default()
+                    },
+                    repeat: false,
+                });
+            }
+            driver.dispatch(quadraui_ctrl_key('c')); // copy the selection
+
+            let (text, _) = h
+                .engine
+                .borrow_mut()
+                .get_register_content('+')
+                .expect("Ctrl+C must populate the clipboard register");
+            assert_eq!(
+                text, "abc",
+                "Ctrl+C must copy exactly the live-handled selection"
+            );
+        }
+
+        /// A live-handled `BackSpace` that actually deletes text must
+        /// re-trigger the completion popup, exactly like `builtin`'s own
+        /// `BackSpace` arm (`src/core/engine/vscode.rs`) — otherwise the
+        /// popup never opens while editing under `vscode_engine =
+        /// "quadraui"`. Regression test for the bug where
+        /// `Engine::vscode_live_key` never called `trigger_completion`.
+        #[test]
+        fn render_content_reopens_completion_after_a_live_backspace_via_shell_app() {
+            let mut engine = plain_engine();
+            engine.settings.editor_mode = crate::core::settings::EditorMode::Vscode;
+            engine.settings.vscode_engine = crate::core::settings::VscodeEngineKind::Quadraui;
+            engine.mode = crate::core::Mode::Insert;
+            engine.buffer_mut().insert(0, "hellx\nhello\n");
+            engine.view_mut().cursor = crate::core::Cursor { line: 0, col: 5 };
+            let mut h = harness_no_sidebar(engine);
+            let driver = &mut h.driver;
+
+            driver.press_named(quadraui::NamedKey::Backspace);
+
+            let screen = driver.screen();
+            // The popup paints over the buffer's own second line (also
+            // "hello"), so this only asserts the candidate is visible
+            // *somewhere* rather than counting occurrences.
+            assert!(
+                driver.find_bounds("│tx hello").is_some(),
+                "backspacing \"hellx\" down to \"hell\" should re-trigger \
+                 completion and show \"hello\" in the popup; screen:\n{screen}"
+            );
+        }
+
+        /// `Tab` with the auto-triggered completion popup open must accept
+        /// the selected candidate in VS Code mode (the mode's default
+        /// `completion_keys.accept` binding), on both VS Code engines.
+        /// Typing "hel" opens the popup with "hello"; `Tab` must replace
+        /// the word with "hello" rather than indent.
+        #[test]
+        fn render_content_accepts_a_vscode_completion_with_tab_via_shell_app() {
+            for kind in [
+                crate::core::settings::VscodeEngineKind::Builtin,
+                crate::core::settings::VscodeEngineKind::Quadraui,
+            ] {
+                let mut engine = plain_engine();
+                engine.settings.editor_mode = crate::core::settings::EditorMode::Vscode;
+                engine.settings.vscode_engine = kind;
+                engine.mode = crate::core::Mode::Insert;
+                engine.buffer_mut().insert(0, "\nhello\n");
+                let mut h = harness_no_sidebar(engine);
+                let driver = &mut h.driver;
+
+                driver.type_char('h');
+                driver.type_char('e');
+                driver.type_char('l');
+                let screen = driver.screen();
+                assert!(
+                    driver.find_bounds("│tx hello").is_some(),
+                    "{kind:?}: typing \"hel\" should open the completion popup \
+                     with \"hello\"; screen:\n{screen}"
+                );
+                driver.press_named(quadraui::NamedKey::Tab);
+
+                let screen = driver.screen();
+                assert!(
+                    screen.lines().any(|l| l.trim_end().ends_with("1 hello")),
+                    "{kind:?}: Tab must accept the \"hello\" completion on \
+                     line 1; screen:\n{screen}"
+                );
+                assert!(
+                    driver.find_bounds("│tx hello").is_none(),
+                    "{kind:?}: accepting must close the popup; screen:\n{screen}"
+                );
+            }
+        }
+
         /// Editing the changed line of a diff pane to equal the other side
         /// must repaint with no diff highlight left: the diff is recomputed
         /// from the edited text, not kept from `:diffsplit` time.

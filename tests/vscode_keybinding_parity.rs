@@ -147,7 +147,19 @@ fn vscode_mode(e: &mut vimcode_core::Engine) {
     e.settings.editor_mode = EditorMode::Vscode;
     e.mode = Mode::Insert;
     e.visual_anchor = None;
-    e.vscode_shadow_install();
+    if vscode_live_suite() {
+        e.settings.vscode_engine = vimcode_core::core::settings::VscodeEngineKind::Quadraui;
+    } else {
+        e.vscode_shadow_install();
+    }
+}
+
+/// Whether this file is compiled as `tests/vscode_keybinding_parity_live.rs`'s
+/// `live_suite` module — the same tests run with
+/// `settings.vscode_engine = "quadraui"`, so `quadraui_edit::EditEngine`
+/// applies every key it binds instead of only shadowing it.
+fn vscode_live_suite() -> bool {
+    module_path!().ends_with("::live_suite")
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -2692,6 +2704,17 @@ const KNOWN_GAPS: &[&str] = &[
     "CTRL_K_FOLD_ALL_UNFOLD_ALL_UNBOUND",
 ];
 
+/// The `settings.vscode_engine = "quadraui"` deviations from this file's
+/// expectations, consulted only when it runs as
+/// `tests/vscode_keybinding_parity_live.rs`. Each entry is a [`KNOWN_GAPS`]
+/// label that `quadraui_edit::EditEngine` closes because it binds the chord
+/// itself, so on the live engine the gap's body passes and [`gap_gate`]
+/// expects it to:
+///
+/// - `CMD_SHIFT_Z_REDO_UNREACHABLE_ON_MAC`: `EditEngine` binds Ctrl+Shift+Z
+///   to redo, which the built-in dispatch has no arm for.
+const VSCODE_LIVE_KNOWN_DEVIATIONS: &[&str] = &["CMD_SHIFT_Z_REDO_UNREACHABLE_ON_MAC"];
+
 /// Run `body`, gated on whether `label` is listed in [`KNOWN_GAPS`]. Mirrors
 /// `src/harness.rs::known_bug_gate_outcome` exactly (see that function's doc
 /// for the full table and the panic-hook/guard-poisoning rationale, which
@@ -2699,7 +2722,8 @@ const KNOWN_GAPS: &[&str] = &[
 /// `pub(crate)` to the `vimcode_core` lib crate and this file is compiled as
 /// a separate crate.
 fn gap_gate_outcome<F: FnOnce()>(label: &str, body: F) -> GapOutcome {
-    let listed = KNOWN_GAPS.contains(&label);
+    let closed_by_live = vscode_live_suite() && VSCODE_LIVE_KNOWN_DEVIATIONS.contains(&label);
+    let listed = KNOWN_GAPS.contains(&label) && !closed_by_live;
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)).is_err();
     match (panicked, listed) {
         (false, false) => GapOutcome::Pass,
@@ -2724,6 +2748,18 @@ fn gap_gate(label: &'static str, body: impl FnOnce()) {
              listed in KNOWN_GAPS — the fix landed; delete the KNOWN_GAPS \
              entry and update the matching VSCODE_BINDINGS row to `Matches`"
         ),
+    }
+}
+
+/// Every live-engine deviation names a real [`KNOWN_GAPS`] entry, so a gap
+/// deleted from that list cannot linger here.
+#[test]
+fn vscode_live_known_deviations_are_known_gaps() {
+    for label in VSCODE_LIVE_KNOWN_DEVIATIONS {
+        assert!(
+            KNOWN_GAPS.contains(label),
+            "VSCODE_LIVE_KNOWN_DEVIATIONS lists {label:?}, which is not in KNOWN_GAPS"
+        );
     }
 }
 
