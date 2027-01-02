@@ -15,8 +15,6 @@ dot:A X Home Y j .
 dot:i X End Y j .
 dot:A X Up Y jj .
 dot:Left then BS BS j .
-dot:& repeat sub
-dot:g&
 dot:@:
 dot:"1p . . increments
 dot:i<C-w> .

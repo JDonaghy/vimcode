@@ -6,17 +6,13 @@
 # Also listed in quadraui/misc.txt: shared-engine gaps already tracked
 # against Neovim there.
 misc:gp charwise multi
-misc:r Tab
 misc:R at eol then BS
-misc:& after &&
-misc:g& after range
 misc:gv after p
 misc:gqgq
 misc:gwgw
 misc:. after :normal
 misc:. after :g normal
 misc:dot after @:
-misc:gR spans a tab's full width
 
 # Shadow-only: an intermediate state or an unasserted register differs
 # (e.g. the built-in engine leaves "0 unset after a text-object yank, "1

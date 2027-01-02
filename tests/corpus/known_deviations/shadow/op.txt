@@ -5,11 +5,8 @@
 
 # Also listed in quadraui/op.txt: shared-engine gaps already tracked
 # against Neovim there.
-op:]p
-op:[p
 op:gqq tw20
 op:gqip tw20
-op:gqj joins short
 op:gwip cursor
 op:gqq cursor
 op:gqq indented

@@ -5,9 +5,12 @@
 
 # Also listed in quadraui/undo.txt: shared-engine gaps already tracked
 # against Neovim there.
-undo:C-g u splits
 undo:g- crosses a branch abandoned by u then edit
 undo:g+ crosses a branch abandoned by u then edit
+
+# Also listed in builtin/undo.txt: a built-in engine gap against Neovim
+# that quadraui_vim does not share.
+undo:UU
 
 # Shadow-only: an intermediate state or an unasserted register differs
 # (e.g. the built-in engine leaves "0 unset after a text-object yank, "1
