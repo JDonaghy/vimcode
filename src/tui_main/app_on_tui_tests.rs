@@ -1533,6 +1533,49 @@ mod tests {
             );
         }
 
+        /// `Tab` with the auto-triggered completion popup open must accept
+        /// the selected candidate in VS Code mode (the mode's default
+        /// `completion_keys.accept` binding), on both VS Code engines.
+        /// Typing "hel" opens the popup with "hello"; `Tab` must replace
+        /// the word with "hello" rather than indent.
+        #[test]
+        fn render_content_accepts_a_vscode_completion_with_tab_via_shell_app() {
+            for kind in [
+                crate::core::settings::VscodeEngineKind::Builtin,
+                crate::core::settings::VscodeEngineKind::Quadraui,
+            ] {
+                let mut engine = plain_engine();
+                engine.settings.editor_mode = crate::core::settings::EditorMode::Vscode;
+                engine.settings.vscode_engine = kind;
+                engine.mode = crate::core::Mode::Insert;
+                engine.buffer_mut().insert(0, "\nhello\n");
+                let mut h = harness_no_sidebar(engine);
+                let driver = &mut h.driver;
+
+                driver.type_char('h');
+                driver.type_char('e');
+                driver.type_char('l');
+                let screen = driver.screen();
+                assert!(
+                    driver.find_bounds("│tx hello").is_some(),
+                    "{kind:?}: typing \"hel\" should open the completion popup \
+                     with \"hello\"; screen:\n{screen}"
+                );
+                driver.press_named(quadraui::NamedKey::Tab);
+
+                let screen = driver.screen();
+                assert!(
+                    screen.lines().any(|l| l.trim_end().ends_with("1 hello")),
+                    "{kind:?}: Tab must accept the \"hello\" completion on \
+                     line 1; screen:\n{screen}"
+                );
+                assert!(
+                    driver.find_bounds("│tx hello").is_none(),
+                    "{kind:?}: accepting must close the popup; screen:\n{screen}"
+                );
+            }
+        }
+
         /// Editing the changed line of a diff pane to equal the other side
         /// must repaint with no diff highlight left: the diff is recomputed
         /// from the edited text, not kept from `:diffsplit` time.
