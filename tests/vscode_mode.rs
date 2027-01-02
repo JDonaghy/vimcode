@@ -15,7 +15,19 @@ fn vscode_mode(e: &mut vimcode_core::Engine) {
     e.settings.editor_mode = vimcode_core::core::settings::EditorMode::Vscode;
     e.mode = Mode::Insert;
     e.visual_anchor = None;
-    e.vscode_shadow_install();
+    if vscode_live_suite() {
+        e.settings.vscode_engine = vimcode_core::core::settings::VscodeEngineKind::Quadraui;
+    } else {
+        e.vscode_shadow_install();
+    }
+}
+
+/// Whether this file is compiled as `tests/vscode_mode_live.rs`'s
+/// `live_suite` module — the same tests run with
+/// `settings.vscode_engine = "quadraui"`, so `quadraui_edit::EditEngine`
+/// applies every key it binds instead of only shadowing it.
+fn vscode_live_suite() -> bool {
+    module_path!().ends_with("::live_suite")
 }
 
 /// Send a key in VSCode mode (delegates to handle_key which dispatches to handle_vscode_key).
