@@ -1109,6 +1109,32 @@ impl Engine {
         }
     }
 
+    /// Accepts the display-only completion popup's selected candidate when
+    /// `key_name`/`ctrl` match the VS Code-mode accept binding. Returns
+    /// whether the key was consumed.
+    fn vscode_accept_completion(&mut self, key_name: &str, ctrl: bool, changed: &mut bool) -> bool {
+        if !self.completion_display_only {
+            return false;
+        }
+        let Some(idx) = self.completion_idx else {
+            return false;
+        };
+        if idx >= self.completion_candidates.len() {
+            return false;
+        }
+        let accept_key = self
+            .settings
+            .completion_keys
+            .accept(self.settings.editor_mode);
+        if !Self::key_matches_binding(&accept_key, ctrl, key_name) {
+            return false;
+        }
+        self.apply_completion_candidate(idx);
+        self.dismiss_completion();
+        *changed = true;
+        true
+    }
+
     // ── Main VSCode key dispatcher ───────────────────────────────────────────
 
     pub(crate) fn handle_vscode_key(
@@ -1198,11 +1224,16 @@ impl Engine {
         // which then falls through to this file's own dispatch exactly as
         // `vscode_engine = "builtin"` would; see that function's own doc
         // (`src/core/vscode_bridge.rs`) for the full boundary.
-        let live_handled = self.settings.vscode_engine
-            == crate::core::settings::VscodeEngineKind::Quadraui
-            && self
-                .vscode_live_key(key_name, unicode, ctrl, &mut changed)
-                .is_some();
+        // The mode's completion accept key (`completion_keys.accept`, `Tab`
+        // by default) applies the auto-triggered popup's selected candidate
+        // on either engine, ahead of both dispatchers.
+        let accepted_completion = self.vscode_accept_completion(key_name, ctrl, &mut changed);
+
+        let live_handled = accepted_completion
+            || (self.settings.vscode_engine == crate::core::settings::VscodeEngineKind::Quadraui
+                && self
+                    .vscode_live_key(key_name, unicode, ctrl, &mut changed)
+                    .is_some());
 
         if !live_handled {
             // ── Ctrl+K chord: second key dispatch ────────────────────────────
