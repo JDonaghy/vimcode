@@ -1,8 +1,22 @@
 use super::*;
+use crate::core::buffer_manager::ReloadOutcome;
+use crate::core::local_history::{self, LocalHistoryConfig};
 
 /// `(mark char, absolute character offset)` pairs — see
 /// `Engine::snapshot_marks_as_offsets` / `restore_marks_from_offsets`.
 type MarkOffsets = Vec<(char, usize)>;
+
+/// Outcome of checking a prospective move for a destination conflict —
+/// computed by the "Confirm Move"/"Move file" dialog handlers *before*
+/// calling `Engine::move_file`, so a file conflict can be routed to the
+/// "Confirm Replace" dialog instead of `move_file` simply failing.
+pub(crate) enum MoveConflict {
+    /// The resolved destination holds a distinct file — offer Replace/Cancel.
+    File(PathBuf),
+    /// The resolved destination holds a folder — always refused, never
+    /// replaced or merged.
+    Folder(PathBuf),
+}
 
 /// Consecutive `Same` lines a windowed re-diff (`Engine::diff_splice_window`)
 /// requires on each side of an edit before trusting that boundary: deep
@@ -657,6 +671,69 @@ impl Engine {
             .save_line_for_undo(current_line);
     }
 
+    /// The local-history settings for one save or reload, as
+    /// [`BufferState::save`] / [`BufferState::reload_from_disk`] take them.
+    pub(crate) fn local_history_config(&self) -> LocalHistoryConfig {
+        LocalHistoryConfig {
+            enabled: self.settings.localhistory,
+            max_entries: self.settings.localhistorymaxentries,
+            max_file_size: (self.settings.localhistorymaxfilesize as u64).saturating_mul(1024),
+            dir: local_history::default_dir(),
+        }
+    }
+
+    /// Replace the text of the buffer showing `target` with the local-history
+    /// entry stored in `entry_file`, as one undoable, unsaved change — the
+    /// `:LocalHistory` picker's confirm action. Opens `target` first when it
+    /// isn't the active buffer; a file that no longer exists on disk opens
+    /// as an empty new-file buffer, so the restored text can be saved back
+    /// to its old path. Nothing is written to disk.
+    pub(crate) fn restore_local_history(&mut self, target: &Path, entry_file: &Path) {
+        let Some(text) = local_history::read_content(entry_file) else {
+            self.message = "Local history entry could not be read".to_string();
+            return;
+        };
+        let key = local_history::canonical_key(target);
+        let active_matches = self
+            .active_buffer_state()
+            .file_path
+            .as_deref()
+            .is_some_and(|p| local_history::canonical_key(p) == key);
+        if !active_matches {
+            self.open_file_in_tab(target);
+            let opened = self
+                .active_buffer_state()
+                .file_path
+                .as_deref()
+                .is_some_and(|p| local_history::canonical_key(p) == key);
+            if !opened {
+                return;
+            }
+        }
+        self.escape_to_normal();
+        let buf_id = self.active_buffer_id();
+        if self.buffer().to_string() == text {
+            self.message = "Buffer already matches that version".to_string();
+            return;
+        }
+        self.start_undo_group_at(Cursor::default());
+        let len = self.buffer().len_chars();
+        if len > 0 {
+            self.delete_with_undo(0, len);
+        }
+        if !text.is_empty() {
+            self.insert_with_undo(0, &text);
+        }
+        self.view_mut().cursor = Cursor::default();
+        self.finish_undo_group();
+        let state = self.active_buffer_state_mut();
+        state.dirty = true;
+        state.update_syntax();
+        self.lsp_dirty_buffers.insert(buf_id, true);
+        self.clamp_views_to_buffer(buf_id);
+        self.message = "Restored from local history (u to undo, :w to keep)".to_string();
+    }
+
     /// Save the active buffer to its file.
     pub fn save(&mut self) -> Result<(), String> {
         // Keymaps scratch buffer: save content back to settings instead of disk
@@ -701,8 +778,9 @@ impl Engine {
             // for back-compat: shipped extensions rely on "the file is
             // already on disk" at that point).
             self.plugin_event("BufWritePre", &path_str);
+            let local_history = self.local_history_config();
             let state = self.active_buffer_state_mut();
-            match state.save() {
+            match state.save(&local_history) {
                 Ok(line_count) => {
                     let rel = self.copy_relative_path(path);
                     self.message = format!("\"{}\" {}L written", rel, line_count);
@@ -780,12 +858,13 @@ impl Engine {
             .get(buffer_id)
             .and_then(|s| s.file_path.clone())
             .ok_or_else(|| "no file name".to_string())?;
+        let local_history = self.local_history_config();
         let state = self
             .buffer_manager
             .get_mut(buffer_id)
             .ok_or_else(|| "buffer no longer exists".to_string())?;
         state
-            .save()
+            .save(&local_history)
             .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
         self.refresh_git_diff(buffer_id);
         self.lsp_did_save(buffer_id);
@@ -882,26 +961,53 @@ impl Engine {
                 }
             } else {
                 // Buffer is clean — silently reload.
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                if let Some(state) = self.buffer_manager.get_mut(buf_id) {
-                    if state.reload_from_disk().is_ok() {
-                        self.clamp_views_to_buffer(buf_id);
-                        // Re-sync the buffer with the LSP server so
-                        // semantic_tokens (which override tree-sitter for
-                        // Rust) are refreshed against the new content.
-                        // lsp_flush_changes clears the cached tokens,
-                        // sends notify_did_change, and re-requests them.
-                        self.lsp_dirty_buffers.insert(buf_id, true);
-                        self.message = format!("\"{}\" reloaded", name);
-                        any_changed = true;
-                    }
-                }
+                any_changed |= self.reload_changed_buffer(buf_id);
             }
         }
         any_changed
+    }
+
+    /// Replace a buffer's text with what is on disk, as one undoable step,
+    /// and bring everything that depends on the text back in line with it:
+    /// cursors and scroll in every window, the git gutter, the LSP server.
+    /// Every reload goes through here, whatever asked for it.
+    pub(crate) fn reload_buffer_from_disk(
+        &mut self,
+        buf_id: BufferId,
+    ) -> std::io::Result<ReloadOutcome> {
+        let undoreload = self.settings.undoreload;
+        let local_history = self.local_history_config();
+        let Some(state) = self.buffer_manager.get_mut(buf_id) else {
+            return Err(std::io::ErrorKind::NotFound.into());
+        };
+        let outcome = state.reload_from_disk(undoreload, &local_history)?;
+        self.clamp_views_to_buffer(buf_id);
+        self.refresh_git_diff(buf_id);
+        // semantic_tokens (which override tree-sitter for Rust) must be
+        // refreshed against the new content. lsp_flush_changes clears the
+        // cached tokens, sends notify_did_change, and re-requests them.
+        self.lsp_dirty_buffers.insert(buf_id, true);
+        Ok(outcome)
+    }
+
+    /// Reload a buffer because something outside vimcode changed its file,
+    /// and say so. Returns `true` if the text changed: when the disk already
+    /// matches the buffer (a bare `touch`, or vimcode's own save) nothing is
+    /// reported.
+    fn reload_changed_buffer(&mut self, buf_id: BufferId) -> bool {
+        let hint = match self.reload_buffer_from_disk(buf_id) {
+            Ok(ReloadOutcome::Replaced) => " (u to restore)",
+            Ok(ReloadOutcome::ReplacedNoUndo) => "",
+            Ok(ReloadOutcome::Unchanged) | Err(_) => return false,
+        };
+        let name = self
+            .buffer_manager
+            .get(buf_id)
+            .and_then(|s| s.file_path.as_deref()?.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.message = format!("\"{}\" reloaded from disk{}", name, hint);
+        true
     }
 
     /// Save the current buffer, optionally requesting LSP formatting first.
@@ -2069,15 +2175,20 @@ impl Engine {
             Some(d) => d.to_path_buf(),
             None => return,
         };
+        // Best-effort: copy the on-disk text about to be thrown away into
+        // local history before reverting, same as a Source Control
+        // discard (`Engine::sc_discard_file`). A capture failure never
+        // blocks the revert here — there is no confirmation dialog on
+        // this path to redirect to.
+        if self.local_history_active() {
+            let _ = self.capture_before_discard(std::slice::from_ref(&path), true);
+        }
         match git::revert_hunk(&dir, &peek.file_header, &peek.hunk) {
             Ok(()) => {
-                // Reload buffer contents from disk.
-                if let Ok(contents) = std::fs::read_to_string(&path) {
-                    if let Some(state) = self.buffer_manager.get_mut(bid) {
-                        state.buffer.content = ropey::Rope::from_str(&contents).into();
-                    }
-                }
-                self.refresh_git_diff(bid);
+                // Reload buffer contents from disk, through the undo tree
+                // like any other reload, so `u` can bring the hunk back
+                // rather than swapping `buffer.content` directly.
+                let _ = self.reload_buffer_from_disk(bid);
                 self.compute_diff();
                 self.message = "Hunk reverted".to_string();
             }
@@ -2537,13 +2648,129 @@ impl Engine {
     // File rename / move
     // =======================================================================
 
+    /// The error `rename_file` returns, and `handle_explorer_edit_confirmed`
+    /// recognises, when `new_name` is already taken by a different
+    /// filesystem entry than the one being renamed.
+    pub(crate) fn rename_conflict_message(new_name: &str) -> String {
+        format!("'{}' already exists", new_name)
+    }
+
+    /// Whether `new_path` is occupied by a filesystem entry distinct from
+    /// `old_path`.
+    ///
+    /// Compares the *entries* at each path (see `same_filesystem_entry`,
+    /// which never follows symlinks on either platform) rather than the
+    /// files they resolve to. Canonicalizing both sides would conflate a
+    /// symlink with the file it points at: renaming a symlink onto its own
+    /// target would then look like a case-only rename of "the same file",
+    /// and `fs::rename` would silently replace the target's contents with
+    /// the symlink. Comparing entry identity still lets a case-only rename
+    /// through on a case-insensitive filesystem, because looking up
+    /// `new_path` there resolves to the very same directory entry as
+    /// `old_path`.
+    ///
+    /// Uses `symlink_metadata` rather than `Path::exists` so a broken
+    /// symlink at `new_path` is treated as occupied instead of "not there".
+    ///
+    /// This check runs immediately before the `fs::rename` call, but the two
+    /// are not atomic: a check-then-rename race is possible if something
+    /// else creates or removes `new_path` in between. Closing that race
+    /// would need a platform no-replace rename primitive (e.g. Linux's
+    /// `renameat2(RENAME_NOREPLACE)` or Windows' `MoveFileExW` without
+    /// `MOVEFILE_REPLACE_EXISTING`), which this function does not use.
+    fn rename_destination_occupied(old_path: &Path, new_path: &Path) -> bool {
+        if new_path.symlink_metadata().is_err() {
+            // No entry at all at `new_path` (not even a broken symlink).
+            return false;
+        }
+        if old_path.symlink_metadata().is_err() {
+            // `old_path` vanished underneath us; treat the destination as
+            // occupied rather than risk replacing it.
+            return true;
+        }
+        !Self::same_filesystem_entry(old_path, new_path)
+    }
+
+    /// Whether `a` and `b` are the same filesystem entry (same device/volume
+    /// and same file id), as opposed to two distinct entries that merely
+    /// point at or contain equal data. Neither side follows symlinks, so a
+    /// symlink is its own entry distinct from whatever it points at. Returns
+    /// `false` (not the same entry) if identity cannot be determined for
+    /// either side, so callers that treat "not the same" as "occupied" never
+    /// replace a file on doubt.
+    #[cfg(unix)]
+    fn same_filesystem_entry(a: &Path, b: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        match (a.symlink_metadata(), b.symlink_metadata()) {
+            (Ok(a_meta), Ok(b_meta)) => {
+                a_meta.dev() == b_meta.dev() && a_meta.ino() == b_meta.ino()
+            }
+            _ => false,
+        }
+    }
+
+    /// Windows counterpart of the unix `(dev, ino)` identity check above.
+    ///
+    /// `std::os::windows::fs::MetadataExt::{volume_serial_number,file_index}`
+    /// would give the same (volume, file id) pair directly from `Metadata`,
+    /// but both are gated behind the nightly-only `windows_by_handle`
+    /// feature, unavailable on the stable toolchain `rust-toolchain.toml`
+    /// pins this crate to. `same_file::Handle` gets there on stable by
+    /// opening a `HANDLE` and calling `GetFileInformationByHandle` itself.
+    ///
+    /// `same_file::Handle::from_path`/`is_same_file` follow symlinks, which
+    /// is wrong here (see `rename_destination_occupied`'s doc comment), so
+    /// each path is opened directly via `CreateFile` with
+    /// `FILE_FLAG_BACKUP_SEMANTICS` (required to open a directory at all)
+    /// and `FILE_FLAG_OPEN_REPARSE_POINT` (stops the open itself from
+    /// following a symlink/reparse point), then compared via
+    /// `Handle::from_file`. Both handles are kept open for the comparison;
+    /// closing one and reopening by path would reintroduce a race where the
+    /// entry changes in between.
+    #[cfg(windows)]
+    fn same_filesystem_entry(a: &Path, b: &Path) -> bool {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+        fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)
+        }
+
+        let (Ok(a_file), Ok(b_file)) = (open_no_follow(a), open_no_follow(b)) else {
+            return false;
+        };
+        match (
+            same_file::Handle::from_file(a_file),
+            same_file::Handle::from_file(b_file),
+        ) {
+            (Ok(a_handle), Ok(b_handle)) => a_handle == b_handle,
+            _ => false,
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn same_filesystem_entry(_a: &Path, _b: &Path) -> bool {
+        false
+    }
+
     /// Rename or move a single file / directory within the filesystem.
     ///
     /// `new_name` is the bare name (no path separators).  The new location is
     /// built as `old_path.parent() / new_name`.
     ///
-    /// Any open buffer whose `file_path` matches `old_path` is updated in
-    /// place so the editor does not show a stale path.
+    /// Refuses when `new_name` is already taken by a different filesystem
+    /// entry rather than silently replacing it (see
+    /// `rename_destination_occupied`).
+    ///
+    /// Any open buffer under `old_path` — itself, or (for a folder) a
+    /// descendant — is relocated to the corresponding path under `new_path`
+    /// in place, via `relocate_buffers_under`, so the editor never shows a
+    /// stale path.
     pub fn rename_file(&mut self, old_path: &Path, new_name: &str) -> Result<(), String> {
         if new_name.is_empty() {
             return Err("Name cannot be empty".to_string());
@@ -2555,19 +2782,156 @@ impl Engine {
             .parent()
             .ok_or_else(|| "Cannot rename root".to_string())?;
         let new_path = parent.join(new_name);
+        if Self::rename_destination_occupied(old_path, &new_path) {
+            return Err(Self::rename_conflict_message(new_name));
+        }
         std::fs::rename(old_path, &new_path).map_err(|e| format!("Rename failed: {}", e))?;
 
-        // Update any open buffer that was showing the old path.
-        for id in self.buffer_manager.list() {
-            if let Some(state) = self.buffer_manager.get_mut(id) {
-                if state.file_path.as_deref() == Some(old_path) {
-                    state.canonical_path = new_path.canonicalize().ok();
-                    state.file_path = Some(new_path.clone());
-                    self.refresh_git_diff(id);
-                }
-            }
-        }
+        self.relocate_buffers_under(old_path, &new_path);
         Ok(())
+    }
+
+    /// Update every open buffer whose path falls under `old_root` — either
+    /// `old_root` itself (a single-file rename/move) or a descendant of it
+    /// (a folder rename/move) — to the corresponding path under `new_root`,
+    /// after the filesystem entry has already been renamed/moved.
+    ///
+    /// Relocates everything a stale path would break: `file_path` and
+    /// `canonical_path` (so the tab label and save target follow), git
+    /// status (`refresh_git_diff`), the file-watch subscription, the open
+    /// LSP document (close at the old URI, reopen at the new one — see
+    /// `lsp_notify_file_renamed`), and the swap file (deleted at the old
+    /// location, recreated at the new one so a crash right after the
+    /// rename doesn't lose work). Buffer content and dirty state are left
+    /// untouched throughout, so unsaved edits ride along unchanged.
+    fn relocate_buffers_under(&mut self, old_root: &Path, new_root: &Path) {
+        let affected: Vec<(BufferId, PathBuf, Option<PathBuf>, PathBuf)> = self
+            .buffer_manager
+            .list()
+            .into_iter()
+            .filter_map(|id| {
+                let state = self.buffer_manager.get(id)?;
+                let old_path = state.file_path.clone()?;
+                let rel = old_path.strip_prefix(old_root).ok()?;
+                let new_path = if rel.as_os_str().is_empty() {
+                    new_root.to_path_buf()
+                } else {
+                    new_root.join(rel)
+                };
+                Some((id, old_path, state.canonical_path.clone(), new_path))
+            })
+            .collect();
+
+        for (id, old_path, old_canonical, new_path) in affected {
+            // Delete the swap file and drop the watch *before* flipping
+            // `file_path`/`canonical_path` below — both `swap_delete_for_buffer`
+            // and `unwatch_file` key off the buffer's path as it stands right
+            // now (the old one).
+            //
+            // `unwatch_file` re-canonicalizes its argument, which would fail
+            // now that `old_path` has already been renamed on disk and fall
+            // back to the argument as given — so pass the *pre-rename*
+            // canonical path directly when there is one, to match what
+            // `watch_file` actually registered (symlink-resolved) rather
+            // than `old_path` verbatim.
+            self.swap_delete_for_buffer(id);
+            self.unwatch_file(old_canonical.as_deref().unwrap_or(&old_path));
+
+            if let Some(state) = self.buffer_manager.get_mut(id) {
+                state.file_path = Some(new_path.clone());
+                state.canonical_path = new_path.canonicalize().ok();
+            }
+            self.refresh_git_diff(id);
+            self.watch_file(&new_path);
+            self.lsp_notify_file_renamed(id, &old_path, old_canonical.as_deref());
+            // Recreate immediately (rather than waiting for the next
+            // `tick_swap_files`) so the swap file tracks the buffer's new
+            // location right away, no matter how soon a crash follows.
+            self.swap_create_for_buffer(id);
+        }
+    }
+
+    /// `path`'s file name, falling back to the full path when it has none
+    /// (e.g. root). Used by the move-conflict messages to name the
+    /// offending entry without the full, potentially very long, path.
+    fn display_name(path: &Path) -> String {
+        path.file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.to_string_lossy().to_string())
+    }
+
+    /// The error `move_file` returns, and the "Confirm Move"/"Move file"
+    /// dialog handlers recognise, when the resolved destination already
+    /// holds a file distinct from `src`. Distinct from
+    /// `move_folder_conflict_message` because this case is eligible for the
+    /// "Confirm Replace" dialog rather than a flat refusal.
+    ///
+    /// Names just `final_dest`'s file name, not the full path — same as
+    /// `rename_conflict_message` — so the message stays short enough to
+    /// render in full on the status line regardless of how deep the
+    /// destination directory is.
+    pub(crate) fn move_conflict_message(final_dest: &Path) -> String {
+        format!("'{}' already exists", Self::display_name(final_dest))
+    }
+
+    /// The error `move_file` returns when the resolved destination already
+    /// holds a folder. Always refused: a folder is never replaced or merged
+    /// by a move, regardless of what the "Confirm Replace" dialog would
+    /// otherwise offer for a file.
+    pub(crate) fn move_folder_conflict_message(final_dest: &Path) -> String {
+        format!(
+            "'{}' is a folder and cannot be replaced",
+            Self::display_name(final_dest)
+        )
+    }
+
+    /// Resolve the literal path `move_file` would rename `src` to: inside
+    /// `dest` under `src`'s current name when `dest` is an existing
+    /// directory (drag-and-drop, "move into folder"), or `dest` itself
+    /// otherwise (a combined rename + move, e.g. the move-file dialog).
+    pub(crate) fn resolve_move_destination(src: &Path, dest: &Path) -> Result<PathBuf, String> {
+        if dest.is_dir() {
+            let file_name = src
+                .file_name()
+                .ok_or_else(|| "Cannot determine file name".to_string())?;
+            Ok(dest.join(file_name))
+        } else {
+            let parent = dest
+                .parent()
+                .ok_or_else(|| "Invalid destination path".to_string())?;
+            if !parent.is_dir() {
+                return Err(format!("'{}' is not a directory", parent.display()));
+            }
+            Ok(dest.to_path_buf())
+        }
+    }
+
+    /// Whether moving/renaming `src` onto `final_dest` (as `move_file`
+    /// resolves it) would replace a distinct filesystem entry rather than
+    /// hitting `src` itself (a case-only rename, hard link, etc. — see
+    /// `rename_destination_occupied`'s identity comparison). `Some(is_dir)`
+    /// tells the caller whether the blocking entry is a folder (always
+    /// refused outright) or a file (eligible for the "Confirm Replace"
+    /// dialog).
+    fn move_destination_conflict(src: &Path, final_dest: &Path) -> Option<bool> {
+        if !Self::rename_destination_occupied(src, final_dest) {
+            return None;
+        }
+        Some(final_dest.is_dir())
+    }
+
+    /// Check whether moving `src` to `dest` would conflict with an existing,
+    /// distinct filesystem entry, without performing the move. Returns
+    /// `None` when `resolve_move_destination` itself fails (not a conflict —
+    /// `move_file` will report that error directly) or there's no entry in
+    /// the way.
+    pub(crate) fn move_conflict(src: &Path, dest: &Path) -> Option<MoveConflict> {
+        let final_dest = Self::resolve_move_destination(src, dest).ok()?;
+        match Self::move_destination_conflict(src, &final_dest) {
+            Some(true) => Some(MoveConflict::Folder(final_dest)),
+            Some(false) => Some(MoveConflict::File(final_dest)),
+            None => None,
+        }
     }
 
     /// Show a confirmation dialog before moving a file/folder.
@@ -2628,7 +2992,7 @@ impl Engine {
         let is_dir = path.is_dir();
         let item_type = if is_dir { "folder" } else { "file" };
         self.pending_delete = Some(path.to_path_buf());
-        let mut body = vec![format!("Delete {} '{}'?", item_type, name)];
+        let mut body = vec![format!("Move {} '{}' to trash?", item_type, name)];
         if is_dir {
             let affected: Vec<(String, bool)> = self
                 .buffer_manager
@@ -2687,6 +3051,41 @@ impl Engine {
         );
     }
 
+    /// Show the "Confirm Replace" dialog when a move would otherwise
+    /// silently overwrite an existing file at `final_dest`.
+    ///
+    /// Stores `(src, dest)` — `dest` as originally passed to `move_file`,
+    /// not the resolved `final_dest` — so confirming re-resolves and moves
+    /// exactly as the original request would have. Replace/Cancel, with
+    /// Cancel selected by default so a stray Enter can't destroy data.
+    pub(crate) fn confirm_replace_file(&mut self, src: PathBuf, dest: PathBuf, final_dest: &Path) {
+        let name = final_dest
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| final_dest.to_string_lossy().to_string());
+        self.pending_replace = Some((src, dest));
+        self.show_dialog(
+            "confirm_replace",
+            "Confirm Replace",
+            vec![format!("'{}' already exists. Replace it?", name)],
+            vec![
+                DialogButton {
+                    label: "Replace".into(),
+                    hotkey: 'r',
+                    action: "replace".into(),
+                },
+                DialogButton {
+                    label: "Cancel".into(),
+                    hotkey: '\0',
+                    action: "cancel".into(),
+                },
+            ],
+        );
+        if let Some(ref mut dlg) = self.dialog {
+            dlg.selected = 1; // Cancel is the default.
+        }
+    }
+
     /// Show a dialog with text input for moving a file to a new location.
     ///
     /// The dialog pre-fills the input with the file's current relative path.
@@ -2730,25 +3129,19 @@ impl Engine {
 
     /// Move `src` into `dest_dir` (a directory).
     ///
-    /// The filename is preserved.  Any open buffer whose `file_path` matches
-    /// `src` is updated to point at the new location.
+    /// The filename is preserved.  Any open buffer under `src` — itself, or
+    /// (for a folder) a descendant — is relocated to point at the new
+    /// location, via `relocate_buffers_under`.
+    ///
+    /// Refuses when the resolved destination is already taken by a
+    /// different filesystem entry rather than silently replacing it (see
+    /// `move_destination_conflict`) — a folder destination is refused
+    /// outright, a file destination with the error `move_conflict_message`
+    /// returns so callers can offer the "Confirm Replace" dialog instead.
+    /// Callers that want to pre-empt that error and show the dialog before
+    /// even attempting the move should check `move_conflict` first.
     pub fn move_file(&mut self, src: &Path, dest: &Path) -> Result<(), String> {
-        // If dest is a directory, move file into it keeping the original name.
-        // Otherwise treat dest as the full destination path (allows rename+move).
-        let final_dest = if dest.is_dir() {
-            let file_name = src
-                .file_name()
-                .ok_or_else(|| "Cannot determine file name".to_string())?;
-            dest.join(file_name)
-        } else {
-            let parent = dest
-                .parent()
-                .ok_or_else(|| "Invalid destination path".to_string())?;
-            if !parent.is_dir() {
-                return Err(format!("'{}' is not a directory", parent.display()));
-            }
-            dest.to_path_buf()
-        };
+        let final_dest = Self::resolve_move_destination(src, dest)?;
         // Prevent moving a directory into its own subtree.
         if src.is_dir() {
             let canon_src = src.canonicalize().unwrap_or_else(|_| src.to_path_buf());
@@ -2774,18 +3167,17 @@ impl Engine {
             return Ok(());
         }
 
+        if let Some(is_dir) = Self::move_destination_conflict(src, &final_dest) {
+            return Err(if is_dir {
+                Self::move_folder_conflict_message(&final_dest)
+            } else {
+                Self::move_conflict_message(&final_dest)
+            });
+        }
+
         std::fs::rename(src, &final_dest).map_err(|e| format!("Move failed: {}", e))?;
 
-        // Update any open buffer that was showing the old path.
-        for id in self.buffer_manager.list() {
-            if let Some(state) = self.buffer_manager.get_mut(id) {
-                if state.file_path.as_deref() == Some(src) {
-                    state.canonical_path = final_dest.canonicalize().ok();
-                    state.file_path = Some(final_dest.clone());
-                    self.refresh_git_diff(id);
-                }
-            }
-        }
+        self.relocate_buffers_under(src, &final_dest);
         Ok(())
     }
 
@@ -3930,8 +4322,20 @@ impl Engine {
         }
     }
 
+    /// Replace the OS file watcher with a channel the test feeds, so an
+    /// outcome does not depend on how quickly the OS delivers events.
+    #[cfg(test)]
+    pub(crate) fn file_watcher_from_channel(
+        &mut self,
+    ) -> std::sync::mpsc::Sender<notify::Result<notify::Event>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.file_watcher = None;
+        self.file_watcher_rx = Some(rx);
+        tx
+    }
+
     /// Add a file to the watch list.
-    fn watch_file(&mut self, path: &Path) {
+    pub(crate) fn watch_file(&mut self, path: &Path) {
         use notify::{RecursiveMode, Watcher};
 
         if let Some(ref mut watcher) = self.file_watcher {
@@ -3941,7 +4345,6 @@ impl Engine {
     }
 
     /// Remove a file from the watch list.
-    #[allow(dead_code)]
     pub(crate) fn unwatch_file(&mut self, path: &Path) {
         use notify::Watcher;
 
@@ -3979,26 +4382,46 @@ impl Engine {
         }
     }
 
-    /// Poll the file watcher for external modifications and show reload dialogs.
-    /// Called from the backend's tick function.
-    pub fn tick_file_watcher(&mut self) {
+    /// Poll the file watcher: reload (or offer to reload) open buffers
+    /// changed on disk, and feed entries created, removed or renamed in the
+    /// explorer's folders to its live refresh. Returns `true` when a redraw
+    /// is needed. Called from the backend's tick function.
+    pub fn tick_file_watcher(&mut self) -> bool {
+        use notify::event::ModifyKind;
         use notify::EventKind;
 
-        let Some(ref rx) = self.file_watcher_rx else {
-            return;
-        };
-
         let mut modified_paths: Vec<PathBuf> = Vec::new();
-        while let Ok(Ok(event)) = rx.try_recv() {
-            if matches!(event.kind, EventKind::Modify(_) | EventKind::Create(_)) {
+        let mut listing_changes: Vec<PathBuf> = Vec::new();
+        if let Some(ref rx) = self.file_watcher_rx {
+            while let Ok(event) = rx.try_recv() {
+                let Ok(event) = event else { continue };
+                // Content and metadata changes never alter a folder listing.
+                let lists = !matches!(
+                    event.kind,
+                    EventKind::Access(_)
+                        | EventKind::Modify(ModifyKind::Data(_))
+                        | EventKind::Modify(ModifyKind::Metadata(_))
+                );
+                let reloads = matches!(event.kind, EventKind::Modify(_) | EventKind::Create(_));
                 for path in event.paths {
-                    let canonical = path.canonicalize().unwrap_or(path);
-                    if !self.file_watcher_pending.contains(&canonical) {
-                        modified_paths.push(canonical);
+                    if lists {
+                        listing_changes.push(path.clone());
+                    }
+                    if reloads {
+                        let canonical = path.canonicalize().unwrap_or(path);
+                        if !self.file_watcher_pending.contains(&canonical)
+                            && !modified_paths.contains(&canonical)
+                        {
+                            modified_paths.push(canonical);
+                        }
                     }
                 }
             }
         }
+        for path in &listing_changes {
+            self.explorer_note_fs_change(path);
+        }
+        let mut redraw = false;
 
         for path in modified_paths {
             // Only prompt for files we have open
@@ -4027,6 +4450,11 @@ impl Engine {
                     .is_some_and(|s| s.dirty)
             });
 
+            if is_dirty && self.disk_matches_last_sync(&path) {
+                // The event is the echo of vimcode's own save, and typing
+                // has already resumed: nothing outside touched the file.
+                continue;
+            }
             if is_dirty {
                 // Mark as pending so we don't show multiple dialogs
                 self.file_watcher_pending.insert(path.clone());
@@ -4058,7 +4486,24 @@ impl Engine {
                 // Auto-reload non-dirty buffers
                 self.reload_file_from_disk(&path);
             }
+            redraw = true;
         }
+        redraw |= self.explorer_tick_watch();
+        redraw
+    }
+
+    /// Whether `canonical`'s modification time is still the one recorded
+    /// when its buffer last read or wrote the file.
+    fn disk_matches_last_sync(&self, canonical: &Path) -> bool {
+        let Ok(on_disk) = std::fs::metadata(canonical).and_then(|m| m.modified()) else {
+            return false;
+        };
+        self.buffer_manager.iter().any(|(_, s)| {
+            s.file_mtime == Some(on_disk)
+                && s.file_path
+                    .as_deref()
+                    .is_some_and(|p| p.canonicalize().is_ok_and(|c| c == canonical))
+        })
     }
 
     /// Reload a buffer's content from disk.
@@ -4075,25 +4520,7 @@ impl Engine {
         });
 
         if let Some(bid) = bid {
-            if let Ok(content) = std::fs::read_to_string(&canonical) {
-                if let Some(state) = self.buffer_manager.get_mut(bid) {
-                    state.buffer = Buffer::from_text(bid, &content);
-                    state.dirty = false;
-                    state.update_syntax();
-                }
-                self.refresh_git_diff(bid);
-                // Re-sync the buffer with the LSP server so
-                // semantic_tokens (which override tree-sitter for Rust)
-                // are refreshed against the new content. lsp_flush_changes
-                // clears the cached tokens, sends notify_did_change, and
-                // re-requests them.
-                self.lsp_dirty_buffers.insert(bid, true);
-                let display = canonical
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| canonical.to_string_lossy().to_string());
-                self.message = format!("\"{}\" reloaded", display);
-            }
+            self.reload_changed_buffer(bid);
         }
         self.file_watcher_pending.remove(&canonical);
     }
@@ -4898,6 +5325,106 @@ mod sidebar_width_restore_tests {
             42.0,
             "a saved width must also be applied on the no-CLI-argument \
              startup path, not just an explicit open_folder"
+        );
+    }
+}
+
+#[cfg(test)]
+mod same_filesystem_entry_tests {
+    use super::Engine;
+
+    #[test]
+    fn same_path_is_the_same_entry() {
+        let dir = crate::harness::scratch_dir("vc2369_same_path");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "contents").unwrap();
+
+        assert!(
+            Engine::same_filesystem_entry(&file, &file),
+            "a path compared against itself must be the same entry"
+        );
+    }
+
+    #[test]
+    fn two_different_files_with_equal_contents_are_not_the_same_entry() {
+        let dir = crate::harness::scratch_dir("vc2369_equal_contents");
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        std::fs::write(&a, "same contents").unwrap();
+        std::fs::write(&b, "same contents").unwrap();
+
+        assert!(
+            !Engine::same_filesystem_entry(&a, &b),
+            "two distinct files must not be the same entry even when \
+             their contents happen to match"
+        );
+    }
+
+    #[test]
+    fn two_different_directories_are_not_the_same_entry() {
+        let dir = crate::harness::scratch_dir("vc2369_two_dirs");
+        let a = dir.join("a_dir");
+        let b = dir.join("b_dir");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+
+        assert!(
+            !Engine::same_filesystem_entry(&a, &b),
+            "two distinct directories must not be the same entry"
+        );
+    }
+
+    #[test]
+    fn a_directory_is_the_same_entry_as_itself() {
+        let dir = crate::harness::scratch_dir("vc2369_dir_self");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert!(
+            Engine::same_filesystem_entry(&dir, &dir),
+            "a directory compared against itself must be the same entry"
+        );
+    }
+
+    #[test]
+    fn nonexistent_paths_are_not_the_same_entry() {
+        let dir = crate::harness::scratch_dir("vc2369_missing");
+        let missing_a = dir.join("missing_a");
+        let missing_b = dir.join("missing_b");
+
+        assert!(
+            !Engine::same_filesystem_entry(&missing_a, &missing_b),
+            "identity cannot be determined for paths that don't exist, so \
+             this must report false (not the same entry) rather than \
+             guess — callers that treat that as \"occupied\" then refuse \
+             to replace on doubt"
+        );
+    }
+
+    /// A symlink is its own filesystem entry distinct from the file it
+    /// points at, in both directions — renaming a file onto a symlink to
+    /// it (or vice versa) must be refused, not treated as identity.
+    /// Unix-only: symlinks on Windows need `SeCreateSymbolicLinkPrivilege`,
+    /// which isn't available in CI.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_and_a_symlink_to_it_are_not_the_same_entry_either_direction() {
+        let dir = crate::harness::scratch_dir("vc2369_symlink_identity");
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real.txt");
+        std::fs::write(&real, "real-contents").unwrap();
+        let link = dir.join("link.txt");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        assert!(
+            !Engine::same_filesystem_entry(&real, &link),
+            "the real file must not be the same entry as a symlink to it"
+        );
+        assert!(
+            !Engine::same_filesystem_entry(&link, &real),
+            "the comparison must be symmetric: the symlink must not be \
+             the same entry as the file it points at either"
         );
     }
 }

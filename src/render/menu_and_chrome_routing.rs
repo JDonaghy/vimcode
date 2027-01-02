@@ -162,30 +162,17 @@ pub(crate) fn apply_engine_action(
 // `Engine::open_grep_picker_scoped` for `"find_in_folder"` (live-grep search
 // restricted to the clicked folder).
 //
-// `new_file`/`new_folder`/`rename` keep routing through
-// `dispatch_explorer_crud` (selected-row-based) — both backends already
-// agreed on that subset, so it is not a divergence this function needs to
-// resolve, only preserve.
+// `new_file`/`new_folder`/`rename` route through
+// `Engine::dispatch_explorer_crud_on` with `target`/`is_dir` passed
+// explicitly, so the entry created/renamed is always the row the menu was
+// opened on — never whatever the tree's own selection happens to be (that
+// can be a different row entirely: right-clicking empty space opens the
+// menu for the workspace root while some other row stays selected).
 //
 // `open_terminal_at` covers the one action that genuinely needs
 // backend-specific plumbing: `"open_terminal"` needs the live terminal
 // pane's column count. Every other action is a plain `Engine` call with no
 // backend seam.
-
-/// Resolve the "open_terminal"/"find_in_folder" target directory: `target`
-/// itself when it is already a directory, its parent otherwise (falling
-/// back to `engine.cwd` for a target with no parent).
-fn explorer_ctx_action_dir(
-    engine: &Engine,
-    target: &std::path::Path,
-    is_dir: bool,
-) -> std::path::PathBuf {
-    if is_dir {
-        target.to_path_buf()
-    } else {
-        target.parent().unwrap_or(&engine.cwd).to_path_buf()
-    }
-}
 
 /// Apply the action string [`Engine::context_menu_confirm`] returned for an
 /// explorer context menu (`target`/`is_dir` are that same confirm's
@@ -212,7 +199,7 @@ pub fn apply_explorer_context_action(
             if let Some(crud_action) =
                 crate::core::settings::ExplorerAction::from_action_str(action)
             {
-                engine.dispatch_explorer_crud(crud_action);
+                engine.dispatch_explorer_crud_on(crud_action, Some((target.to_path_buf(), is_dir)));
             }
         }
         "delete" => engine.confirm_delete_file(target),
@@ -221,11 +208,11 @@ pub fn apply_explorer_context_action(
             engine.start_move_file_dialog(target, &root);
         }
         "open_terminal" => {
-            let dir = explorer_ctx_action_dir(engine, target, is_dir);
+            let dir = engine.explorer_action_dir(target, is_dir);
             open_terminal_at(engine, dir);
         }
         "find_in_folder" => {
-            let dir = explorer_ctx_action_dir(engine, target, is_dir);
+            let dir = engine.explorer_action_dir(target, is_dir);
             engine.open_grep_picker_scoped(&dir);
         }
         _ => {}
@@ -382,6 +369,71 @@ pub fn consume_hamburger_stale_click_guard(engine: &mut Engine, event: &quadraui
 /// not user input).
 pub fn disarm_hamburger_stale_click_guard(engine: &mut Engine) {
     engine.hamburger_stale_click_guard = false;
+}
+
+/// Whether a live `UiEvent::KeyPressed` chord is one of
+/// [`crate::core::settings::EXPLORER_MENU_SHORTCUTS`]'s own Alt-bearing
+/// entries — Ctrl+Alt+R (reveal in file manager) or Shift+Alt+F (find in
+/// folder) — while the explorer tree has keyboard focus.
+///
+/// Those two are the only rows in that table whose letter collides with a
+/// top-level menu bar mnemonic (Run, File): every other row (F2, Delete,
+/// Ctrl+Enter, Ctrl+Alt+C, Ctrl+Shift+Alt+C) carries no `Alt` at all, or a
+/// letter no top-level menu starts with, so it never reaches
+/// [`route_menu_bar_reveal`]'s Alt+<letter> shim or the `AppMenu` intercept
+/// beside it. Those two rungs both run in `App::handle_dispatch` *before*
+/// the focus-owner rung in `App::handle_key_press` that would otherwise
+/// hand the chord to `Engine::dispatch_explorer_menu_shortcut` — so without
+/// this check, a closed menu bar swallows the reveal/find-in-folder
+/// keystroke as an Alt+<mnemonic> menu open (or an already-open/-visible
+/// bar's `AppMenu` consumes it outright) and the explorer never sees it.
+/// The caller skips both rungs entirely for the one keypress this reports
+/// `true` for, letting it fall through unclaimed to that later rung.
+pub fn explorer_focus_claims_alt_chord(engine: &Engine, event: &quadraui::UiEvent) -> bool {
+    if !engine.explorer_has_focus {
+        return false;
+    }
+    let quadraui::UiEvent::KeyPressed { key, modifiers, .. } = event else {
+        return false;
+    };
+    if !modifiers.alt {
+        return false;
+    }
+    let quadraui::Key::Char(c) = key else {
+        return false;
+    };
+    (modifiers.ctrl && !modifiers.shift && c.eq_ignore_ascii_case(&'r'))
+        || (!modifiers.ctrl && modifiers.shift && c.eq_ignore_ascii_case(&'f'))
+}
+
+/// Whether `event` is Alt+T/Alt+Shift+T while the MRU tab switcher
+/// (`Engine::tab_switcher_cycle`) is already open.
+///
+/// `T` is also the "Terminal" top-level menu's mnemonic
+/// (`render::MENU_STRUCTURE`), so Alt+T cannot be claimed unconditionally
+/// the way [`explorer_focus_claims_alt_chord`] claims Ctrl+Alt+R/Shift+Alt+F:
+/// doing so stole every plain Alt+T from the menu-bar-reveal shim and the
+/// `AppMenu` intercept, including the very first press that is supposed to
+/// reveal and open the Terminal dropdown while the switcher is closed.
+/// Gating on `tab_switcher_open` keeps that first press going to the menu
+/// as before, and only lets Alt+T continue an MRU cycle that something
+/// else (Ctrl+Tab/Ctrl+Shift+Tab, a palette command) already started —
+/// `route_alt_key`'s own `AltBase::Char('t')` arm is what actually calls
+/// `tab_switcher_cycle` once this is `true`.
+pub fn tab_switcher_claims_alt_chord(engine: &Engine, event: &quadraui::UiEvent) -> bool {
+    if !engine.tab_switcher_open {
+        return false;
+    }
+    let quadraui::UiEvent::KeyPressed { key, modifiers, .. } = event else {
+        return false;
+    };
+    if !modifiers.alt {
+        return false;
+    }
+    let quadraui::Key::Char(c) = key else {
+        return false;
+    };
+    c.eq_ignore_ascii_case(&'t')
 }
 
 /// The Alt+<letter> reveal shim plus the stale-hamburger-corner hide.
@@ -761,6 +813,32 @@ pub fn run_pending_platform_action(
                 }
                 Err(e) => {
                     engine.message = format!("Could not move {} to trash: {e:?}", item_type);
+                }
+            }
+            engine.explorer_needs_refresh = true;
+        }
+        PendingPlatformAction::ReplaceViaTrash {
+            old_dest,
+            src,
+            dest,
+        } => {
+            match backend.services().move_to_trash(&old_dest) {
+                Ok(()) => match engine.move_file(&src, &dest) {
+                    Ok(()) => {
+                        let name = src
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        // `old_dest` is the resolved destination the trashed
+                        // file occupied — the same path `src` now lands at.
+                        engine.message = format!("Moved '{}' to '{}'", name, old_dest.display());
+                    }
+                    Err(e) => {
+                        engine.message = e;
+                    }
+                },
+                Err(e) => {
+                    engine.message = format!("Could not move file to trash: {e:?}");
                 }
             }
             engine.explorer_needs_refresh = true;

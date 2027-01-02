@@ -758,8 +758,18 @@ pub fn route_alt_key(
             engine.ai_ghost_prev_alt();
             return AltKeyOutcome::Handled;
         }
-        // Alt+T (tab switcher) is claimed by the accelerator tier above this
-        // one on both backends, so it deliberately has no arm here.
+        // Alt+T/Alt+Shift+T — continue an already-open MRU tab switcher
+        // cycle. Only reachable while `tab_switcher_open` is true: `App`'s
+        // `tab_switcher_claims_alt_chord` gate is what keeps a *closed*
+        // switcher's Alt+T going to the menu-bar reveal/`AppMenu` intercept
+        // instead (Alt+T is also the "Terminal" top-level menu's
+        // mnemonic), so this arm only ever fires as a continuation of a
+        // cycle Ctrl+Tab/Ctrl+Shift+Tab or a palette command already
+        // started.
+        AltBase::Char('t') | AltBase::Char('T') if engine.tab_switcher_open => {
+            engine.tab_switcher_cycle(!shift);
+            return AltKeyOutcome::Handled;
+        }
         _ => {}
     }
 

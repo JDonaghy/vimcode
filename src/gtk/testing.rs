@@ -1169,6 +1169,466 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// GTK twins of three of the driver tests in `app_on_tui_tests.rs`'s
+    /// `move_tab_to_another_group_2365` module, covering cross-group tab
+    /// moves. See that module's doc for why each fixture file paints a
+    /// unique marker instead of generic filler (so "which file is showing"
+    /// reads straight off rendered editor pane text).
+    mod move_tab_to_another_group_2365 {
+        use super::*;
+        use quadraui::testing::ConformanceDriver;
+
+        fn marker_file(dir: &std::path::Path, stem: &str, marker: &str) -> std::path::PathBuf {
+            let path = dir.join(format!("{stem}2365.txt"));
+            std::fs::write(&path, format!("{marker}\n")).unwrap();
+            path
+        }
+
+        /// Builds `left` with tabs `aa`/`bb`/`cc`/`dd` (in that order, `dd`
+        /// active) and `right`, a second group created via
+        /// `open_editor_group` (so its sole starting tab is a clone view of
+        /// `dd`, under a different `TabId`/`WindowId`).
+        fn fixture(
+            dir: &std::path::Path,
+        ) -> (
+            Engine,
+            crate::core::window::GroupId,
+            crate::core::window::GroupId,
+        ) {
+            let aa = marker_file(dir, "aa", "AAAA_MARK");
+            let bb = marker_file(dir, "bb", "BBBB_MARK");
+            let cc = marker_file(dir, "cc", "CCCC_MARK");
+            let dd = marker_file(dir, "dd", "DDDD_MARK");
+
+            let mut engine = Engine::new();
+            engine.settings.breadcrumbs = false; // see `group_tab_rect`
+            engine
+                .open_file_with_mode(&aa, crate::core::engine::OpenMode::Permanent)
+                .unwrap();
+            engine.new_tab(Some(&bb));
+            engine.new_tab(Some(&cc));
+            engine.new_tab(Some(&dd));
+            let left = engine.active_group;
+
+            engine.open_editor_group(SplitDirection::Vertical);
+            let right = engine.active_group;
+            engine.focus_other_group();
+            assert_eq!(
+                engine.active_group, left,
+                "sanity: with exactly two groups, focus_other_group must \
+                 land back on `left`"
+            );
+            (engine, left, right)
+        }
+
+        fn drag<A: AppLogic>(driver: &mut GtkDriver<A>, from: (f32, f32), to: (f32, f32)) {
+            driver.mouse_down(from.0, from.1);
+            driver.mouse_move(to.0, to.1);
+            driver.mouse_move(to.0, to.1);
+            driver.mouse_up(to.0, to.1);
+        }
+
+        /// Type a `:` command and `Enter` — the real input path, mirroring
+        /// `app_on_tui_tests.rs`'s `type_command`.
+        fn type_command<A: AppLogic>(driver: &mut GtkDriver<A>, cmd: &str) {
+            driver.type_char(':');
+            driver.type_text(cmd);
+            driver.press_named(quadraui::NamedKey::Enter);
+        }
+
+        /// Press the real `Ctrl+Tab` chord to open the tab switcher, render,
+        /// then return which of `needles` paints first (top row) among
+        /// those that appear *after* the popup's own `"Open Tabs"` title in
+        /// [`GtkDriver::painted_texts`]'s paint-order record.
+        ///
+        /// Never reads `Engine::tab_mru` directly. GTK has no character
+        /// grid to index popup rows by line number the way
+        /// `TuiDriver::screen` does, and `find_bounds`/`find` only ever
+        /// return the *first* painted match — the tab bar's own copy of the
+        /// same filename, painted earlier in the frame than the popup's
+        /// overlay, not the switcher row this needs. Scanning
+        /// `painted_texts()` for the text *after* the title's one and only
+        /// occurrence lands on the popup's own rows instead.
+        fn open_switcher_and_read_row_order<A: AppLogic>(
+            driver: &mut GtkDriver<A>,
+            needles: &[&str],
+        ) -> Vec<String> {
+            driver.dispatch(quadraui::UiEvent::KeyPressed {
+                key: quadraui::Key::Named(quadraui::NamedKey::Tab),
+                modifiers: quadraui::Modifiers {
+                    ctrl: true,
+                    ..quadraui::Modifiers::default()
+                },
+                repeat: false,
+            });
+            driver.render();
+            let texts = driver.painted_texts();
+            let title_idx = texts
+                .iter()
+                .position(|t| t.contains("Open Tabs"))
+                .expect("the tab-switcher popup must paint its title");
+            let mut order = Vec::new();
+            for &t in &texts[title_idx + 1..] {
+                for &needle in needles {
+                    if t.contains(needle) && !order.iter().any(|o: &String| o == needle) {
+                        order.push(needle.to_string());
+                    }
+                }
+            }
+            order
+        }
+
+        /// Absolute pixel bounds of tab `tab_idx` in `group_id`'s own tab
+        /// bar, via `GroupTabBar::hit_regions` — the same resolved layout
+        /// production click routing hit-tests against. Mirrors
+        /// `app_on_tui_tests.rs`'s `group_tab_rect`, needed for the same
+        /// reason: with two groups, every tab's label paints on the same
+        /// screen row, so a bare `find_bounds`/`screen_contains` search for
+        /// a label cloned into both groups (the `open_editor_group` clone
+        /// tab) always resolves to whichever one paints first/leftmost.
+        ///
+        /// Requires `engine.settings.breadcrumbs = false` (as `fixture`
+        /// sets): with it on, the reserved space above the window content
+        /// is the tab row *plus* the breadcrumb row, not just the tab row.
+        fn group_tab_rect(
+            h: &Harness<impl AppLogic>,
+            group_id: crate::core::window::GroupId,
+            tab_idx: usize,
+        ) -> (f32, f32, f32, f32) {
+            let line_height = h
+                .painted_line_height
+                .get()
+                .expect("a frame must have painted with a known line height");
+            let char_width = h
+                .painted_char_width
+                .get()
+                .expect("a frame must have painted with a known char width");
+            let tab_row_h = crate::render::tab_row_height_px(line_height);
+            let layout = h.screen_layout.borrow();
+            let layout = layout.as_ref().expect("a frame must have been painted");
+            let gtb = layout
+                .group_tab_bars
+                .iter()
+                .find(|gtb| gtb.group_id == group_id)
+                .expect("the group must have its own tab bar entry");
+            let vt = gtb
+                .hit_regions
+                .visible_tabs
+                .iter()
+                .find(|vt| vt.tab_idx == tab_idx)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "tab {tab_idx} must be visible (not scrolled off) in \
+                         group {group_id:?}'s own tab bar"
+                    )
+                });
+            // `vt.bounds` is in char-CELL units (backend-neutral — see
+            // `build_screen_layout.rs`'s `GroupTabBar` construction), so the
+            // x axis must be scaled back up to pixels by `char_width`. The
+            // single row's height in cell units is always `1.0`; scale that
+            // up to the real pixel tab-row height rather than using it as a
+            // pixel value directly.
+            let bar_top = gtb.bounds.y - tab_row_h;
+            (
+                gtb.bounds.x as f32 + vt.bounds.x * char_width as f32,
+                bar_top as f32,
+                vt.bounds.width * char_width as f32,
+                tab_row_h as f32,
+            )
+        }
+
+        /// Case 1 (GTK twin of the TUI test of the same name): viewing
+        /// `bb`, opening `ee`, then dragging `ee` (the active tab) into
+        /// another group must leave `left` showing `bb` — the
+        /// most-recently-used tab besides `ee` itself — not whichever tab
+        /// happened to be last in the bar.
+        #[test]
+        fn dragging_the_active_tab_to_another_group_leaves_its_mru_successor_visible_in_source_on_gtk(
+        ) {
+            // A short `/tmp/...` dir, not `std::env::temp_dir()` — see
+            // `clicking_into_another_groups_pane_marks_its_tab_most_recently_used_on_gtk`'s
+            // own doc for why a long path hides every switcher row.
+            let dir = std::path::PathBuf::from(format!(
+                "/tmp/vc2365_gtk_active_drag_{}_{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+
+            let (mut engine, left, right) = fixture(&dir);
+            engine.goto_tab(1); // "View bb"
+            let ee = marker_file(&dir, "ee", "EEEE_MARK");
+            engine.new_tab(Some(&ee)); // "Open ee"
+            assert_eq!(engine.active_group, left);
+            let ee_idx = engine.active_group().active_tab; // 4
+
+            // Wide enough that both groups' tab bars show all 5/1 tabs
+            // without scrolling — see `wide_harness`'s TUI twin for why the
+            // narrow default harness size isn't enough here.
+            let mut h = harness(engine, 2600, 900);
+            h.driver.render();
+            // The first render reports the real tab-bar pixel width back
+            // into the engine (`set_tab_scroll_offset`); a second render
+            // lets the resulting scroll offset actually bring the active
+            // tab (`ee`, opened after 4 others) into view.
+            h.driver.render();
+
+            let (ex, ey, ew, eh) = group_tab_rect(&h, left, ee_idx);
+            let (dx, dy, dw, dh) = group_tab_rect(&h, right, 0);
+            let from = (ex + ew / 2.0, ey + eh / 2.0);
+            let to = (dx + dw * 0.75, dy + dh / 2.0);
+            drag(&mut h.driver, from, to);
+            h.driver.render();
+
+            assert!(
+                h.driver.screen_contains("BBBB_MARK"),
+                "left must fall back to its most-recently-used remaining \
+                 tab (bb) once ee is dragged out; painted texts: {:?}",
+                h.driver.painted_texts()
+            );
+            assert!(
+                !h.driver.screen_contains("DDDD_MARK"),
+                "left must NOT show dd (last-in-bar, not most-recently-used) \
+                 after the drag; painted texts: {:?}",
+                h.driver.painted_texts()
+            );
+
+            // The move itself focuses `ee`, so it must paint as the very
+            // top (most recently used) row of the real Ctrl+Tab switcher,
+            // and `bb` — `left`'s own successor, already the
+            // most-recently-used survivor in `left` from the earlier
+            // `goto_tab(1)` — must paint directly under it, proving the
+            // move didn't disturb its standing.
+            let rows =
+                open_switcher_and_read_row_order(&mut h.driver, &["ee2365.txt", "bb2365.txt"]);
+            assert_eq!(
+                rows,
+                vec!["ee2365.txt".to_string(), "bb2365.txt".to_string()],
+                "ee must paint as the switcher's top row right after the \
+                 move focused it, with bb — left's own MRU successor — \
+                 directly under it; rows:\n{rows:?}"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// Case 2 (GTK twin): dragging a **background** tab (`aa`, not the
+        /// active one) out of a group must leave that group showing the
+        /// exact same active tab it had before — here `cc` — regardless of
+        /// where the removed tab sat in the bar.
+        #[test]
+        fn dragging_a_background_tab_to_another_group_leaves_the_active_tab_unchanged_on_gtk() {
+            let dir = std::env::temp_dir().join(format!(
+                "vimcode_test_2365_gtk_background_drag_{}_{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+
+            let (mut engine, left, right) = fixture(&dir);
+            engine.goto_tab(2); // "With cc showing"
+            assert_eq!(engine.active_group().active_tab, 2);
+
+            let mut h = harness(engine, 1400, 900);
+            h.driver.render();
+
+            let (ax, ay, aw, ah) = group_tab_rect(&h, left, 0); // aa
+            let (dx, dy, dw, dh) = group_tab_rect(&h, right, 0); // dd clone
+            let from = (ax + aw / 2.0, ay + ah / 2.0);
+            let to = (dx + dw * 0.75, dy + dh / 2.0);
+            drag(&mut h.driver, from, to);
+            h.driver.render();
+
+            assert!(
+                h.driver.screen_contains("CCCC_MARK"),
+                "left must keep showing cc — dragging a background tab (aa) \
+                 must never change which tab is active; painted texts: {:?}",
+                h.driver.painted_texts()
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// Case 4 (GTK twin): clicking into another group's pane body must
+        /// count as using that group's active tab — the next Ctrl+Tab list
+        /// must list it first, the same way a tab-bar click already does.
+        ///
+        /// Gives `right` a freshly-opened, uniquely-named tab (`ee`) rather
+        /// than relying on `fixture`'s own clone-of-`dd` starting tab: that
+        /// clone shares `dd`'s exact display name, which would make a
+        /// painted-text assertion ambiguous about *which* `dd`-labelled row
+        /// it's reading.
+        ///
+        /// Uses a short `/tmp/...` dir, not `std::env::temp_dir()`: on
+        /// macOS that resolves to a long `/var/folders/.../T/` prefix,
+        /// long enough that the switcher's per-row detail column (the
+        /// tab's full path, right-aligned) reserves so much width that the
+        /// item's own filename span never paints at all, per
+        /// `quadraui::gtk::list`'s `text_right_limit` guard — see
+        /// `engine_with_many_file_tabs`'s own doc for the same rule.
+        #[test]
+        fn clicking_into_another_groups_pane_marks_its_tab_most_recently_used_on_gtk() {
+            let dir = std::path::PathBuf::from(format!(
+                "/tmp/vc2365_gtk_click_focus_mru_{}_{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+
+            let (mut engine, left, right) = fixture(&dir);
+            let ee = marker_file(&dir, "ee", "EEEE_MARK");
+            engine.focus_other_group(); // -> right
+            assert_eq!(engine.active_group, right);
+            engine.new_tab(Some(&ee)); // right's active tab is now unique
+            engine.focus_other_group(); // -> back to left, dd unchanged
+            assert_eq!(engine.active_group, left);
+            engine.goto_tab(2); // left active -> cc, demoting ee
+
+            let mut h = harness(engine, 1400, 900);
+            h.driver.render();
+
+            let window_b = h
+                .engine
+                .borrow()
+                .editor_groups
+                .get(&right)
+                .unwrap()
+                .active_tab()
+                .active_window;
+            let rect = h
+                .screen_layout
+                .borrow()
+                .as_ref()
+                .and_then(|s| s.windows.iter().find(|w| w.window_id == window_b))
+                .map(|w| w.rect)
+                .expect("group right's window must have painted a rect");
+            let x = (rect.x + rect.width / 2.0) as f32;
+            let y = (rect.y + rect.height / 2.0) as f32;
+            h.driver.click(x, y);
+            h.driver.render();
+
+            assert_eq!(
+                h.engine.borrow().active_group,
+                right,
+                "precondition: clicking right's pane body must focus it"
+            );
+
+            // Switch back to `left` via an already-correct path (not under
+            // test here) so the switcher's own "force current tab to
+            // front" behavior — which would otherwise put `ee` at the top
+            // regardless of whether the click above touched MRU — lands on
+            // `cc` instead, leaving `ee` vs `dd`'s relative order exactly
+            // as the click left it.
+            h.engine.borrow_mut().focus_other_group();
+
+            // The real Ctrl+Tab switcher, not `Engine::tab_mru` directly,
+            // must list `ee` — right's active tab, freshly focused by the
+            // click — directly ahead of `dd`, which nothing since the
+            // click has touched.
+            let rows =
+                open_switcher_and_read_row_order(&mut h.driver, &["ee2365.txt", "dd2365.txt"]);
+            assert_eq!(
+                rows,
+                vec!["ee2365.txt".to_string(), "dd2365.txt".to_string()],
+                "clicking into right's pane body must mark its tab as most \
+                 recently used, the same way a tab-bar click does — ee \
+                 must paint directly ahead of dd in the switcher; rows:\n{rows:?}"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// Case 3 (GTK twin): a tab dragged into another group must keep
+        /// its place in back/forward navigation history under its new
+        /// group. Mirrors `app_on_tui_tests.rs`'s
+        /// `moved_tab_keeps_its_place_in_back_forward_history_after_a_drag_via_driver`.
+        #[test]
+        fn moved_tab_keeps_its_place_in_back_forward_history_after_a_drag_on_gtk() {
+            // Short `/tmp/...` dir, not `std::env::temp_dir()` — see
+            // `clicking_into_another_groups_pane_marks_its_tab_most_recently_used_on_gtk`'s
+            // own doc for why a long path hides every switcher row.
+            let dir = std::path::PathBuf::from(format!(
+                "/tmp/vc2365_gtk_nav_history_survives_{}_{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+
+            let (mut engine, left, right) = fixture(&dir);
+            engine.goto_tab(0); // aa — pushed to nav history
+            engine.goto_tab(1); // bb — pushed to nav history
+            let ee = marker_file(&dir, "ee", "EEEE_MARK");
+            engine.new_tab(Some(&ee)); // ee active; new_tab never pushes
+            let ee_idx = engine.active_group().active_tab; // 4
+            engine.goto_tab(0); // aa again — pushed, so it sits right
+                                // before ee's own entry below
+            engine.goto_tab(ee_idx); // ee — explicitly navigated to,
+                                     // pushed while still under `left`
+            assert_eq!(engine.active_group, left);
+            assert_eq!(engine.active_group().active_tab, ee_idx);
+
+            let mut h = harness(engine, 2600, 900);
+            h.driver.render();
+            h.driver.render();
+
+            let (ex, ey, ew, eh) = group_tab_rect(&h, left, ee_idx);
+            let (dx, dy, dw, dh) = group_tab_rect(&h, right, 0);
+            let from = (ex + ew / 2.0, ey + eh / 2.0);
+            let to = (dx + dw * 0.75, dy + dh / 2.0);
+            drag(&mut h.driver, from, to);
+            h.driver.render();
+
+            // Sanity: the drag itself landed ee in `right`.
+            assert!(
+                h.driver.screen_contains("EEEE_MARK"),
+                "precondition: right must show ee right after the drag; \
+                 painted texts: {:?}",
+                h.driver.painted_texts()
+            );
+
+            type_command(&mut h.driver, "navback"); // -> aa (AAAA_MARK)
+            assert!(
+                h.driver.screen_contains("AAAA_MARK"),
+                "precondition: :navback must land on aa's entry, the one \
+                 recorded right before ee's own; painted texts: {:?}",
+                h.driver.painted_texts()
+            );
+
+            type_command(&mut h.driver, "navforward"); // -> ee, now in `right`
+
+            assert!(
+                h.driver.screen_contains("EEEE_MARK"),
+                ":navforward must return to ee's history entry, which now \
+                 lives in right — not silently no-op because the entry \
+                 still named left's now-stale GroupId; painted texts: {:?}",
+                h.driver.painted_texts()
+            );
+            assert_eq!(
+                h.engine.borrow().active_group,
+                right,
+                ":navforward landing on ee must also focus right, the \
+                 group ee's entry was rekeyed to"
+            );
+
+            // `:navforward` landing on ee also focuses it, so the real
+            // Ctrl+Tab switcher must paint it above aa too.
+            let rows =
+                open_switcher_and_read_row_order(&mut h.driver, &["ee2365.txt", "aa2365.txt"]);
+            assert_eq!(
+                rows,
+                vec!["ee2365.txt".to_string(), "aa2365.txt".to_string()],
+                ":navforward landing on ee must paint it above aa in the \
+                 switcher; rows:\n{rows:?}"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     /// Harness smoke: the real `App` + the *live* `ShellConfig` construct and
     /// paint a first frame with no display attached. The GTK twin of the TUI's
     /// `shell_app_constructs_via_driver_with_shell`.
@@ -5357,6 +5817,119 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// GTK twin of `tui_main::app_on_tui_tests::tests::sidebar_panels::
+    /// discard_saves_to_local_history_2343::
+    /// sc_discard_closed_file_saves_copy_and_restores_via_local_history`.
+    ///
+    /// A tracked file is modified on disk but never opened in a buffer.
+    /// Discarding it from the Source Control panel must: paint the
+    /// "kept in local history" dialog wording instead of "cannot be
+    /// undone"; paint a result message naming `:LocalHistory` as the way
+    /// back; actually revert the file on disk; and let `:LocalHistory
+    /// <path>` + confirm bring the discarded text back into view.
+    #[test]
+    fn sc_discard_closed_file_saves_copy_and_restores_via_local_history_gtk() {
+        use crate::harness::{RoleClick, UiRole};
+        use quadraui::testing::ConformanceDriver;
+
+        let dir = std::env::temp_dir().join(format!(
+            "vimcode_test_2343_discard_gtk_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run_git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+        };
+        run_git(&["init"]);
+        run_git(&["config", "user.email", "test@test.com"]);
+        run_git(&["config", "user.name", "Test"]);
+        let file = dir.join("hello.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "init"]);
+        // Modify on disk without ever opening it in a buffer.
+        std::fs::write(&file, "fn main() { /* edited */ }\n").unwrap();
+
+        let home = dir.parent().unwrap().join(format!(
+            "{}-home",
+            dir.file_name().unwrap().to_string_lossy()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let _home_guard = crate::core::paths::set_test_home(&home);
+
+        let mut engine = Engine::new();
+        engine.settings.use_nerd_fonts = Some(false);
+        engine.cwd = dir.clone();
+        engine.sc_refresh();
+        let mut h = harness(engine, 1400, 900);
+
+        h.driver.click_role(UiRole::SourceControl);
+        assert!(
+            h.driver.screen_contains("hello.rs"),
+            "precondition: the modified file must be listed; painted: {:?}",
+            h.driver.painted_texts()
+        );
+
+        h.driver.type_text("d");
+        // `confirm_sc_discard` is buttons-only (no `DialogTable`/text
+        // input), so — same shape as `quit_unsaved`/`acp_permission` —
+        // GTK takes it native: it never paints in-canvas, so this asserts
+        // on the queued `MessageDialogOptions` instead of painted pixels,
+        // the established pattern for this dialog shape (see
+        // `native_dialog_presented_exactly_once_across_repeated_frames`).
+        assert!(
+            h.dialog_layout.borrow().is_none(),
+            "a buttons-only dialog must not paint in-canvas"
+        );
+        let opts = h
+            .pending_native_dialog
+            .take()
+            .expect("the discard confirmation must queue a native present");
+        assert!(
+            opts.body.contains("A copy will be kept in local history."),
+            "the discard dialog must mention local history instead of \
+             'cannot be undone'; got: {opts:?}"
+        );
+
+        // `GtkDriver` never pumps a live native `AlertDialog` window, so the
+        // human's button choice is simulated the same way `App::
+        // run_pending_native_dialog` maps a real one back: `Engine::
+        // dialog_click_button`. Index 1 is "Discard".
+        h.engine.borrow_mut().dialog_click_button(1);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "fn main() {}\n",
+            "the file must actually be discarded"
+        );
+        h.driver.render();
+        assert!(
+            h.driver.screen_contains("Discarded hello.rs")
+                && h.driver.screen_contains(":LocalHistory"),
+            "the result message must say how to get the work back; painted: {:?}",
+            h.driver.painted_texts()
+        );
+
+        h.engine
+            .borrow_mut()
+            .execute_command("LocalHistory hello.rs");
+        h.engine.borrow_mut().picker_confirm();
+        h.driver.render();
+        assert!(
+            h.driver.screen_contains("/* edited */"),
+            "restoring from local history must bring the discarded text back; painted: {:?}",
+            h.driver.painted_texts()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     /// A double-click on an activity-bar icon that is *already active* must
     /// re-show the sidebar if it was hidden by the first click. Dispatches
     /// the raw `UiEvent`s directly (`h.driver.click` then `h.driver.dispatch`
@@ -5862,14 +6435,20 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("marker.txt"), "hello").unwrap();
+        // The menu is opened on `sub`, nested under the workspace root, not
+        // the root itself — the root's own menu omits Delete entirely,
+        // which would leave `selected_idx` 8 pointing at nothing.
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("marker.txt"), "hello").unwrap();
 
         let mut engine = Engine::new_for_test();
         engine.settings.use_nerd_fonts = Some(false);
         engine.cwd = dir.clone();
+        engine.explorer_expanded.insert(dir.clone());
         engine.explorer_rebuild_rows();
         engine.session.explorer_visible = true;
-        engine.open_explorer_context_menu(dir, true, 5, 5);
+        engine.open_explorer_context_menu(sub, true, 5, 5);
         // "Delete" is the 9th (idx 8) item of a folder's context menu —
         // see `Engine::open_explorer_context_menu`'s `is_dir` branch.
         engine.context_menu.as_mut().unwrap().selected = 8;
@@ -10870,8 +11449,11 @@ second line here
             // ── Ctrl+R discards it ───────────────────────────────────────
             h.driver.ctrl_char('r');
             h.driver.render();
+            // The transcript wraps at the panel's width, so the label can land
+            // on the row below the turn's text.
             assert!(
-                h.driver.screen_contains("(queued) second (discarded)"),
+                h.driver.screen_contains("(queued) second")
+                    && h.driver.screen_contains("(discarded)"),
                 "Ctrl+R must relabel the queued turn as discarded, not \
                  remove it outright; painted: {:?}",
                 h.driver.painted_texts()
@@ -16812,6 +17394,676 @@ mod explorer_inline_edit_paste_2243 {
     }
 }
 
+/// Rename-onto-existing-name refusal, the GTK twin of
+/// `app_on_tui_tests.rs`'s `explorer_rename_conflict_2358` module: same
+/// scenario shape, same engine fixture pattern, driven over `GtkDriver`
+/// instead of `TuiDriver`.
+#[cfg(test)]
+mod explorer_rename_conflict_2358 {
+    use super::conformance_harness;
+    use crate::core::Engine;
+    use quadraui::testing::ConformanceDriver;
+
+    fn plain_engine() -> Engine {
+        let mut engine = Engine::new_for_test();
+        engine.settings.use_nerd_fonts = Some(false);
+        engine
+    }
+
+    /// One scratch directory containing two files with distinct content,
+    /// the Explorer sidebar open and showing them both.
+    fn engine_with_two_files(
+        tag: &str,
+        name_a: &str,
+        content_a: &[u8],
+        name_b: &str,
+        content_b: &[u8],
+    ) -> (Engine, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "vimcode_test_2358_gtk_{tag}_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(name_a), content_a).unwrap();
+        std::fs::write(dir.join(name_b), content_b).unwrap();
+
+        let mut engine = plain_engine();
+        engine.cwd = dir.clone();
+        engine.explorer_expanded.insert(dir.clone());
+        engine.explorer_rebuild_rows();
+        engine.session.explorer_visible = true;
+        engine.app_shell.show_panel(&quadraui::WidgetId::new(
+            crate::core::engine::sidebar::PANEL_EXPLORER,
+        ));
+        (engine, dir)
+    }
+
+    /// Renaming `aa2358gtk` onto the already-existing `bb2358gtk` must
+    /// leave `bb2358gtk`'s content untouched, refuse the rename, and keep
+    /// the inline rename box open with the typed text rather than
+    /// silently closing the edit session — the same regression
+    /// `rename_onto_existing_name_is_refused_and_box_stays_open_via_shell_app`
+    /// pins on TUI.
+    #[test]
+    fn rename_onto_existing_name_is_refused_and_box_stays_open_via_gtk_driver() {
+        let (engine, dir) = engine_with_two_files(
+            "refuse",
+            "aa2358gtk",
+            b"content-aa",
+            "bb2358gtk",
+            b"content-bb",
+        );
+        let mut h = conformance_harness(engine, 1200, 800);
+
+        h.driver.click_text("aa2358gtk");
+        h.driver.type_text("r");
+        assert!(
+            h.engine.borrow().explorer_tree.borrow().is_editing(),
+            "'r' must start the tree's inline rename; painted: {:?}",
+            h.driver.painted_texts()
+        );
+        h.driver.type_text("bb2358gtk");
+        h.driver.press_named(quadraui::NamedKey::Enter);
+
+        assert!(
+            h.engine.borrow().explorer_tree.borrow().is_editing(),
+            "a rename onto an existing name must keep the rename box open \
+             instead of closing the edit session; painted: {:?}",
+            h.driver.painted_texts()
+        );
+        assert!(
+            h.engine.borrow().message.contains("already exists"),
+            "the message must name the conflict; got {:?}",
+            h.engine.borrow().message
+        );
+        assert!(
+            h.driver.screen_has("already exists"),
+            "the status line must render the conflict message where the \
+             user can see it, not just set `engine.message`; painted: {:?}",
+            h.driver.painted_texts()
+        );
+        assert!(
+            h.driver.screen_has("bb2358gtk"),
+            "the reopened rename box must still show the name the user \
+             typed; painted: {:?}",
+            h.driver.painted_texts()
+        );
+
+        let bb_contents = std::fs::read(dir.join("bb2358gtk")).unwrap();
+        assert_eq!(
+            bb_contents, b"content-bb",
+            "the existing destination file must not be replaced"
+        );
+        assert!(
+            dir.join("aa2358gtk").exists(),
+            "the source file must still exist after a refused rename"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A case-only rename (`foo2358gtk` -> `Foo2358gtk`) is not a conflict
+    /// with itself: on a case-insensitive filesystem the destination
+    /// "exists" only because it is the very file being renamed, so it must
+    /// still succeed rather than being refused as if some other file were
+    /// in the way.
+    #[test]
+    fn rename_case_only_still_succeeds_via_gtk_driver() {
+        let (engine, dir) = engine_with_two_files(
+            "caseonly",
+            "foo2358gtk",
+            b"content-foo",
+            "other2358gtk",
+            b"content-other",
+        );
+        let mut h = conformance_harness(engine, 1200, 800);
+
+        h.driver.click_text("foo2358gtk");
+        h.driver.type_text("r");
+        h.driver.type_text("Foo2358gtk");
+        h.driver.press_named(quadraui::NamedKey::Enter);
+
+        assert!(
+            !h.engine.borrow().explorer_tree.borrow().is_editing(),
+            "a case-only rename must succeed and close the rename box; \
+             painted: {:?}",
+            h.driver.painted_texts()
+        );
+        assert!(
+            !h.driver.screen_has("already exists"),
+            "a case-only rename must not be reported as a conflict; \
+             painted: {:?}",
+            h.driver.painted_texts()
+        );
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(
+            entries.iter().any(|n| n.eq_ignore_ascii_case("Foo2358gtk")),
+            "the file must still exist under its (possibly re-cased) name; \
+             dir contains {entries:?}"
+        );
+        assert!(
+            h.driver.screen_has("Foo2358gtk"),
+            "the tree row must render the file under its new name; \
+             painted: {:?}",
+            h.driver.painted_texts()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Move-onto-existing-name: the "Confirm Replace" dialog, replacing via
+/// trash — the GTK twin of `app_on_tui_tests.rs`'s
+/// `move_replace_conflict_2359` module: same scenario shapes, same engine
+/// fixture pattern, driven over `GtkDriver` instead of `TuiDriver`.
+///
+/// Both "Confirm Move" and "Confirm Replace" are buttons-only dialogs (no
+/// `DialogTable`, no text input), so on GTK they are natively-expressible
+/// (`App::render_content`'s edge-trigger check, `src/app/shell.rs`) and
+/// never paint in-canvas — this module drives them the established way
+/// for this exact dialog shape (see `native_dialog_presented_exactly_once_
+/// across_repeated_frames` and `confirm_sc_discard`'s test above): through
+/// `pending_native_dialog`'s queued `MessageDialogOptions` and
+/// `Engine::dialog_click_button`, the same mapping `App::
+/// run_pending_native_dialog` uses for a real native response. The
+/// "Move file" text-input dialog carries a `DialogInput`, so it stays
+/// in-canvas and is driven through the ordinary `GtkDriver` click/key path
+/// instead.
+#[cfg(test)]
+mod move_replace_conflict_2359 {
+    use super::harness;
+    use crate::core::Engine;
+    use quadraui::testing::ConformanceDriver;
+
+    fn plain_engine() -> Engine {
+        let mut engine = Engine::new_for_test();
+        engine.settings.use_nerd_fonts = Some(false);
+        engine
+    }
+
+    /// A scratch directory with `foo.txt` at top level and a `sub/`
+    /// subdirectory already containing its own `foo.txt` with different
+    /// content — a move-into-`sub/` conflict.
+    fn scratch_move_conflict(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "vimcode_test_2359_gtk_{tag}_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("foo.txt"), b"src-content").unwrap();
+        std::fs::write(dir.join("sub").join("foo.txt"), b"existing-content").unwrap();
+        dir
+    }
+
+    /// An engine rooted at `dir`, the Explorer open and rebuilt with `dir`
+    /// and `dir/sub` expanded so every row in `scratch_move_conflict`
+    /// paints (needed only by the drag-and-drop test, which locates rows
+    /// by path).
+    fn engine_with_explorer(dir: &std::path::Path) -> Engine {
+        let mut engine = plain_engine();
+        engine.cwd = dir.to_path_buf();
+        engine.explorer_expanded.insert(dir.to_path_buf());
+        engine.explorer_expanded.insert(dir.join("sub"));
+        engine.explorer_rebuild_rows();
+        engine.session.explorer_visible = true;
+        engine.app_shell.show_panel(&quadraui::WidgetId::new(
+            crate::core::engine::sidebar::PANEL_EXPLORER,
+        ));
+        engine
+    }
+
+    #[test]
+    fn move_conflict_replace_queues_trash_then_move_via_gtk_driver() {
+        let dir = scratch_move_conflict("replace");
+        let src = dir.join("foo.txt");
+        let dest_dir = dir.join("sub");
+        let existing = dest_dir.join("foo.txt");
+
+        let mut engine = plain_engine();
+        engine.cwd = dir.clone();
+        engine.confirm_move_file(&src, &dest_dir);
+        let mut h = harness(engine, 1200, 800);
+
+        assert!(
+            h.dialog_layout.borrow().is_none(),
+            "a buttons-only dialog must not paint in-canvas"
+        );
+        let opts = h
+            .pending_native_dialog
+            .take()
+            .expect("the move confirmation must queue a native present");
+        assert_eq!(opts.title, "Confirm Move");
+        assert!(
+            opts.body.contains("foo.txt"),
+            "the native dialog body must name the file; got {opts:?}"
+        );
+
+        // `GtkDriver` never pumps a live native `AlertDialog` window, so the
+        // human's button choice is simulated the same way `App::
+        // run_pending_native_dialog` maps a real one back. Button 0 is "Yes".
+        h.native_dialog_shown.set(false);
+        h.engine.borrow_mut().dialog_click_button(0);
+        h.driver.render();
+
+        assert!(
+            h.dialog_layout.borrow().is_none(),
+            "the replace dialog is also buttons-only and must not paint in-canvas"
+        );
+        let opts2 = h.pending_native_dialog.take().expect(
+            "a move onto an existing file must open \"Confirm Replace\" as a second native present instead of silently overwriting it",
+        );
+        assert_eq!(opts2.title, "Confirm Replace");
+        assert!(
+            opts2.body.contains("foo.txt"),
+            "the replace dialog must name the conflicting file; got {opts2:?}"
+        );
+
+        // Button 0 is "Replace".
+        h.native_dialog_shown.set(false);
+        h.engine.borrow_mut().dialog_click_button(0);
+
+        assert!(
+            src.exists() && existing.exists(),
+            "the move must not happen inline -- trashing the old destination and the move itself both happen via queued platform actions on the next tick"
+        );
+        assert_eq!(
+            std::fs::read(&existing).unwrap(),
+            b"existing-content",
+            "the existing destination must not be touched before the queued trash action runs"
+        );
+        let actions = h.engine.borrow().pending_platform_actions.clone();
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                crate::core::engine::PendingPlatformAction::ReplaceViaTrash {
+                    old_dest,
+                    src: qsrc,
+                    dest,
+                } if old_dest == &existing && qsrc == &src && dest == &dest_dir
+            )),
+            "Replace must queue a ReplaceViaTrash action trashing the old destination before moving; got {actions:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn move_conflict_cancel_leaves_everything_unchanged_via_gtk_driver() {
+        let dir = scratch_move_conflict("cancel");
+        let src = dir.join("foo.txt");
+        let dest_dir = dir.join("sub");
+        let existing = dest_dir.join("foo.txt");
+
+        let mut engine = plain_engine();
+        engine.cwd = dir.clone();
+        engine.confirm_move_file(&src, &dest_dir);
+        let mut h = harness(engine, 1200, 800);
+        h.pending_native_dialog
+            .take()
+            .expect("the move confirmation must queue a native present");
+
+        // Button 0 is "Yes" -> opens the conflict dialog.
+        h.native_dialog_shown.set(false);
+        h.engine.borrow_mut().dialog_click_button(0);
+        h.driver.render();
+        h.pending_native_dialog
+            .take()
+            .expect("precondition: the replace dialog must queue a native present");
+
+        // Button 1 ("Cancel") is the default-selected button; simulate
+        // cancelling the replace dialog.
+        h.native_dialog_shown.set(false);
+        h.engine.borrow_mut().dialog_click_button(1);
+
+        assert!(
+            src.exists() && existing.exists(),
+            "cancelling must leave both the source and the existing destination in place"
+        );
+        assert_eq!(
+            std::fs::read(&existing).unwrap(),
+            b"existing-content",
+            "cancelling must not touch the existing destination's content"
+        );
+        assert!(
+            h.engine.borrow().pending_platform_actions.is_empty(),
+            "cancelling must not queue a trash/move action"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drag_and_drop_conflict_opens_confirm_replace_via_gtk_driver() {
+        let dir = scratch_move_conflict("dragdrop");
+        let src = dir.join("foo.txt");
+        let dest_dir = dir.join("sub");
+        let existing = dest_dir.join("foo.txt");
+
+        let engine = engine_with_explorer(&dir);
+        let src_row = engine
+            .explorer_rows
+            .iter()
+            .position(|r| r.path == src)
+            .expect("foo.txt must have a row");
+        let dest_row = engine
+            .explorer_rows
+            .iter()
+            .position(|r| r.path == dest_dir)
+            .expect("sub/ must have a row");
+
+        let mut h = harness(engine, 1200, 800);
+        crate::render::apply_explorer_drop(&mut h.engine.borrow_mut(), src_row, Some(dest_row));
+        h.driver.render();
+        let opts = h
+            .pending_native_dialog
+            .take()
+            .expect("dropping foo.txt onto sub/ must queue the move confirmation");
+        assert_eq!(opts.title, "Confirm Move");
+
+        // Button 0 is "Yes".
+        h.native_dialog_shown.set(false);
+        h.engine.borrow_mut().dialog_click_button(0);
+        h.driver.render();
+        let opts2 = h.pending_native_dialog.take().expect(
+            "a drag-and-drop move onto an existing file must open \"Confirm Replace\", same as any other move",
+        );
+        assert_eq!(opts2.title, "Confirm Replace");
+
+        // Button 0 is "Replace".
+        h.native_dialog_shown.set(false);
+        h.engine.borrow_mut().dialog_click_button(0);
+
+        let actions = h.engine.borrow().pending_platform_actions.clone();
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                crate::core::engine::PendingPlatformAction::ReplaceViaTrash { old_dest, .. }
+                    if old_dest == &existing
+            )),
+            "Replace must queue a ReplaceViaTrash action for the dragged file's conflict; got {actions:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn move_dialog_conflict_opens_confirm_replace_directly_via_gtk_driver() {
+        let dir = scratch_move_conflict("movedlg");
+        let src = dir.join("foo.txt");
+        let existing = dir.join("sub").join("foo.txt");
+
+        let mut engine = plain_engine();
+        engine.cwd = dir.clone();
+        engine.start_move_file_dialog(&src, &dir);
+        engine
+            .dialog
+            .as_mut()
+            .and_then(|d| d.input.as_mut())
+            .expect("the move dialog carries a destination input")
+            .value = "sub".to_string();
+        let mut h = harness(engine, 1200, 800);
+        assert!(
+            h.driver.screen_contains("Move 'foo.txt'"),
+            "precondition: the move-file dialog must paint in-canvas (it carries a text input); painted: {:?}",
+            h.driver.painted_texts()
+        );
+
+        h.driver.press_named(quadraui::NamedKey::Enter); // "Move"
+        h.driver.render();
+        assert!(
+            h.dialog_layout.borrow().is_none(),
+            "the replace dialog is buttons-only and must not paint in-canvas"
+        );
+        let opts = h.pending_native_dialog.take().expect(
+            "submitting the move dialog onto an existing file must open \"Confirm Replace\" directly, without a plain \"Confirm Move\" step first",
+        );
+        assert_eq!(opts.title, "Confirm Replace");
+
+        // Button 1 ("Cancel") is the default-selected button.
+        h.native_dialog_shown.set(false);
+        h.engine.borrow_mut().dialog_click_button(1);
+
+        assert!(
+            src.exists() && existing.exists(),
+            "cancelling the replace dialog from the move-file flow must leave both files in place"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folder_destination_is_refused_outright_via_gtk_driver() {
+        let dir = std::env::temp_dir().join(format!(
+            "vimcode_test_2359_gtk_folder_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("container").join("samefolder")).unwrap();
+        std::fs::create_dir_all(dir.join("samefolder")).unwrap();
+        std::fs::write(
+            dir.join("samefolder").join("marker.txt"),
+            b"source-folder-marker",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("container").join("samefolder").join("marker.txt"),
+            b"existing-folder-marker",
+        )
+        .unwrap();
+
+        let src = dir.join("samefolder");
+        let dest_dir = dir.join("container");
+        let existing = dest_dir.join("samefolder");
+
+        let mut engine = plain_engine();
+        engine.cwd = dir.clone();
+        engine.confirm_move_file(&src, &dest_dir);
+        let mut h = harness(engine, 1200, 800);
+        h.pending_native_dialog
+            .take()
+            .expect("precondition: the move confirmation must queue a native present");
+
+        // Button 0 is "Yes".
+        h.native_dialog_shown.set(false);
+        h.engine.borrow_mut().dialog_click_button(0);
+        h.driver.render();
+
+        assert!(
+            h.pending_native_dialog.take().is_none(),
+            "a folder destination must never be offered Replace -- no second dialog of any kind"
+        );
+        assert!(
+            h.driver
+                .screen_contains("is a folder and cannot be replaced"),
+            "the status line must explain the folder refusal; painted: {:?}",
+            h.driver.painted_texts()
+        );
+        assert_eq!(
+            std::fs::read(existing.join("marker.txt")).unwrap(),
+            b"existing-folder-marker",
+            "the existing destination folder must be untouched"
+        );
+        assert!(
+            src.join("marker.txt").exists(),
+            "the source folder must still exist after a refused move"
+        );
+        assert!(
+            h.engine.borrow().pending_platform_actions.is_empty(),
+            "a refused folder conflict must not queue any platform action"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Folder rename/move relocates every open buffer beneath it, the GTK
+/// twin of `app_on_tui_tests.rs`'s `folder_rename_relocates_open_buffers_2360`
+/// module: same scenario shape, same engine fixture pattern, driven over
+/// `GtkDriver` instead of `TuiDriver`.
+#[cfg(test)]
+mod folder_rename_relocates_open_buffers_2360 {
+    use super::conformance_harness;
+    use crate::core::Engine;
+    use quadraui::testing::ConformanceDriver;
+
+    fn plain_engine() -> Engine {
+        let mut engine = Engine::new_for_test();
+        engine.settings.use_nerd_fonts = Some(false);
+        engine
+    }
+
+    /// A scratch directory containing `old2360gtk/clean2360gtk.txt` and
+    /// `old2360gtk/dirty2360gtk.txt`, both opened in their own tabs
+    /// (`dirty2360gtk.txt` last, so it starts out active).
+    fn engine_with_folder_and_two_open_buffers(tag: &str) -> (Engine, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "vimcode_test_2360_gtk_{tag}_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("old2360gtk")).unwrap();
+        std::fs::write(
+            dir.join("old2360gtk").join("clean2360gtk.txt"),
+            "clean content\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("old2360gtk").join("dirty2360gtk.txt"),
+            "dirty content\n",
+        )
+        .unwrap();
+
+        let mut engine = plain_engine();
+        engine.cwd = dir.clone();
+        engine.open_file_in_tab(&dir.join("old2360gtk").join("clean2360gtk.txt"));
+        engine.open_file_in_tab(&dir.join("old2360gtk").join("dirty2360gtk.txt"));
+        (engine, dir)
+    }
+
+    /// Renaming the folder both buffers live under, with one of them dirty
+    /// (unsaved edit) at the time of the rename, must leave both buffers
+    /// writable at the new location: `:w` on each lands inside the renamed
+    /// folder and the old folder is never recreated.
+    #[test]
+    fn folder_rename_relocates_both_buffers_so_w_writes_to_the_new_path_via_gtk_driver() {
+        let (engine, dir) = engine_with_folder_and_two_open_buffers("w");
+        let old_folder = dir.join("old2360gtk");
+        let new_folder = dir.join("renamed2360gtk");
+
+        let mut h = conformance_harness(engine, 1200, 800);
+        h.driver.render();
+        // The tab bar paints every open tab's label regardless of which is
+        // active, so `screen_has("dirty2360gtk.txt")` would be true either
+        // way. Only the active tab's body text is painted in the single
+        // editor pane, so check that instead.
+        assert!(
+            h.driver.screen_has("dirty content") && !h.driver.screen_has("clean content"),
+            "precondition: dirty2360gtk.txt (opened last) must be the \
+             active tab; painted: {:?}",
+            h.driver.painted_texts()
+        );
+
+        // Leave an unsaved edit on the active buffer before the rename.
+        h.driver.type_char('A');
+        for c in " EDITED".chars() {
+            h.driver.type_char(c);
+        }
+        h.driver.press_named(quadraui::NamedKey::Escape);
+        h.driver.render();
+
+        // The rename itself: `Engine::rename_file` is the method under
+        // test here (the explorer-UI commit path that calls it is covered
+        // by the sibling rename-conflict slices).
+        h.engine
+            .borrow_mut()
+            .rename_file(&old_folder, "renamed2360gtk")
+            .expect("renaming a folder with no destination conflict must succeed");
+        h.driver.render();
+
+        for c in ":w".chars() {
+            h.driver.type_char(c);
+        }
+        h.driver.press_named(quadraui::NamedKey::Enter);
+        h.driver.render();
+
+        assert!(
+            !h.driver.screen_has("Error writing"),
+            "`:w` on the dirty buffer after the folder rename must \
+             succeed rather than error against the stale pre-rename \
+             path; painted: {:?}",
+            h.driver.painted_texts()
+        );
+        let dirty_at_new = std::fs::read_to_string(new_folder.join("dirty2360gtk.txt"))
+            .expect("the edit must land at the renamed folder's dirty2360gtk.txt");
+        assert!(
+            dirty_at_new.contains("EDITED"),
+            "the unsaved edit made before the rename must be written to \
+             the new location; got {dirty_at_new:?}"
+        );
+        assert!(
+            !old_folder.exists(),
+            "`:w` must not recreate the old folder at its pre-rename path"
+        );
+
+        // Cycle to the other (clean) tab with the real `gt` keystroke —
+        // bounded by the tab count so a wiring regression fails loudly
+        // instead of looping forever — and write it too: its `file_path`
+        // must have followed the rename exactly like the dirty buffer's
+        // did. Detect arrival the same way as the precondition above: by
+        // the active tab's body text, since the tab bar paints both labels
+        // regardless of which tab is active and would make this loop exit
+        // on the very first iteration without ever pressing `gt`.
+        let tabs_len = h.engine.borrow().active_group().tabs.len();
+        for _ in 0..tabs_len {
+            if h.driver.screen_has("clean content") && !h.driver.screen_has("EDITED") {
+                break;
+            }
+            h.driver.type_char('g');
+            h.driver.type_char('t');
+            h.driver.render();
+        }
+        assert!(
+            h.driver.screen_has("clean content") && !h.driver.screen_has("EDITED"),
+            "clean2360gtk.txt's tab must still be reachable (via `gt`) \
+             after the rename; painted: {:?}",
+            h.driver.painted_texts()
+        );
+
+        for c in ":w".chars() {
+            h.driver.type_char(c);
+        }
+        h.driver.press_named(quadraui::NamedKey::Enter);
+        h.driver.render();
+
+        assert!(
+            !h.driver.screen_has("Error writing"),
+            "`:w` on the clean buffer after the folder rename must also \
+             succeed; painted: {:?}",
+            h.driver.painted_texts()
+        );
+        assert!(
+            new_folder.join("clean2360gtk.txt").exists(),
+            "clean2360gtk.txt must exist at the renamed folder"
+        );
+        assert!(
+            !old_folder.exists(),
+            "writing the clean buffer must not recreate the old folder"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 #[cfg(test)]
 mod scrollbar_paint {
     //! Acceptance: a vertical scrollbar affordance is painted along the right
@@ -17578,6 +18830,7 @@ mod scrollbar_paint {
                 path: std::path::PathBuf::from(format!("file_{i:03}.rs")),
                 is_dir: false,
                 is_expanded: false,
+                is_placeholder: false,
             })
             .collect();
         engine
@@ -22636,6 +23889,217 @@ mod engine_key_from_ui_gtk_tests {
             "Ctrl+Shift+Tab decoded via the shared `engine_key_from_ui` \
              (\"ISO_Left_Tab\") must open and paint the tab switcher popup, \
              exactly as it already did on TUI"
+        );
+    }
+
+    // Ctrl+Tab immediate-switch cycle
+
+    /// Two file tabs with distinct content (tab b active, tab a is the
+    /// other, most-recently-used-before-b tab) under a short `/tmp` path
+    /// (see `engine_with_many_file_tabs`'s doc for why `std::env::temp_dir()`
+    /// is avoided here), so a test can tell from painted content alone
+    /// which tab is showing.
+    fn engine_with_two_distinct_file_tabs_gtk() -> Engine {
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/vc2366_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_a = dir.join("a2366.txt");
+        let file_b = dir.join("b2366.txt");
+        std::fs::write(&file_a, "AAA2366 content\n").unwrap();
+        std::fs::write(&file_b, "BBB2366 content\n").unwrap();
+
+        let mut engine = Engine::new();
+        engine
+            .open_file_with_mode(&file_a, crate::core::engine::OpenMode::Permanent)
+            .unwrap();
+        engine.new_tab(Some(&file_b));
+        engine
+    }
+
+    fn press_ctrl_tab<A: AppLogic>(h: &mut Harness<A>) {
+        press(
+            h,
+            Key::Named(NamedKey::Tab),
+            Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        );
+    }
+
+    /// The first Ctrl+Tab press must switch the editor to the
+    /// next-most-recently-used tab right away, with the popup painted
+    /// over it, rather than waiting for Enter.
+    #[test]
+    fn ctrl_tab_switches_the_editor_immediately_on_gtk() {
+        let mut h = harness(engine_with_two_distinct_file_tabs_gtk(), 1400, 900);
+        h.driver.render();
+        assert!(
+            h.driver.screen_contains("BBB2366"),
+            "precondition: tab b is active; screen:\n{:?}",
+            h.driver.painted_texts()
+        );
+
+        press_ctrl_tab(&mut h);
+        h.driver.render();
+
+        assert!(
+            h.driver.screen_contains("AAA2366") && h.driver.screen_contains("Open Tabs"),
+            "one Ctrl+Tab must switch to tab a immediately and paint the \
+             switcher popup over it, not wait for Enter; screen:\n{:?}",
+            h.driver.painted_texts()
+        );
+    }
+
+    /// With only two tabs, two Ctrl+Tab presses wrap back to the tab the
+    /// cycle started from; Escape then closes the popup and leaves that
+    /// tab showing (the cycle made no net change).
+    #[test]
+    fn ctrl_tab_wraps_and_escape_restores_the_original_tab_on_gtk() {
+        let mut h = harness(engine_with_two_distinct_file_tabs_gtk(), 1400, 900);
+        h.driver.render();
+
+        press_ctrl_tab(&mut h);
+        press_ctrl_tab(&mut h);
+        h.driver.render();
+        assert!(
+            h.driver.screen_contains("BBB2366"),
+            "two Ctrl+Tab presses with only two tabs must wrap back to b; \
+             screen:\n{:?}",
+            h.driver.painted_texts()
+        );
+
+        press(&mut h, Key::Named(NamedKey::Escape), Modifiers::default());
+        h.driver.render();
+        assert!(
+            !h.driver.screen_contains("Open Tabs") && h.driver.screen_contains("BBB2366"),
+            "Escape must close the popup and leave the wrapped-to tab \
+             showing; screen:\n{:?}",
+            h.driver.painted_texts()
+        );
+    }
+
+    /// A key other than Tab/Escape/Enter ends the cycle but must still act
+    /// normally on the now-landed buffer — not be swallowed confirming the
+    /// switch.
+    #[test]
+    fn ctrl_tab_other_key_ends_the_cycle_and_still_reaches_the_landed_buffer_on_gtk() {
+        let mut h = harness(engine_with_two_distinct_file_tabs_gtk(), 1400, 900);
+        h.driver.render();
+
+        press_ctrl_tab(&mut h);
+        h.driver.render();
+        assert!(h.driver.screen_contains("AAA2366"));
+
+        press(&mut h, Key::Char('x'), Modifiers::default());
+        h.driver.render();
+
+        assert!(
+            !h.driver.screen_contains("Open Tabs"),
+            "typing a non-cycling key must close the popup; screen:\n{:?}",
+            h.driver.painted_texts()
+        );
+        assert!(
+            !h.driver.screen_contains("AAA2366 content")
+                && h.driver.screen_contains("AA2366 content"),
+            "the 'x' must still delete a character from the now-landed \
+             buffer, proving the keystroke reached the editor instead of \
+             only ending the cycle; screen:\n{:?}",
+            h.driver.painted_texts()
+        );
+    }
+
+    /// An idle tick past the deadline ends the cycle (closes the popup)
+    /// with no further cycling key, committing whichever tab is landed on.
+    #[test]
+    fn ctrl_tab_idle_timeout_closes_the_popup_on_gtk() {
+        let mut h = harness(engine_with_two_distinct_file_tabs_gtk(), 1400, 900);
+        h.driver.render();
+
+        press_ctrl_tab(&mut h);
+        h.driver.render();
+        assert!(h.driver.screen_contains("Open Tabs"));
+
+        h.engine.borrow_mut().tab_switcher_deadline =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        h.driver.tick();
+        h.driver.render();
+
+        assert!(
+            !h.driver.screen_contains("Open Tabs") && h.driver.screen_contains("AAA2366"),
+            "an idle tick past the deadline must close the popup and keep \
+             the landed tab active; screen:\n{:?}",
+            h.driver.painted_texts()
+        );
+    }
+
+    fn press_alt_t<A: AppLogic>(h: &mut Harness<A>, shift: bool) {
+        press(
+            h,
+            Key::Char(if shift { 'T' } else { 't' }),
+            Modifiers {
+                alt: true,
+                shift,
+                ..Default::default()
+            },
+        );
+    }
+
+    /// Alt+t continues an already-open MRU cycle exactly like Ctrl+Tab,
+    /// through the full `App::handle_dispatch` stack — not just
+    /// `route_alt_key` in isolation — proving `render::
+    /// tab_switcher_claims_alt_chord` actually pre-empts the menu-bar
+    /// reveal shim and `AppMenu` intercept ahead of it while the switcher
+    /// is open.
+    #[test]
+    fn alt_t_continues_an_open_cycle_like_ctrl_tab_on_gtk() {
+        let mut h = harness(engine_with_two_distinct_file_tabs_gtk(), 1400, 900);
+        h.driver.render();
+
+        press_ctrl_tab(&mut h); // open the cycle, land on a
+        h.driver.render();
+        assert!(h.driver.screen_contains("AAA2366"));
+
+        press_alt_t(&mut h, false); // continue forward, wraps back to b
+        h.driver.render();
+        assert!(
+            h.driver.screen_contains("BBB2366") && h.driver.screen_contains("Open Tabs"),
+            "Alt+t must continue the already-open cycle exactly like \
+             Ctrl+Tab, not be swallowed by the Terminal menu's own Alt+T \
+             mnemonic; screen:\n{:?}",
+            h.driver.painted_texts()
+        );
+
+        press_alt_t(&mut h, true); // Alt+Shift+t cycles backward
+        h.driver.render();
+        assert!(
+            h.driver.screen_contains("AAA2366"),
+            "Alt+Shift+t must cycle backward; screen:\n{:?}",
+            h.driver.painted_texts()
+        );
+    }
+
+    /// With the switcher closed, Alt+T must still reveal and open the
+    /// "Terminal" menu — the one case `tab_switcher_claims_alt_chord`
+    /// must NOT pre-empt, since there is no cycle yet to continue.
+    #[test]
+    fn alt_t_opens_the_terminal_menu_while_the_switcher_is_closed_on_gtk() {
+        let mut h = harness(engine_with_two_distinct_file_tabs_gtk(), 1400, 900);
+        h.driver.render();
+        assert!(!h.driver.screen_contains("Open Tabs"));
+
+        press_alt_t(&mut h, false);
+        h.driver.render();
+
+        assert!(
+            h.driver.screen_contains("New Terminal") && !h.driver.screen_contains("Open Tabs"),
+            "Alt+T with the switcher closed must open the Terminal menu, \
+             not the tab switcher; screen:\n{:?}",
+            h.driver.painted_texts()
         );
     }
 

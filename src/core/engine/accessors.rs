@@ -519,9 +519,10 @@ impl Engine {
             })
             .collect();
         let mut saved = 0;
+        let local_history = self.local_history_config();
         for id in dirty_ids {
             if let Some(state) = self.buffer_manager.get_mut(id) {
-                if state.save().is_ok() {
+                if state.save(&local_history).is_ok() {
                     saved += 1;
                 }
             }
@@ -783,6 +784,14 @@ impl Engine {
 
     /// Clear all sidebar panel focus flags at once, including the activity bar.
     pub fn clear_sidebar_focus(&mut self) {
+        // Every caller of this is "focus is leaving every sidebar panel" —
+        // resolve any open explorer inline edit (New File/Folder name, or a
+        // rename) exactly as a valid Enter would, before the focus flag
+        // that gated it flips false. Without this, clicking the editor or
+        // switching to another sidebar panel left the box open indefinitely
+        // (the only two keys it still responded to, Enter/Escape, were no
+        // longer reaching it once something else had keyboard focus).
+        self.explorer_resolve_pending_edit();
         self.explorer_has_focus = false;
         self.search_has_focus = false;
         // Clears `sc_button_focused` and syncs `sc_sidebar`'s own focus flag,

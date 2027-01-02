@@ -746,9 +746,18 @@ impl App {
                 }
             }
             render::ModalOverlayRoute::TabSwitcher { inside } => {
-                // Click anywhere dismisses; inside also consumes so the
-                // editor underneath doesn't take a cursor move through it.
-                self.engine.borrow_mut().tab_switcher_open = false;
+                // A click anywhere lands on the highlighted row (a no-op
+                // if Ctrl+Tab already switched there; load-bearing for
+                // `:tabs`/`:TabSwitcher`'s highlight-only open — see
+                // `Engine::open_tab_switcher`'s own doc) and ends the
+                // cycle, committing whichever tab it landed on
+                // (`tab_switcher_end_cycle`, not a bare
+                // `tab_switcher_open = false` — it must be recorded in
+                // `tab_mru`/`tab_nav_history` exactly once). Inside also
+                // consumes so the editor underneath doesn't take a cursor
+                // move through it.
+                self.engine.borrow_mut().tab_switcher_goto_selected();
+                self.engine.borrow_mut().tab_switcher_end_cycle();
                 self.draw_needed.set(true);
                 if inside {
                     return;

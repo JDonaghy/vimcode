@@ -113,6 +113,48 @@ impl VimEngineKind {
     }
 }
 
+/// Which engine drives keystrokes in `editor_mode = "vscode"` — the
+/// [`VimEngineKind`] sibling for VS Code mode.
+///
+/// **Experimental.** `builtin` is vimcode's own VS Code-mode dispatch
+/// (`handle_vscode_key`, `src/core/engine/vscode.rs`) and the only one that
+/// ever edits text. `shadow` keeps `builtin` authoritative but also runs
+/// every eligible key through `quadraui_edit::EditEngine` on a snapshot of
+/// the buffer and selection, discarding its effects, and records any
+/// difference between the two (see `crate::core::vscode_bridge`).
+///
+/// Shadow-mode difference logs are JSON lines that contain **buffer text**:
+/// they are written only to the local data dir
+/// (`<data dir>/vscode_shadow/differences.jsonl`), never uploaded anywhere,
+/// and can be deleted at any time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum VscodeEngineKind {
+    /// vimcode's own VS Code-mode dispatch only (default).
+    #[default]
+    Builtin,
+    /// The built-in dispatch, with `quadraui_edit::EditEngine` run alongside
+    /// it on a snapshot and every difference logged locally.
+    Shadow,
+}
+
+impl VscodeEngineKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            VscodeEngineKind::Builtin => "builtin",
+            VscodeEngineKind::Shadow => "shadow",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "builtin" => Ok(VscodeEngineKind::Builtin),
+            "shadow" => Ok(VscodeEngineKind::Shadow),
+            _ => Err(format!("Unknown vscode_engine '{value}' (builtin|shadow)")),
+        }
+    }
+}
+
 /// How right-click context menus are presented — platform look-and-feel,
 /// **not** a keybinding paradigm (that's [`EditorMode`]; the two are
 /// orthogonal and must not be folded together).
@@ -390,6 +432,13 @@ pub struct Settings {
     /// [`VimEngineKind`].
     #[serde(default)]
     pub vim_engine: VimEngineKind,
+
+    /// Experimental: `builtin` (default) or `shadow`, which also runs
+    /// `quadraui_edit::EditEngine` on a snapshot of every eligible key in
+    /// `editor_mode = "vscode"` and logs the differences — buffer text
+    /// included — to a local file. See [`VscodeEngineKind`].
+    #[serde(default)]
+    pub vscode_engine: VscodeEngineKind,
 
     /// How right-click context menus are presented (native OS popup vs.
     /// the in-window rasteriser). See [`MenuStyle`] — orthogonal to
@@ -937,6 +986,18 @@ pub struct Settings {
     #[serde(default = "default_undolevels")]
     pub undolevels: usize,
 
+    /// How many lines a buffer may have (just before a reload) for the
+    /// reload to still be saved as one ordinary undo step. Corresponds to
+    /// Vim's `'undoreload'` / `'ur'`. `0` disables saving a step entirely
+    /// (history resets on reload instead); negative always saves
+    /// regardless of size. Bounds the memory a constantly-rewritten file
+    /// (a log an external tool keeps truncating, say) would otherwise cost,
+    /// since every undo node holds a full copy of the buffer text — see
+    /// `BufferState::reload_from_disk`. Default `10000`, matching Vim/
+    /// Neovim.
+    #[serde(default = "default_undoreload")]
+    pub undoreload: i32,
+
     /// Persist each buffer's undo tree to a file under `'undodir'` on save,
     /// and reload it the next time that file is opened — undo history then
     /// survives quitting and reopening. Corresponds to Vim's `'undofile'`.
@@ -951,6 +1012,23 @@ pub struct Settings {
     /// per-directory-unwritable fallback logic to drive a list with.
     #[serde(default)]
     pub undodir: String,
+
+    /// Keep timestamped copies of a file's contents after each save and
+    /// before its buffer is replaced from disk, browsable with
+    /// `:LocalHistory` (see `core::local_history`). Default on, matching
+    /// VS Code's Local History.
+    #[serde(default = "default_true")]
+    pub localhistory: bool,
+
+    /// Local-history entries kept per file; the oldest is dropped first.
+    /// Default `50`, matching VS Code.
+    #[serde(default = "default_localhistorymaxentries")]
+    pub localhistorymaxentries: usize,
+
+    /// Largest file, in KB, local history copies; larger ones are skipped.
+    /// Default `256`, matching VS Code.
+    #[serde(default = "default_localhistorymaxfilesize")]
+    pub localhistorymaxfilesize: usize,
 
     /// Show breadcrumbs bar (file path + symbol hierarchy) below the tab bar.
     #[serde(default = "default_breadcrumbs")]
@@ -1307,6 +1385,18 @@ fn default_undolevels() -> usize {
     1000
 }
 
+fn default_undoreload() -> i32 {
+    10_000
+}
+
+fn default_localhistorymaxentries() -> usize {
+    50
+}
+
+fn default_localhistorymaxfilesize() -> usize {
+    256
+}
+
 fn default_explorer_visible() -> bool {
     false // Default: hidden
 }
@@ -1521,6 +1611,45 @@ impl ExplorerKeys {
             None
         }
     }
+}
+
+/// The explorer right-click menu's own action ids
+/// (`Engine::open_explorer_context_menu`) paired with the keyboard
+/// shortcut each one advertises, when that action has one a terminal can
+/// actually deliver while the explorer tree — not the menu itself — has
+/// focus.
+///
+/// This is the single place that shortcut text is spelled: the menu reads
+/// a row's `shortcut` via [`explorer_menu_shortcut`] instead of a literal
+/// string, and `Engine::dispatch_explorer_menu_shortcut`
+/// (`core/engine/explorer_ops.rs`) is hand-written to match the same combo
+/// — `tests::every_explorer_menu_shortcut_has_a_working_handler` drives
+/// each row's chord through a live engine and asserts the advertised
+/// action actually happened, so the two can't silently drift apart.
+/// `new_file`/`new_folder` have no entry: the menu shows no shortcut for
+/// either (clicking the row is the only way to start one from the menu;
+/// `explorer_keys.new_file`/`.new_folder` are the typed-character
+/// equivalents, resolved by [`ExplorerKeys::resolve`] instead).
+pub const EXPLORER_MENU_SHORTCUTS: &[(&str, &str)] = &[
+    ("open_side", "Ctrl+Enter"),
+    ("reveal", "Ctrl+Alt+R"),
+    ("find_in_folder", "Shift+Alt+F"),
+    ("copy_path", "Ctrl+Alt+C"),
+    ("copy_relative_path", "Ctrl+Shift+Alt+C"),
+    ("rename", "F2"),
+    ("delete", "Delete"),
+];
+
+/// The shortcut text [`EXPLORER_MENU_SHORTCUTS`] lists for `action`, or
+/// `""` for an action with no keyboard shortcut of its own (most menu
+/// rows — `new_folder`, `copy`/`paste`-style entries that only exist as a
+/// click).
+pub fn explorer_menu_shortcut(action: &str) -> &'static str {
+    EXPLORER_MENU_SHORTCUTS
+        .iter()
+        .find(|(a, _)| *a == action)
+        .map(|(_, s)| *s)
+        .unwrap_or("")
 }
 
 // ── Panel / global key defaults ────────────────────────────────────────────
@@ -1860,6 +1989,7 @@ impl Default for Settings {
             completion_keys: CompletionKeys::default(),
             editor_mode: EditorMode::Vim,
             vim_engine: VimEngineKind::Builtin,
+            vscode_engine: VscodeEngineKind::Builtin,
             menu_style: MenuStyle::Auto,
             leader: default_leader(),
             wrap: false,
@@ -1924,8 +2054,12 @@ impl Default for Settings {
             swap_file: default_swap_file(),
             updatetime: default_updatetime(),
             undolevels: default_undolevels(),
+            undoreload: default_undoreload(),
             undofile: false,
             undodir: String::new(),
+            localhistory: true,
+            localhistorymaxentries: default_localhistorymaxentries(),
+            localhistorymaxfilesize: default_localhistorymaxfilesize(),
             breadcrumbs: default_breadcrumbs(),
             hide_single_tab: false,
             autohide_panels: false,
@@ -2960,6 +3094,7 @@ impl Settings {
             "explorersortcaseinsensitive" | "esci" => self.explorer_sort_case_insensitive = enable,
             "explorerautoreveal" | "ear" => self.explorer_auto_reveal = enable,
             "swapfile" => self.swap_file = enable,
+            "localhistory" => self.localhistory = enable,
             "undofile" | "udf" => {
                 self.undofile = enable;
                 crate::core::undofile::set_enabled(enable);
@@ -3055,6 +3190,7 @@ impl Settings {
                 _ => return Err(format!("Unknown mode '{}' (vim|vscode)", value)),
             },
             "vim_engine" => self.vim_engine = VimEngineKind::parse(value)?,
+            "vscode_engine" => self.vscode_engine = VscodeEngineKind::parse(value)?,
             "scrolloff" | "so" => {
                 let n: usize = value
                     .parse()
@@ -3143,6 +3279,24 @@ impl Settings {
                     .map_err(|_| format!("Invalid value for {name}: '{value}'"))?;
                 self.undolevels = n;
                 crate::core::buffer_manager::set_undo_levels(n);
+            }
+            "undoreload" | "ur" => {
+                let n: i32 = value
+                    .parse()
+                    .map_err(|_| format!("Invalid value for {name}: '{value}'"))?;
+                self.undoreload = n;
+            }
+            "localhistorymaxentries" | "lhme" => {
+                let n: usize = value
+                    .parse()
+                    .map_err(|_| format!("Invalid value for {name}: '{value}'"))?;
+                self.localhistorymaxentries = n;
+            }
+            "localhistorymaxfilesize" | "lhmfs" => {
+                let n: usize = value
+                    .parse()
+                    .map_err(|_| format!("Invalid value for {name}: '{value}'"))?;
+                self.localhistorymaxfilesize = n;
             }
             "undodir" | "udir" => {
                 self.undodir = value.to_string();
@@ -3343,6 +3497,9 @@ impl Settings {
             "minimapscale" => Some(self.minimap_scale as i64),
             "syntax_max_lines" | "syntaxmaxlines" => Some(self.syntax_max_lines as i64),
             "undolevels" | "ul" => Some(self.undolevels as i64),
+            "undoreload" | "ur" => Some(self.undoreload as i64),
+            "localhistorymaxentries" | "lhme" => Some(self.localhistorymaxentries as i64),
+            "localhistorymaxfilesize" | "lhmfs" => Some(self.localhistorymaxfilesize as i64),
             "softtabstop" | "sts" => Some(self.softtabstop as i64),
             "foldlevel" | "fdl" => Some(self.foldlevel as i64),
             "foldnestmax" | "fdn" => Some(self.foldnestmax as i64),
@@ -3447,6 +3604,7 @@ impl Settings {
                 }
             )),
             "vim_engine" => Ok(format!("vim_engine={}", self.vim_engine.as_str())),
+            "vscode_engine" => Ok(format!("vscode_engine={}", self.vscode_engine.as_str())),
             "wrap" => Ok(if self.wrap {
                 "wrap".to_string()
             } else {
@@ -3646,6 +3804,20 @@ impl Settings {
                 Ok(format!("syntax_max_lines={}", self.syntax_max_lines))
             }
             "undolevels" | "ul" => Ok(format!("undolevels={}", self.undolevels)),
+            "undoreload" | "ur" => Ok(format!("undoreload={}", self.undoreload)),
+            "localhistory" => Ok(if self.localhistory {
+                "localhistory".to_string()
+            } else {
+                "nolocalhistory".to_string()
+            }),
+            "localhistorymaxentries" | "lhme" => Ok(format!(
+                "localhistorymaxentries={}",
+                self.localhistorymaxentries
+            )),
+            "localhistorymaxfilesize" | "lhmfs" => Ok(format!(
+                "localhistorymaxfilesize={}",
+                self.localhistorymaxfilesize
+            )),
             "undofile" | "udf" => Ok(if self.undofile {
                 "undofile".to_string()
             } else {
@@ -3936,6 +4108,7 @@ impl Settings {
                 EditorMode::Vscode => "vscode".to_string(),
             },
             "vim_engine" => self.vim_engine.as_str().to_string(),
+            "vscode_engine" => self.vscode_engine.as_str().to_string(),
             "menu_style" => match self.menu_style {
                 MenuStyle::Auto => "auto".to_string(),
                 MenuStyle::Native => "native".to_string(),
@@ -3982,6 +4155,10 @@ impl Settings {
             "swapfile" | "swap_file" => self.swap_file.to_string(),
             "updatetime" | "ut" => self.updatetime.to_string(),
             "undolevels" | "ul" => self.undolevels.to_string(),
+            "undoreload" | "ur" => self.undoreload.to_string(),
+            "localhistory" => self.localhistory.to_string(),
+            "localhistorymaxentries" | "lhme" => self.localhistorymaxentries.to_string(),
+            "localhistorymaxfilesize" | "lhmfs" => self.localhistorymaxfilesize.to_string(),
             "undofile" | "udf" => self.undofile.to_string(),
             "undodir" | "udir" => self.undodir.clone(),
             "breadcrumbs" => self.breadcrumbs.to_string(),
@@ -4108,6 +4285,7 @@ impl Settings {
                 };
             }
             "vim_engine" => self.vim_engine = VimEngineKind::parse(value)?,
+            "vscode_engine" => self.vscode_engine = VscodeEngineKind::parse(value)?,
             "menu_style" => {
                 self.menu_style = match value {
                     "auto" | "inherit" => MenuStyle::Auto,
@@ -4180,6 +4358,22 @@ impl Settings {
                     .parse()
                     .map_err(|_| format!("Invalid undolevels: {value}"))?;
                 crate::core::buffer_manager::set_undo_levels(self.undolevels);
+            }
+            "undoreload" | "ur" => {
+                self.undoreload = value
+                    .parse()
+                    .map_err(|_| format!("Invalid undoreload: {value}"))?;
+            }
+            "localhistory" => self.localhistory = value == "true",
+            "localhistorymaxentries" | "lhme" => {
+                self.localhistorymaxentries = value
+                    .parse()
+                    .map_err(|_| format!("Invalid localhistorymaxentries: {value}"))?;
+            }
+            "localhistorymaxfilesize" | "lhmfs" => {
+                self.localhistorymaxfilesize = value
+                    .parse()
+                    .map_err(|_| format!("Invalid localhistorymaxfilesize: {value}"))?;
             }
             "undofile" | "udf" => {
                 self.undofile = value == "true";
@@ -4546,6 +4740,40 @@ pub static SETTING_DEFS: &[SettingDef] = &[
         category: "Editor",
         setting_type: SettingType::Integer {
             min: 1,
+            max: 1_000_000,
+        },
+    },
+    SettingDef {
+        key: "undoreload",
+        label: "Undo Reload Lines",
+        description: "Save a reload (autoread, :e!, Source Control discard) as one undoable step only when the buffer has at most this many lines; 0 disables it, negative always saves (like Vim's undoreload option)",
+        category: "Editor",
+        setting_type: SettingType::Integer {
+            min: -1,
+            max: 1_000_000,
+        },
+    },
+    SettingDef {
+        key: "localhistory",
+        label: "Local History",
+        description: "Keep timestamped copies of a file after each save and before it is reloaded from disk; browse them with :LocalHistory",
+        category: "Editor",
+        setting_type: SettingType::Bool,
+    },
+    SettingDef {
+        key: "localhistorymaxentries",
+        label: "Local History Max Entries",
+        description: "Local history copies kept per file; the oldest is dropped first",
+        category: "Editor",
+        setting_type: SettingType::Integer { min: 0, max: 10_000 },
+    },
+    SettingDef {
+        key: "localhistorymaxfilesize",
+        label: "Local History Max File Size (KB)",
+        description: "Files larger than this many KB are not copied to local history",
+        category: "Editor",
+        setting_type: SettingType::Integer {
+            min: 0,
             max: 1_000_000,
         },
     },
@@ -5413,6 +5641,20 @@ mod tests {
     }
 
     #[test]
+    fn test_set_undoreload_and_alias_allows_negative() {
+        let mut s = Settings::default();
+        assert_eq!(s.undoreload, 10_000);
+        let msg = s.parse_set_option("undoreload=500").unwrap();
+        assert_eq!(msg, "undoreload=500");
+        assert_eq!(s.undoreload, 500);
+        s.parse_set_option("ur=-1").unwrap();
+        assert_eq!(s.undoreload, -1);
+        assert_eq!(s.parse_set_option("ur?").unwrap(), "undoreload=-1");
+        s.parse_set_option("ur=0").unwrap();
+        assert_eq!(s.undoreload, 0);
+    }
+
+    #[test]
     fn test_set_undofile_and_alias_toggle_and_query() {
         let mut s = Settings::default();
         assert!(!s.undofile);
@@ -5438,6 +5680,8 @@ mod tests {
         let mut s = Settings::default();
         s.set_value_str("undolevels", "42").unwrap();
         assert_eq!(s.get_value_str("undolevels"), "42");
+        s.set_value_str("undoreload", "-1").unwrap();
+        assert_eq!(s.get_value_str("undoreload"), "-1");
         s.set_value_str("undofile", "true").unwrap();
         assert_eq!(s.get_value_str("undofile"), "true");
         s.set_value_str("undodir", "/tmp/u").unwrap();
@@ -5447,6 +5691,7 @@ mod tests {
     #[test]
     fn undo_settings_appear_in_the_settings_registry() {
         assert!(SETTING_DEFS.iter().any(|d| d.key == "undolevels"));
+        assert!(SETTING_DEFS.iter().any(|d| d.key == "undoreload"));
         assert!(SETTING_DEFS.iter().any(|d| d.key == "undofile"));
         assert!(SETTING_DEFS.iter().any(|d| d.key == "undodir"));
     }

@@ -1754,6 +1754,17 @@ impl Engine {
         // the active agent + workspace, or resume one via `session/load`.
         // See `Engine::acp_open_sessions_picker`'s doc for the
         // "agent doesn't support resume" refusal.
+        // :LocalHistory [path] — browse and restore stored versions of a
+        // file (see `Engine::open_local_history_picker`).
+        if cmd == "LocalHistory" {
+            self.open_local_history_picker(None);
+            return EngineAction::None;
+        }
+        if let Some(arg) = cmd.strip_prefix("LocalHistory ") {
+            self.open_local_history_picker(Some(arg));
+            return EngineAction::None;
+        }
+
         if cmd == "AiSessions" {
             self.acp_open_sessions_picker();
             return EngineAction::None;
@@ -1813,16 +1824,19 @@ impl Engine {
         // Handle :e[dit]! — reload current file from disk (discard changes)
         if cmd == "edit!" {
             let buf_id = self.active_buffer_id();
-            let state = self.buffer_manager.get_mut(buf_id).unwrap();
-            match state.reload_from_disk() {
-                Ok(()) => {
-                    let name = state.display_name();
-                    self.clamp_views_to_buffer(buf_id);
-                    self.message = format!("\"{}\" reloaded", name);
-                    // Re-sync the buffer with the LSP server so
-                    // semantic_tokens (which override tree-sitter for
-                    // Rust) are refreshed against the new content.
-                    self.lsp_dirty_buffers.insert(buf_id, true);
+            match self.reload_buffer_from_disk(buf_id) {
+                Ok(outcome) => {
+                    let name = self
+                        .buffer_manager
+                        .get(buf_id)
+                        .map(|s| s.display_name())
+                        .unwrap_or_default();
+                    let hint = if outcome == crate::core::buffer_manager::ReloadOutcome::Replaced {
+                        " (u to restore)"
+                    } else {
+                        ""
+                    };
+                    self.message = format!("\"{}\" reloaded{}", name, hint);
                 }
                 Err(e) => {
                     self.message = format!("Error: {}", e);
@@ -2066,6 +2080,18 @@ impl Engine {
         // Handle :TabSwitcher / :tabs — open MRU tab switcher popup
         if cmd == "TabSwitcher" || cmd == "tabswitcher" || cmd == "tabs" {
             self.open_tab_switcher();
+            return EngineAction::None;
+        }
+
+        // Handle :TabSwitcherNext / :TabSwitcherPrev — the command-palette
+        // entry points for "Go: Next/Previous Recently Used Tab", sharing
+        // `Engine::tab_switcher_cycle` with Ctrl+Tab/Ctrl+Shift+Tab.
+        if cmd == "TabSwitcherNext" || cmd == "tabswitchernext" {
+            self.tab_switcher_cycle(true);
+            return EngineAction::None;
+        }
+        if cmd == "TabSwitcherPrev" || cmd == "tabswitcherprev" {
+            self.tab_switcher_cycle(false);
             return EngineAction::None;
         }
 
@@ -2994,6 +3020,14 @@ impl Engine {
         // shadow mode is active.
         if cmd == "VimShadowReport" {
             self.ex_vim_shadow_report();
+            return EngineAction::None;
+        }
+
+        // `:VscodeShadowReport`: summarises `settings.vscode_engine =
+        // "shadow"`'s comparison counts (`src/core/vscode_bridge.rs`) — a
+        // no-op unless shadow mode is active.
+        if cmd == "VscodeShadowReport" {
+            self.ex_vscode_shadow_report();
             return EngineAction::None;
         }
 

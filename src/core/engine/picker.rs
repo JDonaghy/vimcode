@@ -1,4 +1,5 @@
 use super::*;
+use crate::core::local_history;
 
 // ─── Unified Picker ───────────────────────────────────────────────────────────
 
@@ -76,13 +77,62 @@ impl PickerSource {
     ///
     /// Grep/project search and the file finder both resolve a result to a
     /// single file location and show it in a preview pane; a short result
-    /// list must not leave that pane just a few lines tall. Every other
-    /// source, including `Custom` (a plugin picker's preview is a per-item
-    /// fact, declared only once a result exists, not a property of the
-    /// source itself), keeps the content-sized height.
+    /// list must not leave that pane just a few lines tall. `LocalHistory`
+    /// previews a diff for each of what is often only a couple of versions,
+    /// so it needs the same room. Every other source, including `Custom`
+    /// (a plugin picker's preview is a per-item fact, declared only once a
+    /// result exists, not a property of the source itself), keeps the
+    /// content-sized height.
     pub fn has_fixed_height_popup(&self) -> bool {
-        matches!(self, PickerSource::Files | PickerSource::Grep)
+        matches!(
+            self,
+            PickerSource::Files | PickerSource::Grep | PickerSource::LocalHistory
+        )
     }
+
+    /// Whether the picker paints a preview pane beside its results for
+    /// this source. `Custom` also covers `vimcode.picker.open`: a plugin
+    /// item may declare a file/buffer preview (`Engine::picker_load_preview`'s
+    /// plugin branch), and leaving it out would populate that preview
+    /// without ever painting it. `LocalHistory` previews the diff to the
+    /// selected version.
+    pub fn has_preview_pane(&self) -> bool {
+        matches!(
+            self,
+            PickerSource::Files
+                | PickerSource::Grep
+                | PickerSource::Custom(_)
+                | PickerSource::LocalHistory
+        )
+    }
+}
+
+/// Unified-diff text lines from `old` to `new` for the `:LocalHistory`
+/// preview: an `@@` header per hunk, then one ` `/`-`/`+`-prefixed line per
+/// row, a changed line appearing as its `-` old text followed by its `+`
+/// new text. Hunks come from [`crate::core::review::diff_hunks_for`], the
+/// diff every other vimcode diff surface uses.
+fn local_history_diff_lines(old: Option<&str>, new: &str) -> Vec<String> {
+    use quadraui::primitives::diff_view::unified_hunk_header;
+    use quadraui::DiffRowKind;
+    let mut lines = Vec::new();
+    for hunk in crate::core::review::diff_hunks_for(old, new) {
+        lines.push(unified_hunk_header(&hunk));
+        for row in &hunk.rows {
+            let left = row.left.as_deref().unwrap_or("");
+            let right = row.right.as_deref().unwrap_or("");
+            match row.kind {
+                DiffRowKind::Same => lines.push(format!("  {left}")),
+                DiffRowKind::Removed => lines.push(format!("- {left}")),
+                DiffRowKind::Added => lines.push(format!("+ {right}")),
+                DiffRowKind::Changed => {
+                    lines.push(format!("- {left}"));
+                    lines.push(format!("+ {right}"));
+                }
+            }
+        }
+    }
+    lines
 }
 
 impl Engine {
@@ -956,6 +1006,85 @@ impl Engine {
                 }
             })
             .collect();
+    }
+
+    /// `:LocalHistory [path]`: open a picker of the stored versions of
+    /// `path` (relative to the working directory, `~` expanded), or of the
+    /// active buffer's file without an argument — newest first, each row
+    /// showing when and why it was recorded. The file need not be open, or
+    /// even still exist on disk. With no stored versions, shows a message
+    /// instead of an empty picker.
+    pub(crate) fn open_local_history_picker(&mut self, path_arg: Option<&str>) {
+        let target = match path_arg.map(str::trim).filter(|a| !a.is_empty()) {
+            Some(arg) => {
+                let p = crate::core::paths::expand_tilde(arg);
+                if p.is_absolute() {
+                    p
+                } else {
+                    self.cwd.join(p)
+                }
+            }
+            None => match self.active_buffer_state().file_path.clone() {
+                Some(p) => p,
+                None => {
+                    self.message = "No file name".to_string();
+                    return;
+                }
+            },
+        };
+        let target = local_history::canonical_key(&target);
+        let entries = self
+            .local_history_config()
+            .dir
+            .map(|dir| local_history::list(&dir, &target))
+            .unwrap_or_default();
+        let name = target
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| target.display().to_string());
+        if entries.is_empty() {
+            self.message = format!("No local history for {name}");
+            return;
+        }
+        self.open_picker(PickerSource::LocalHistory);
+        self.picker_title = format!("Local History: {name}");
+        self.picker_all_items = entries
+            .into_iter()
+            .map(|entry| {
+                let when = crate::core::git::epoch_to_relative((entry.timestamp_ms / 1000) as i64);
+                let display = format!("{} · {}", entry.reason.label(), when);
+                PickerItem {
+                    filter_text: display.clone(),
+                    display,
+                    detail: Some(local_history::format_utc(entry.timestamp_ms)),
+                    action: PickerAction::RestoreLocalHistory(target.clone(), entry.file),
+                    icon: None,
+                    score: 0,
+                    match_positions: Vec::new(),
+                    depth: 0,
+                    expandable: false,
+                    expanded: false,
+                }
+            })
+            .collect();
+        self.picker_filter();
+        self.picker_load_preview();
+    }
+
+    /// The text a local-history version is compared against in the
+    /// `:LocalHistory` preview: the open buffer's text when `target` is
+    /// open, else the file's on-disk text, else `None` (deleted file).
+    fn local_history_current_text(&self, target: &Path) -> Option<String> {
+        let key = local_history::canonical_key(target);
+        self.buffer_manager
+            .iter()
+            .find(|(_, s)| {
+                s.file_path
+                    .as_deref()
+                    .is_some_and(|p| local_history::canonical_key(p) == key)
+            })
+            .map(|(_, s)| s.buffer.to_string())
+            .or_else(|| std::fs::read_to_string(target).ok())
     }
 
     /// Filter picker_all_items by the current query and populate picker_items.
@@ -2065,6 +2194,26 @@ impl Engine {
                     self.load_plugin_picker_item_preview(picker_id, item_id);
                 }
             }
+            PickerAction::RestoreLocalHistory(target, entry_file) => {
+                let Some(version) = local_history::read_content(entry_file) else {
+                    return;
+                };
+                let current = self.local_history_current_text(target);
+                // Diff from the current text to the stored version: what
+                // restoring it would change.
+                let mut diff = local_history_diff_lines(current.as_deref(), &version);
+                if diff.is_empty() {
+                    diff.push("(identical to the current text)".to_string());
+                }
+                let lines: Vec<(usize, String, bool)> = diff
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, text)| (i + 1, text, false))
+                    .collect();
+                let highlights = vec![Vec::new(); lines.len()];
+                self.picker_preview = Some(PickerPreview { lines, highlights });
+                self.picker_preview_scroll = 0;
+            }
             _ => {}
         }
     }
@@ -2343,6 +2492,10 @@ impl Engine {
                 // mid-handshake, or already live) uniformly.
                 self.focus_sidebar_panel(crate::core::engine::sidebar::PANEL_AI);
                 self.acp_resume_session(session_id);
+                EngineAction::None
+            }
+            PickerAction::RestoreLocalHistory(target, entry_file) => {
+                self.restore_local_history(&target, &entry_file);
                 EngineAction::None
             }
             PickerAction::JumpToMark(_mark) => {
@@ -3323,7 +3476,7 @@ mod grep_scope_tests {
 
     /// Right-clicking a *file* (not a folder) must scope the grep picker
     /// to the file's parent directory. `apply_explorer_context_action`'s
-    /// `"find_in_folder"` arm resolves this via `explorer_ctx_action_dir`
+    /// `"find_in_folder"` arm resolves this via `Engine::explorer_action_dir`
     /// before calling `open_grep_picker_scoped`.
     #[test]
     fn find_in_folder_on_a_file_target_scopes_to_its_parent_directory() {
@@ -3352,5 +3505,197 @@ mod grep_scope_tests {
                 .collect::<Vec<_>>()
         );
         assert!(engine.picker_items[0].display.contains("in_scope.txt"));
+    }
+}
+
+#[cfg(test)]
+mod local_history_tests {
+    use super::*;
+
+    /// A fresh scratch workspace holding `notes.txt` with `text`, plus an
+    /// isolated home under it so local history lands there. Returns
+    /// `(root, file)`.
+    fn workspace(tag: &str, text: &str) -> (PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "vimcode_test_local_history_{tag}_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let file = root.join("notes.txt");
+        std::fs::write(&file, text).unwrap();
+        (root, file)
+    }
+
+    fn engine_on(root: &Path, file: &Path) -> Engine {
+        let mut engine = Engine::new_for_test();
+        engine.cwd = root.to_path_buf();
+        engine.open_file_in_tab(file);
+        engine
+    }
+
+    fn replace_and_save(engine: &mut Engine, text: &str) {
+        let len = engine.buffer().len_chars();
+        engine.start_undo_group();
+        engine.delete_with_undo(0, len);
+        engine.insert_with_undo(0, text);
+        engine.finish_undo_group();
+        engine.set_dirty(true);
+        engine.save().unwrap();
+    }
+
+    fn history_displays(engine: &Engine) -> Vec<String> {
+        engine
+            .picker_items
+            .iter()
+            .map(|i| i.display.clone())
+            .collect()
+    }
+
+    #[test]
+    fn restore_after_reopening_the_engine() {
+        let (root, file) = workspace("reopen", "start\n");
+        let _home = crate::core::paths::set_test_home(&root.join("home"));
+        {
+            let mut engine = engine_on(&root, &file);
+            replace_and_save(&mut engine, "first\n");
+            replace_and_save(&mut engine, "second\n");
+        }
+
+        let mut engine = engine_on(&root, &file);
+        engine.execute_command("LocalHistory");
+        assert!(engine.picker_open);
+        assert_eq!(engine.picker_source, PickerSource::LocalHistory);
+        assert_eq!(history_displays(&engine).len(), 2);
+        assert!(history_displays(&engine)
+            .iter()
+            .all(|d| d.starts_with("saved")));
+
+        engine.picker_selected = 1;
+        engine.picker_load_preview();
+        let preview: Vec<String> = engine
+            .picker_preview
+            .as_ref()
+            .unwrap()
+            .lines
+            .iter()
+            .map(|l| l.1.clone())
+            .collect();
+        assert!(preview.iter().any(|l| l.contains("second")), "{preview:?}");
+        assert!(preview.iter().any(|l| l.contains("first")), "{preview:?}");
+
+        engine.picker_confirm();
+        assert_eq!(engine.buffer().to_string(), "first\n");
+        assert!(engine.dirty());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "second\n");
+        engine.undo();
+        assert_eq!(engine.buffer().to_string(), "second\n");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restore_a_file_deleted_from_disk_by_path() {
+        let (root, file) = workspace("deleted", "start\n");
+        let _home = crate::core::paths::set_test_home(&root.join("home"));
+        {
+            let mut engine = engine_on(&root, &file);
+            replace_and_save(&mut engine, "precious\n");
+        }
+        std::fs::remove_file(&file).unwrap();
+
+        let mut engine = Engine::new_for_test();
+        engine.cwd = root.clone();
+        engine.execute_command("LocalHistory notes.txt");
+        assert!(engine.picker_open, "message: {}", engine.message);
+        engine.picker_confirm();
+        assert_eq!(engine.buffer().to_string(), "precious\n");
+        assert_eq!(engine.file_path(), Some(&file));
+        assert!(engine.dirty());
+        assert!(!file.exists(), "restoring must not write to disk");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reload_from_disk_records_the_outgoing_buffer_text() {
+        let (root, file) = workspace("reload", "on disk\n");
+        let _home = crate::core::paths::set_test_home(&root.join("home"));
+        let mut engine = engine_on(&root, &file);
+        let len = engine.buffer().len_chars();
+        engine.start_undo_group();
+        engine.delete_with_undo(0, len);
+        engine.insert_with_undo(0, "unsaved edit\n");
+        engine.finish_undo_group();
+        engine.execute_command("edit!");
+        assert_eq!(engine.buffer().to_string(), "on disk\n");
+
+        let dir = engine.local_history_config().dir.unwrap();
+        let entries = crate::core::local_history::list(&dir, &file);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].reason,
+            crate::core::local_history::Reason::BeforeReload
+        );
+        assert_eq!(
+            crate::core::local_history::read_content(&entries[0].file).unwrap(),
+            "unsaved edit\n"
+        );
+
+        engine.execute_command("LocalHistory");
+        assert!(history_displays(&engine)[0].starts_with("before reload"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn no_history_shows_a_message_instead_of_a_picker() {
+        let (root, file) = workspace("empty", "text\n");
+        let _home = crate::core::paths::set_test_home(&root.join("home"));
+        let mut engine = engine_on(&root, &file);
+        engine.execute_command("LocalHistory");
+        assert!(!engine.picker_open);
+        assert_eq!(engine.message, "No local history for notes.txt");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn disabled_setting_and_size_limit_skip_capture() {
+        let (root, file) = workspace("settings", "text\n");
+        let _home = crate::core::paths::set_test_home(&root.join("home"));
+        let mut engine = engine_on(&root, &file);
+        engine.settings.localhistory = false;
+        replace_and_save(&mut engine, "one\n");
+        engine.settings.localhistory = true;
+        engine.settings.localhistorymaxfilesize = 1;
+        replace_and_save(&mut engine, &"x".repeat(2048));
+        engine.execute_command("LocalHistory");
+        assert!(!engine.picker_open);
+        engine.settings.localhistorymaxfilesize = 256;
+        replace_and_save(&mut engine, "small\n");
+        engine.execute_command("LocalHistory");
+        assert_eq!(history_displays(&engine).len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn diff_lines_show_both_sides_of_a_changed_line() {
+        let lines = local_history_diff_lines(Some("keep\nbeta\n"), "keep\nalpha\n");
+        assert!(lines.iter().any(|l| l == "- beta"), "{lines:?}");
+        assert!(lines.iter().any(|l| l == "+ alpha"), "{lines:?}");
+        assert!(local_history_diff_lines(Some("same\n"), "same\n").is_empty());
+        assert_eq!(
+            local_history_diff_lines(None, "new\n")
+                .iter()
+                .filter(|l| l.starts_with('+'))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn command_palette_lists_local_history() {
+        assert!(PALETTE_COMMANDS
+            .iter()
+            .any(|c| c.action == "LocalHistory" && c.label.contains("Local History")));
     }
 }

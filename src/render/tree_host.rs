@@ -122,6 +122,26 @@ impl TreeHost {
         self.edit.is_some()
     }
 
+    /// Re-point the open rename session at `path`, keeping its text, caret
+    /// and selection exactly as they are — used after the host's caller
+    /// rebuilds `rows` and the edited row's index shifted (a row inserted
+    /// or removed above it). A no-op while no row is being renamed.
+    pub fn update_edit_path(&mut self, path: TreePath) {
+        if let Some((p, _)) = self.edit.as_mut() {
+            *p = path.clone();
+            self.nav.set_selected_path(Some(path));
+        }
+    }
+
+    /// Close whatever rename session is open, discarding it, without
+    /// emitting a `TreeEvent` — for a caller that has already decided the
+    /// outcome itself (e.g. resolving an edit because focus moved
+    /// elsewhere) and only needs this host's own state to catch up. A
+    /// no-op while no row is being renamed.
+    pub fn cancel_editing(&mut self) {
+        self.edit = None;
+    }
+
     /// The open rename session's current text, if any.
     pub fn editing_text(&self) -> Option<&str> {
         self.edit.as_ref().map(|(_, edit)| edit.text.as_str())

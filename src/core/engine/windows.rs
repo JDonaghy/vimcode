@@ -141,6 +141,12 @@ fn min_raw_extent(direction: SplitDirection) -> f64 {
 }
 
 impl Engine {
+    /// How long the tab switcher stays open with no cycling keystroke
+    /// before an idle tick (`Engine::tick_tab_switcher_timeout`) ends the
+    /// cycle and closes it — named so every call site and test reads the
+    /// same duration instead of a bare literal.
+    pub const TAB_SWITCHER_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1000);
+
     // =======================================================================
     // Window operations
     // =======================================================================
@@ -680,6 +686,7 @@ impl Engine {
                 let old = self.active_window_id();
                 self.prev_active_group = Some(self.active_group);
                 self.active_group = next_group;
+                self.tab_mru_touch();
                 self.fire_win_focus_change(old, self.active_window_id());
             } else {
                 // No adjacent group → signal overflow to TUI/GTK
@@ -705,12 +712,16 @@ impl Engine {
         for (&gid, group) in &self.editor_groups {
             for (ti, tab) in group.tabs.iter().enumerate() {
                 if tab.window_ids().contains(&window_id) {
-                    if gid != self.active_group {
+                    let changed = gid != self.active_group;
+                    if changed {
                         self.prev_active_group = Some(self.active_group);
                     }
                     self.active_group = gid;
                     if let Some(g) = self.editor_groups.get_mut(&gid) {
                         g.active_tab = ti;
+                    }
+                    if changed {
+                        self.tab_mru_touch();
                     }
                     return;
                 }
@@ -961,6 +972,68 @@ impl Engine {
         })
     }
 
+    /// Remove `tab_idx` from `group_id` for a cross-group move (drag,
+    /// `:tabm`-style move, or split-out), leaving `group_id`'s `active_tab`
+    /// pointing at the right remaining tab.
+    ///
+    /// Mirrors `close_tab`'s successor policy: if the removed tab was the
+    /// group's active one, the group falls back to its most-recently-used
+    /// remaining tab (`successor_tab_after_close`), or positional adjacency
+    /// if the MRU has nothing usable. If the removed tab was **not** active,
+    /// the active index is shifted left by one when the removed tab sat to
+    /// its left, and left untouched otherwise — so the group keeps showing
+    /// the same tab regardless of where the removed one sat.
+    ///
+    /// Does not touch `tab_mru` / `tab_nav_history` — the moved tab keeps
+    /// its entries there, which callers rekey to the destination group via
+    /// `rekey_tab_group` once the tab lands. Panics if `tab_idx` is out of
+    /// bounds or `group_id` doesn't exist; callers must check first.
+    fn remove_tab_for_move(&mut self, group_id: GroupId, tab_idx: usize) -> Tab {
+        let group = self
+            .editor_groups
+            .get(&group_id)
+            .expect("remove_tab_for_move: group must exist");
+        let was_active = tab_idx == group.active_tab;
+        let removed_tab_id = group.tabs[tab_idx].id;
+        let successor = was_active
+            .then(|| self.successor_tab_after_close(group_id, removed_tab_id))
+            .flatten();
+
+        let g = self
+            .editor_groups
+            .get_mut(&group_id)
+            .expect("remove_tab_for_move: group must exist");
+        let tab = g.tabs.remove(tab_idx);
+        let tabs_len = g.tabs.len();
+        if was_active {
+            let new_idx = successor
+                .and_then(|tid| g.tabs.iter().position(|t| t.id == tid))
+                .unwrap_or_else(|| tab_idx.min(tabs_len.saturating_sub(1)));
+            g.active_tab = new_idx;
+        } else if tab_idx < g.active_tab {
+            g.active_tab -= 1;
+        }
+        tab
+    }
+
+    /// Rewrite every `tab_mru` / `tab_nav_history` entry for `tab_id` that
+    /// still names `old_group` so it names `new_group` instead. Called after
+    /// a cross-group tab move so the tab keeps its place in the recent-tabs
+    /// list and in back/forward history under its new group, instead of the
+    /// entry silently going stale.
+    fn rekey_tab_group(&mut self, tab_id: TabId, old_group: GroupId, new_group: GroupId) {
+        for entry in self.tab_mru.iter_mut() {
+            if *entry == (old_group, tab_id) {
+                *entry = (new_group, tab_id);
+            }
+        }
+        for entry in self.tab_nav_history.iter_mut() {
+            if *entry == (old_group, tab_id) {
+                *entry = (new_group, tab_id);
+            }
+        }
+    }
+
     /// Close the current tab. Returns true if closed.
     pub fn close_tab(&mut self) -> bool {
         if self.active_group().tabs.len() <= 1 {
@@ -1206,6 +1279,22 @@ impl Engine {
         bs.file_path.clone()
     }
 
+    /// Resolve the "open_terminal"/"find_in_folder" target directory for
+    /// an explorer row: `target` itself when it is already a directory,
+    /// its parent otherwise (falling back to `self.cwd` for a target with
+    /// no parent). Shared by
+    /// [`crate::render::apply_explorer_context_action`] (the context
+    /// menu's click/confirm path) and `Self::dispatch_explorer_menu_shortcut`
+    /// (`core/engine/explorer_ops.rs`, the keyboard path), so a folder
+    /// scope computed one way can't diverge from the other.
+    pub fn explorer_action_dir(&self, target: &Path, is_dir: bool) -> PathBuf {
+        if is_dir {
+            target.to_path_buf()
+        } else {
+            target.parent().unwrap_or(&self.cwd).to_path_buf()
+        }
+    }
+
     /// Open the system file manager at the given path's parent directory,
     /// with it selected. Queues a [`PendingPlatformAction::Reveal`] for the
     /// runner to carry out through `PlatformServices::reveal_in_file_manager`
@@ -1251,6 +1340,24 @@ impl Engine {
             .unwrap_or(&clean_path)
             .to_string_lossy()
             .into_owned()
+    }
+
+    /// Copy `path` (or, when `relative`, [`Self::copy_relative_path`]'s
+    /// form of it) to the system clipboard and confirm via `self.message`
+    /// — the shared body behind every "Copy Path"/"Copy Relative Path"
+    /// entry point (a clicked/confirmed context-menu row, and the
+    /// explorer's own `Ctrl+Alt+C`/`Ctrl+Shift+Alt+C` keyboard shortcuts),
+    /// so all of them report the copy identically.
+    pub fn explorer_copy_path(&mut self, path: &Path, relative: bool) {
+        let text = if relative {
+            self.copy_relative_path(path)
+        } else {
+            path.to_string_lossy().into_owned()
+        };
+        if let Some(ref cb) = self.clipboard_write {
+            let _ = cb(&text);
+        }
+        self.message = format!("Copied: {text}");
     }
 
     // ── Context menu methods ─────────────────────────────────────────────────
@@ -1461,8 +1568,18 @@ impl Engine {
         }
     }
 
-    /// Open a context menu for an explorer file/directory.
+    /// Open a context menu for an explorer file/directory. `path` is the
+    /// row the menu was opened on — every confirmed action (including
+    /// `new_file`/`new_folder`/`rename`, via
+    /// [`crate::render::apply_explorer_context_action`]) acts on this same
+    /// row, never whatever happens to be selected elsewhere in the tree.
     pub fn open_explorer_context_menu(&mut self, path: PathBuf, is_dir: bool, x: u16, y: u16) {
+        use crate::core::settings::explorer_menu_shortcut as shortcut_for;
+        // The workspace root (the tree's own depth-0 row) offers no
+        // Rename or Delete — there is nothing above it to rename it
+        // relative to, and deleting it would delete the open workspace
+        // out from under the app.
+        let is_root = is_dir && path == self.cwd;
         let mut items = vec![];
         if is_dir {
             // Folder context menu (matches VSCode folder menu)
@@ -1483,7 +1600,7 @@ impl Engine {
             items.push(ContextMenuItem {
                 label: "Open Containing Folder".into(),
                 action: "reveal".into(),
-                shortcut: "Ctrl+Alt+R".into(),
+                shortcut: shortcut_for("reveal").into(),
                 separator_after: false,
                 enabled: true,
             });
@@ -1497,44 +1614,46 @@ impl Engine {
             items.push(ContextMenuItem {
                 label: "Find in Folder...".into(),
                 action: "find_in_folder".into(),
-                shortcut: "Shift+Alt+F".into(),
+                shortcut: shortcut_for("find_in_folder").into(),
                 separator_after: true,
                 enabled: true,
             });
             items.push(ContextMenuItem {
                 label: "Copy Path".into(),
                 action: "copy_path".into(),
-                shortcut: "Ctrl+Alt+C".into(),
+                shortcut: shortcut_for("copy_path").into(),
                 separator_after: false,
                 enabled: true,
             });
             items.push(ContextMenuItem {
                 label: "Copy Relative Path".into(),
                 action: "copy_relative_path".into(),
-                shortcut: "Ctrl+Shift+Alt+C".into(),
+                shortcut: shortcut_for("copy_relative_path").into(),
                 separator_after: true,
                 enabled: true,
             });
-            items.push(ContextMenuItem {
-                label: "Rename...".into(),
-                action: "rename".into(),
-                shortcut: "F2".into(),
-                separator_after: false,
-                enabled: true,
-            });
-            items.push(ContextMenuItem {
-                label: "Delete".into(),
-                action: "delete".into(),
-                shortcut: "Delete".into(),
-                separator_after: false,
-                enabled: true,
-            });
+            if !is_root {
+                items.push(ContextMenuItem {
+                    label: "Rename...".into(),
+                    action: "rename".into(),
+                    shortcut: shortcut_for("rename").into(),
+                    separator_after: false,
+                    enabled: true,
+                });
+                items.push(ContextMenuItem {
+                    label: "Delete".into(),
+                    action: "delete".into(),
+                    shortcut: shortcut_for("delete").into(),
+                    separator_after: false,
+                    enabled: true,
+                });
+            }
         } else {
             // File context menu (matches VSCode file menu)
             items.push(ContextMenuItem {
                 label: "Open to the Side".into(),
                 action: "open_side".into(),
-                shortcut: "Ctrl+Enter".into(),
+                shortcut: shortcut_for("open_side").into(),
                 separator_after: false,
                 enabled: true,
             });
@@ -1548,7 +1667,7 @@ impl Engine {
             items.push(ContextMenuItem {
                 label: "Open Containing Folder".into(),
                 action: "reveal".into(),
-                shortcut: "Ctrl+Alt+R".into(),
+                shortcut: shortcut_for("reveal").into(),
                 separator_after: false,
                 enabled: true,
             });
@@ -1592,28 +1711,28 @@ impl Engine {
             items.push(ContextMenuItem {
                 label: "Copy Path".into(),
                 action: "copy_path".into(),
-                shortcut: "Ctrl+Alt+C".into(),
+                shortcut: shortcut_for("copy_path").into(),
                 separator_after: false,
                 enabled: true,
             });
             items.push(ContextMenuItem {
                 label: "Copy Relative Path".into(),
                 action: "copy_relative_path".into(),
-                shortcut: "Ctrl+Shift+Alt+C".into(),
+                shortcut: shortcut_for("copy_relative_path").into(),
                 separator_after: true,
                 enabled: true,
             });
             items.push(ContextMenuItem {
                 label: "Rename...".into(),
                 action: "rename".into(),
-                shortcut: "F2".into(),
+                shortcut: shortcut_for("rename").into(),
                 separator_after: false,
                 enabled: true,
             });
             items.push(ContextMenuItem {
                 label: "Delete".into(),
                 action: "delete".into(),
-                shortcut: "Delete".into(),
+                shortcut: shortcut_for("delete").into(),
                 separator_after: false,
                 enabled: true,
             });
@@ -1897,20 +2016,8 @@ impl Engine {
             }
             ContextMenuTarget::ExplorerFile { path } | ContextMenuTarget::ExplorerDir { path } => {
                 match action.as_str() {
-                    "copy_path" => {
-                        let text = path.to_string_lossy().into_owned();
-                        if let Some(ref cb) = self.clipboard_write {
-                            let _ = cb(&text);
-                        }
-                        self.message = format!("Copied: {text}");
-                    }
-                    "copy_relative_path" => {
-                        let text = self.copy_relative_path(path);
-                        if let Some(ref cb) = self.clipboard_write {
-                            let _ = cb(&text);
-                        }
-                        self.message = format!("Copied: {text}");
-                    }
+                    "copy_path" => self.explorer_copy_path(path, false),
+                    "copy_relative_path" => self.explorer_copy_path(path, true),
                     "reveal" => {
                         self.reveal_in_file_manager(path);
                     }
@@ -2455,25 +2562,21 @@ impl Engine {
         }
     }
 
-    /// Open the tab switcher popup, pre-selecting the second MRU entry.
-    pub fn open_tab_switcher(&mut self) {
-        // Opening a modal dismisses passive overlays (LSP hover) so
-        // they don't render behind it.
-        self.dismiss_editor_hover();
-
-        // Build a clean MRU list: only include entries that still exist
+    /// Build a clean MRU list: only include entries for tabs that still
+    /// exist, force the current tab to the front, and append any tab not
+    /// yet tracked (e.g. from before MRU tracking started). Shared by
+    /// `open_tab_switcher` and `tab_switcher_cycle`'s cold-start.
+    fn rebuild_tab_mru_with_current_first(&mut self) {
         self.tab_mru.retain(|&(g, tid)| {
             self.editor_groups
                 .get(&g)
                 .is_some_and(|grp| grp.tabs.iter().any(|t| t.id == tid))
         });
-        // Ensure the current tab is at index 0
         let current = (self.active_group, self.active_tab().id);
         if self.tab_mru.first() != Some(&current) {
             self.tab_mru.retain(|e| *e != current);
             self.tab_mru.insert(0, current);
         }
-        // Also add any tabs not yet in MRU (e.g. from before MRU tracking started)
         for (&gid, group) in &self.editor_groups {
             for tab in &group.tabs {
                 if !self.tab_mru.contains(&(gid, tab.id)) {
@@ -2481,59 +2584,170 @@ impl Engine {
                 }
             }
         }
+    }
 
+    /// Open the tab switcher popup, pre-selecting the second MRU entry,
+    /// without switching the active tab yet — the `:TabSwitcher`/`:tabs`
+    /// Ex commands' entry point, which highlights a row rather than
+    /// landing on it immediately the way Ctrl+Tab does.
+    ///
+    /// Still arms the same cycle-end bookkeeping `tab_switcher_cycle`'s
+    /// cold start does (`tab_switcher_origin`, `tab_switcher_deadline`),
+    /// so the popup this opens behaves identically to one opened by
+    /// Ctrl+Tab for every key that can follow it: `Tab`/`Shift-Tab`
+    /// cycle-and-switch through `tab_switcher_cycle` (the first press
+    /// lands on the highlighted row, since `tab_switcher_landed` is still
+    /// `false`; later presses step on from it), `Escape` restores `tab_switcher_origin` via
+    /// `tab_switcher_cancel`, the idle timeout ends it via
+    /// `tick_tab_switcher_timeout`, and `Enter` switches to the
+    /// highlighted row and commits it via `tab_switcher_goto_selected` +
+    /// `tab_switcher_end_cycle` (`keys.rs`'s `"Return"` arm).
+    pub fn open_tab_switcher(&mut self) {
+        // Opening a modal dismisses passive overlays (LSP hover) so
+        // they don't render behind it.
+        self.dismiss_editor_hover();
+        self.rebuild_tab_mru_with_current_first();
         if self.tab_mru.len() <= 1 {
             return; // Nothing to switch to
         }
+        self.tab_switcher_origin = Some((self.active_group, self.active_tab().id));
         self.tab_switcher_open = true;
         self.tab_switcher_selected = 1; // Start on the second item (previous tab)
+        self.tab_switcher_landed = false;
+        self.tab_switcher_deadline = Some(std::time::Instant::now() + Self::TAB_SWITCHER_TIMEOUT);
     }
 
-    /// Open the tab switcher if not already open, then cycle the selection.
-    /// `forward`: true = next (Alt+t, Ctrl+Tab), false = previous (Shift+Tab).
-    #[allow(dead_code)]
+    /// Open the tab switcher if not already open, then cycle the selection
+    /// and immediately switch the editor to land on it.
+    ///
+    /// The single implementation behind every entry point that cycles the
+    /// MRU list: Ctrl+Tab/Ctrl+Shift+Tab, Alt+t/Alt+Shift+t while the
+    /// switcher is already open (`render::route_alt_key`'s own
+    /// `AltBase::Char('t')` arm — Alt+T is also the "Terminal" menu
+    /// mnemonic, so it can only continue a cycle something else started,
+    /// never open one cold), and the "Go: Previous/Next Recently Used
+    /// Tab" palette commands/Ex commands.
+    ///
+    /// Landing is provisional while the popup stays open: it switches
+    /// `active_group`/the group's `active_tab` so the editor underneath the
+    /// popup always reflects the highlighted row, but it does not touch
+    /// `tab_mru` or `tab_nav_history` — a tab only passed over while
+    /// cycling must never be marked used. The cycle's *end* (`Enter`, any
+    /// other key, a mouse click, or the idle timeout —
+    /// `tick_tab_switcher_timeout`) commits the landed tab exactly once,
+    /// via `tab_switcher_end_cycle`. `Escape` instead discards the cycle
+    /// via `tab_switcher_cancel`, snapping back to `tab_switcher_origin`.
+    ///
+    /// `forward`: true = next (Ctrl+Tab, Alt+t), false = previous
+    /// (Ctrl+Shift+Tab, Alt+Shift+t).
     pub fn tab_switcher_cycle(&mut self, forward: bool) {
         if !self.tab_switcher_open {
-            self.open_tab_switcher();
-            if !forward && self.tab_switcher_open {
-                let len = self.tab_mru.len();
-                if len > 0 {
-                    self.tab_switcher_selected = len - 1;
-                }
+            self.dismiss_editor_hover();
+            self.rebuild_tab_mru_with_current_first();
+            if self.tab_mru.len() <= 1 {
+                return; // Nothing to switch to
             }
-            return;
-        }
-        let len = self.tab_mru.len();
-        if len == 0 {
-            return;
-        }
-        if forward {
-            self.tab_switcher_selected = (self.tab_switcher_selected + 1) % len;
+            self.tab_switcher_origin = Some((self.active_group, self.active_tab().id));
+            self.tab_switcher_open = true;
+            self.tab_switcher_selected = if forward { 1 } else { self.tab_mru.len() - 1 };
+        } else if !self.tab_switcher_landed {
+            // Opened by `open_tab_switcher`, which highlighted a row without
+            // switching: the first cycling key lands on that row rather
+            // than stepping past it.
         } else {
-            self.tab_switcher_selected = if self.tab_switcher_selected == 0 {
-                len - 1
+            let len = self.tab_mru.len();
+            if len == 0 {
+                return;
+            }
+            if forward {
+                self.tab_switcher_selected = (self.tab_switcher_selected + 1) % len;
             } else {
-                self.tab_switcher_selected - 1
-            };
+                self.tab_switcher_selected = if self.tab_switcher_selected == 0 {
+                    len - 1
+                } else {
+                    self.tab_switcher_selected - 1
+                };
+            }
         }
+        self.tab_switcher_goto_selected();
+        self.tab_switcher_landed = true;
+        self.tab_switcher_deadline = Some(std::time::Instant::now() + Self::TAB_SWITCHER_TIMEOUT);
     }
 
-    /// Confirm the tab switcher selection and close the popup.
-    pub fn tab_switcher_confirm(&mut self) {
+    /// Switch `active_group`/the group's `active_tab` to the current
+    /// `tab_switcher_selected` entry, without touching `tab_mru` or
+    /// `tab_nav_history` — the tabs a cycle passes over must never be
+    /// recorded as used. A selected entry whose tab was closed by other
+    /// means mid-cycle is a silent no-op rather than a panic.
+    ///
+    /// `pub`, not private: `keys.rs`'s `"Return"`/catch-all arms and
+    /// `app::mouse_tabs`'s click-anywhere-ends-the-cycle arm call this
+    /// directly before ending the cycle — see their own docs for why.
+    pub fn tab_switcher_goto_selected(&mut self) {
+        let idx = self.tab_switcher_selected;
+        let Some(&(group_id, tab_id)) = self.tab_mru.get(idx) else {
+            return;
+        };
+        let Some(tab_idx) = self
+            .editor_groups
+            .get(&group_id)
+            .and_then(|g| g.tabs.iter().position(|t| t.id == tab_id))
+        else {
+            return;
+        };
+        if group_id != self.active_group || tab_idx != self.active_group().active_tab {
+            // Switching tabs moves the active buffer out from under any
+            // open Insert session — end it first, the same cleanup `Esc`
+            // performs, mirroring `goto_tab`'s own call. Without this,
+            // Ctrl+Tab mid-Insert switched buffers on every press while
+            // leaving the engine in `Mode::Insert`, now pointed at a
+            // buffer the session never started typing into.
+            self.escape_to_normal();
+        }
+        self.active_group = group_id;
+        self.active_group_mut().active_tab = tab_idx;
+        self.line_annotations.clear();
+        self.blame_annotations_active = false;
+        self.lsp_ensure_active_buffer();
+        self.ensure_active_tab_visible();
+    }
+
+    /// End the tab switcher cycle, committing the tab it landed on: touches
+    /// `tab_mru` and pushes navigation history exactly once, then closes
+    /// the popup. Called by `Enter`, any other key, a mouse click, and the
+    /// idle timeout (`tick_tab_switcher_timeout`) — every way the cycle can
+    /// end other than `Escape`, which calls `tab_switcher_cancel` instead.
+    /// A no-op if the switcher isn't open.
+    pub fn tab_switcher_end_cycle(&mut self) {
         if !self.tab_switcher_open {
             return;
         }
-        let idx = self.tab_switcher_selected;
-        if let Some(&(group_id, tab_id)) = self.tab_mru.get(idx) {
-            let tab_idx = self
+        self.tab_switcher_open = false;
+        self.tab_switcher_deadline = None;
+        self.tab_switcher_origin = None;
+        self.tab_mru_touch();
+        self.tab_nav_push();
+        self.explorer_reveal_active_file();
+    }
+
+    /// Cancel the tab switcher cycle (`Escape`), restoring the tab, group
+    /// and cursor position the cycle started from. The MRU order and
+    /// navigation history are left exactly as they were before the cycle
+    /// opened. A no-op if the switcher isn't open; if the origin tab was
+    /// itself closed mid-cycle, this just closes the popup and leaves the
+    /// editor on wherever the cycle last landed, rather than panicking.
+    pub fn tab_switcher_cancel(&mut self) {
+        if !self.tab_switcher_open {
+            return;
+        }
+        if let Some((group_id, tab_id)) = self.tab_switcher_origin.take() {
+            if let Some(tab_idx) = self
                 .editor_groups
                 .get(&group_id)
-                .and_then(|g| g.tabs.iter().position(|t| t.id == tab_id));
-            if let Some(tab_idx) = tab_idx {
+                .and_then(|g| g.tabs.iter().position(|t| t.id == tab_id))
+            {
                 self.active_group = group_id;
                 self.active_group_mut().active_tab = tab_idx;
-                self.tab_mru_touch();
-                self.tab_nav_push();
                 self.line_annotations.clear();
                 self.blame_annotations_active = false;
                 self.lsp_ensure_active_buffer();
@@ -2541,6 +2755,22 @@ impl Engine {
             }
         }
         self.tab_switcher_open = false;
+        self.tab_switcher_deadline = None;
+    }
+
+    /// Idle-tick companion to [`Self::tab_switcher_cycle`]: if about
+    /// [`Self::TAB_SWITCHER_TIMEOUT`] passes with no further cycling
+    /// keystroke, end the cycle the same way any other key would. Returns
+    /// `true` if a redraw is needed.
+    pub fn tick_tab_switcher_timeout(&mut self) -> bool {
+        let Some(deadline) = self.tab_switcher_deadline else {
+            return false;
+        };
+        if std::time::Instant::now() < deadline {
+            return false;
+        }
+        self.tab_switcher_end_cycle();
+        true
     }
 
     /// Set `active_group` to the group that owns the given window.
@@ -2568,6 +2798,7 @@ impl Engine {
                 self.active_group = gid;
                 if changed {
                     self.explorer_reveal_active_file();
+                    self.tab_mru_touch();
                 }
                 return;
             }
@@ -2847,6 +3078,7 @@ impl Engine {
             .split_at(self.active_group, direction, new_id, false);
         self.prev_active_group = Some(self.active_group);
         self.active_group = new_id;
+        self.tab_mru_touch();
         self.message = "Editor split".to_string();
     }
 
@@ -2869,7 +3101,20 @@ impl Engine {
         }
         self.editor_groups.remove(&closing);
         self.group_layout.remove(closing);
+
+        // Strip every tab that lived in the closed group from nav history
+        // and the MRU stack, the same way `remove_tab_raw` does per-tab for
+        // `close_tab`/`close_tab_at` — otherwise a stale entry keyed by a
+        // now-gone `(GroupId, TabId)` pair lingers until something else
+        // happens to evict it.
+        self.tab_nav_history.retain(|&(g, _)| g != closing);
+        if self.tab_nav_index >= self.tab_nav_history.len() {
+            self.tab_nav_index = self.tab_nav_history.len().saturating_sub(1);
+        }
+        self.tab_mru.retain(|&(g, _)| g != closing);
+
         self.active_group = self.group_layout.group_ids()[0];
+        self.tab_mru_touch();
         // Ensure the new active group's window state is consistent.
         self.repair_active_window();
     }
@@ -2878,40 +3123,36 @@ impl Engine {
     pub fn focus_other_group(&mut self) {
         if let Some(next) = self.group_layout.next_group(self.active_group) {
             self.active_group = next;
+            self.tab_mru_touch();
         }
     }
 
     /// Move the current tab from the active group to the next group.
     ///
-    /// Any `tab_mru`/`tab_nav_history` entry for this tab still names the
-    /// old group; since both stacks are keyed by `(GroupId, TabId)`,
-    /// such an entry simply stops matching anything (the tab isn't in that
-    /// group anymore) rather than being misread as pointing at whatever tab
-    /// now occupies its old slot. No explicit fixup is required.
+    /// Uses `remove_tab_for_move` for the source-side successor/index
+    /// logic and `rekey_tab_group` to carry the moved tab's `tab_mru` /
+    /// `tab_nav_history` entries to its new group, then marks it as the
+    /// most recently used tab since the move focuses it.
     pub fn move_tab_to_other_group(&mut self) {
         if self.group_layout.is_single_group() {
             return;
         }
+        let src = self.active_group;
         if self.active_group().tabs.len() <= 1 {
             self.message = "Cannot move last tab out of group".to_string();
             return;
         }
         let idx = self.active_group().active_tab;
-        let tab = self.active_group_mut().tabs.remove(idx);
-        // Adjust active tab if needed
-        let tabs_len = self.active_group().tabs.len();
-        if self.active_group().active_tab >= tabs_len && tabs_len > 0 {
-            self.active_group_mut().active_tab = tabs_len - 1;
-        }
-        let other = self
-            .group_layout
-            .next_group(self.active_group)
-            .unwrap_or(self.active_group);
+        let tab = self.remove_tab_for_move(src, idx);
+        let tab_id = tab.id;
+        let other = self.group_layout.next_group(src).unwrap_or(src);
         if let Some(other_group) = self.editor_groups.get_mut(&other) {
             other_group.tabs.push(tab);
             other_group.active_tab = other_group.tabs.len() - 1;
         }
+        self.rekey_tab_group(tab_id, src, other);
         self.active_group = other;
+        self.tab_mru_touch();
     }
 
     /// Adjust the group split ratio of the parent split containing the active group.
@@ -2943,8 +3184,10 @@ impl Engine {
 
     /// Move a tab from one group to another at a specific insertion index.
     ///
-    /// See `move_tab_to_other_group` re: `tab_mru` — stale cross-group
-    /// entries harmlessly stop matching rather than repointing.
+    /// Uses `remove_tab_for_move` for the source-side successor/index
+    /// logic and `rekey_tab_group` to carry the moved tab's `tab_mru` /
+    /// `tab_nav_history` entries to its new group, then marks it as the
+    /// most recently used tab since the move focuses it.
     pub fn move_tab_to_target_group_at(
         &mut self,
         src_group: GroupId,
@@ -2955,23 +3198,24 @@ impl Engine {
         if src_group == target_group {
             return;
         }
-        let tab = match self.editor_groups.get_mut(&src_group) {
-            Some(g) if tab_idx < g.tabs.len() => {
-                let t = g.tabs.remove(tab_idx);
-                if g.active_tab >= g.tabs.len() && !g.tabs.is_empty() {
-                    g.active_tab = g.tabs.len() - 1;
-                }
-                t
-            }
-            _ => return,
-        };
+        if !self
+            .editor_groups
+            .get(&src_group)
+            .is_some_and(|g| tab_idx < g.tabs.len())
+        {
+            return;
+        }
+        let tab = self.remove_tab_for_move(src_group, tab_idx);
+        let tab_id = tab.id;
         // Insert into target
         if let Some(tg) = self.editor_groups.get_mut(&target_group) {
             let idx = insert_at.min(tg.tabs.len());
             tg.tabs.insert(idx, tab);
             tg.active_tab = idx;
         }
+        self.rekey_tab_group(tab_id, src_group, target_group);
         self.active_group = target_group;
+        self.tab_mru_touch();
         // If source group is now empty, close it
         if self
             .editor_groups
@@ -2984,8 +3228,10 @@ impl Engine {
 
     /// Move a tab out of its group into a new split adjacent to `target_group`.
     ///
-    /// See `move_tab_to_other_group` re: `tab_mru` — stale cross-group
-    /// entries harmlessly stop matching rather than repointing.
+    /// Uses `remove_tab_for_move` for the source-side successor/index
+    /// logic and `rekey_tab_group` to carry the moved tab's `tab_mru` /
+    /// `tab_nav_history` entries to its new group, then marks it as the
+    /// most recently used tab since the move focuses it.
     pub fn move_tab_to_new_split(
         &mut self,
         src_group: GroupId,
@@ -2994,24 +3240,25 @@ impl Engine {
         direction: SplitDirection,
         new_first: bool,
     ) {
+        if !self
+            .editor_groups
+            .get(&src_group)
+            .is_some_and(|g| tab_idx < g.tabs.len())
+        {
+            return;
+        }
         // Remove tab from source
-        let tab = match self.editor_groups.get_mut(&src_group) {
-            Some(g) if tab_idx < g.tabs.len() => {
-                let t = g.tabs.remove(tab_idx);
-                if g.active_tab >= g.tabs.len() && !g.tabs.is_empty() {
-                    g.active_tab = g.tabs.len() - 1;
-                }
-                t
-            }
-            _ => return,
-        };
+        let tab = self.remove_tab_for_move(src_group, tab_idx);
+        let tab_id = tab.id;
         // Create new group with the removed tab
         let new_id = self.new_group_id();
         self.editor_groups.insert(new_id, EditorGroup::new(tab));
         self.group_layout
             .split_at(target_group, direction, new_id, new_first);
+        self.rekey_tab_group(tab_id, src_group, new_id);
         self.prev_active_group = Some(self.active_group);
         self.active_group = new_id;
+        self.tab_mru_touch();
         // If source group is now empty, close it
         if self
             .editor_groups
@@ -3099,8 +3346,19 @@ impl Engine {
         }
         self.editor_groups.remove(&group_id);
         self.group_layout.remove(group_id);
+        // Drop any entries still pointing at the removed group. Any tab
+        // that survived the close (e.g. one a caller already moved
+        // elsewhere before closing the now-empty source) is already
+        // rekeyed to its new group, so this only discards entries for
+        // tabs that have no surviving reference anywhere else.
+        self.tab_mru.retain(|&(g, _)| g != group_id);
+        self.tab_nav_history.retain(|&(g, _)| g != group_id);
+        if self.tab_nav_index >= self.tab_nav_history.len() {
+            self.tab_nav_index = self.tab_nav_history.len().saturating_sub(1);
+        }
         if self.active_group == group_id {
             self.active_group = self.group_layout.group_ids()[0];
+            self.tab_mru_touch();
         }
     }
 
@@ -4218,6 +4476,7 @@ impl Engine {
                         let cur = self.active_group;
                         self.active_group = prev;
                         self.prev_active_group = Some(cur);
+                        self.tab_mru_touch();
                     }
                 }
             }

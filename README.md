@@ -388,8 +388,9 @@ The tab context menu offers both: "Split Right/Down" creates a Vim window split 
 **Tabs**
 - `:tabnew` — new tab; `:tabclose` — close tab
 - `gt` / `gT` or `g` + `t` / `T` — next/previous tab; `g<Tab>` — toggle last-accessed tab
-- `Ctrl+Tab` / `Ctrl+Shift+Tab` — MRU tab switcher popup (cycles most-recently-used tabs; Enter confirms, Escape cancels); release modifier to auto-confirm (GTK)
-- `Alt+t` — MRU tab switcher (works in both TUI and GTK; hold Alt and press `t` to cycle; release Alt or wait 500ms to confirm in TUI)
+- `Ctrl+Tab` / `Ctrl+Shift+Tab` — MRU tab switcher: switches to the next/previous most-recently-used tab immediately on each press (popup shows the list over the now-active tab); the cycle ends, committing the landed tab, on a ~1s idle timeout, `Enter`, any other key (which still acts on the landed tab), or a mouse click; `Escape` cancels and returns to the tab the cycle started from
+- `Alt+t` / `Alt+Shift+t` — continue an already-open MRU switcher cycle, for terminals that can't send `Ctrl+Tab`; forward/backward respectively. Cannot open the switcher cold: Alt+T is also the "Terminal" menu's mnemonic, so while the switcher is closed it opens that menu instead
+- `:TabSwitcherNext` / `:TabSwitcherPrev` — the same cycle from the command palette ("Go: Next/Previous Recently Used Tab")
 
 **Editor Groups / Tab Groups (VSCode-style split panes, recursive)**
 - `Ctrl+\` — split editor right (any group can be split again for nested layouts)
@@ -566,9 +567,10 @@ For full details on adapters, launch.json, conditional breakpoints, and the debu
 - `a` — create file; `A` — create folder; `D` — delete
 - **Root folder entry** — project root shown at top of tree (like VSCode); select it to create files at the top level
 - **Auto-refresh** — filesystem changes are detected automatically (no manual refresh needed)
-- **Rename:** `F2` (GTK inline) / `r` (TUI prompt) — rename file or folder in-place
+- **Rename:** `F2` (also `r` via `explorer_keys.rename`) — rename file or folder in-place; no-op on the workspace root row
 - **Move:** Drag-and-drop (GTK) / `M` key prompt (TUI) — move to another folder; full path pre-filled with cursor key editing (Left/Right/Home/End/Delete)
 - **Right-click context menu:** New File, New Folder, Rename, Delete, Copy Path, Copy Relative Path, Open to Side, Open to Side (vsplit), Select for Compare / Compare with Selected (opens diff view), Reveal in File Manager; tab bar: Close, Close Others, Close to Right, Close Saved, Split Right/Down; editor area: Go to Definition, Go to References, Rename Symbol, Open Changes, Cut, Copy, Paste, Open to Side (vsplit), Command Palette
+- **Keyboard equivalents of the context menu** — work while the explorer tree has keyboard focus (not while its right-click menu is open): `F2` Rename, `Delete` Delete (both no-ops on the workspace root row), `Ctrl+Enter` Open to the Side, `Ctrl+Alt+R` Open Containing Folder, `Shift+Alt+F` Find in Folder, `Ctrl+Alt+C` Copy Path, `Ctrl+Shift+Alt+C` Copy Relative Path
 - **Preview mode:**
   - Single-click → preview tab (italic/dimmed, replaced by next single-click)
   - Double-click → permanent tab
@@ -919,8 +921,12 @@ Runtime changes are written through to `~/.config/vimcode/settings.json` immedia
 | `spelllang=XX` | | `en_US` | Spell check language (currently only `en_US` is bundled) |
 | `syntax_max_lines=N` | `syntaxmaxlines` | 20000 | Skip tree-sitter highlighting for buffers over N lines (plain text for huge generated files) |
 | `undolevels=N` | `ul` | 1000 | Maximum undo-tree states kept per buffer, across every branch |
+| `undoreload=N` | `ur` | 10000 | Save a disk reload (autoread, `:e!`, Source Control discard) as one undoable step only when the buffer has at most N lines; 0 disables it, negative always saves |
 | `undofile` / `noundofile` | `udf` | off | Persist each buffer's undo tree to disk so it survives closing and reopening the file |
 | `undodir=PATH` | `udir` | `~/.config/vimcode/undo/` | Directory undofiles are written to when `undofile` is on |
+| `localhistory` / `nolocalhistory` | — | on | Keep timestamped copies of a file after each save and before it is reloaded from disk (see **Local History** below) |
+| `localhistorymaxentries=N` | `lhme` | 50 | Local-history copies kept per file; the oldest is dropped first |
+| `localhistorymaxfilesize=N` | `lhmfs` | 256 | Files larger than N KB are not copied to local history |
 | `explorersortcaseinsensitive` / `noexplorersortcaseinsensitive` | `esci` | on | Case-insensitive sorting in the file explorer |
 | `mode=vim` / `mode=vscode` | | vim | Editor mode (see **VSCode Mode** below) |
 
@@ -992,6 +998,18 @@ VSCode mode supports the same `:map` remapping system as Vim mode — see the **
 ### Session Persistence
 
 All state lives in `~/.config/vimcode/`. Open files, cursor positions, command/search history, window geometry, and explorer state are restored on startup. Per-project sessions are stored separately when using workspaces. See the **[Settings Reference](https://github.com/JDonaghy/vimcode/wiki/Settings-Reference)** wiki page for details.
+
+### Local History
+
+vimcode keeps timestamped copies of a file's contents, so an earlier saved version stays reachable after its buffer is closed or vimcode restarts — even if it never reached git:
+
+- a copy is taken after every successful save, and of the outgoing buffer text just before it is replaced from disk (autoread, `:e!`, project-wide replace, Source Control discard/revert);
+- a copy identical to the file's newest one is skipped; files over `localhistorymaxfilesize` KB, and buffers without a file path, are never copied;
+- a failure to write a copy never blocks or fails the save or reload.
+
+`:LocalHistory` (also **File: Local History…** in the command palette) lists the current file's versions newest first, with when and why each was taken (`saved`, `before reload`); the preview shows a diff from the current buffer text to the selected version. `Enter` replaces the buffer text with that version as one undoable, **unsaved** change — `u` takes it back, and nothing is written to disk until you save. `:LocalHistory {path}` does the same for a file that is not open, including one that no longer exists on disk.
+
+Copies live in `~/.config/vimcode/local_history/` (`%APPDATA%\vimcode\local_history\` on Windows), one directory per file. Since they may contain secrets, they are readable by your user only where the OS supports it. Each file keeps at most `localhistorymaxentries` copies, and copies older than 30 days are removed in the background at startup. Turn the feature off with `:set nolocalhistory`.
 
 ---
 
@@ -1131,8 +1149,8 @@ Full editor in the terminal via ratatui + crossterm — feature-parity with the 
 | `q/` / `q?` | Open search history window (Enter searches, `q` closes) |
 | `gt` / `gT` | Next / previous tab |
 | `g<Tab>` | Jump to last-accessed tab (toggle) |
-| `Ctrl+Tab` / `Ctrl+Shift+Tab` | MRU tab switcher (forward / backward) |
-| `Alt+t` | MRU tab switcher (TUI + GTK compatible) |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | MRU tab switcher — switches immediately on each press (forward / backward), wraps |
+| `Alt+t` / `Alt+Shift+t` | Continue an already-open MRU switcher cycle (forward / backward); cannot open it cold — Alt+T opens the Terminal menu while the switcher is closed |
 | `Ctrl+Alt+Left` / `Ctrl+Alt+Right` | Navigate back / forward through tab history |
 | `gd` | Go to definition (LSP) |
 | `gr` | Find references (LSP) — multiple results open quickfix |
@@ -1224,9 +1242,11 @@ All ex commands support Vim-style abbreviations (e.g., `:j` for `:join`, `:y` fo
 | `:q` / `:q!` / `:qa` / `:qa!` | Quit / force / all / force-all |
 | `:e <file>` | Open file |
 | `:e!` | Reload current file from disk (discard changes) |
+| `:LocalHistory [path]` | Browse stored versions of the current file (or `path`, even if deleted) and restore one as an undoable, unsaved change (see **Local History**) |
 | `:split` / `:vsplit` | Horizontal / vertical split |
 | `:tabnew` / `:tabclose` | New tab / close tab |
-| `:tabs` / `:TabSwitcher` | Open MRU tab switcher popup |
+| `:tabs` / `:TabSwitcher` | Open MRU tab switcher popup, highlighting the second-most-recent tab; the first `Tab`/`Shift-Tab`/`Ctrl+Tab` switches to the highlighted row and later presses cycle-and-switch from there, `Enter` switches to the highlighted row and commits it, `Escape` cancels back to the tab it was opened from |
+| `:TabSwitcherNext` / `:TabSwitcherPrev` | Cycle the MRU tab switcher forward / backward (same as `Ctrl+Tab` / `Ctrl+Shift+Tab`) |
 | `:bn` / `:bp` / `:b#` | Buffer next / prev / alternate |
 | `:ls` / `:bd` | List buffers / delete buffer |
 | `:s/pat/rep/[gi]` | Substitute on line |

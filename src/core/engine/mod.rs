@@ -589,6 +589,12 @@ pub static PALETTE_COMMANDS: &[PaletteCommand] = &[
         action: "saveas",
     },
     PaletteCommand {
+        label: "File: Local History…",
+        shortcut: "",
+        vscode_shortcut: "",
+        action: "LocalHistory",
+    },
+    PaletteCommand {
         label: "File: Close Tab",
         shortcut: "",
         vscode_shortcut: "Ctrl+W",
@@ -674,6 +680,18 @@ pub static PALETTE_COMMANDS: &[PaletteCommand] = &[
         shortcut: "Ctrl+G",
         vscode_shortcut: "Ctrl+Shift+F",
         action: "grep",
+    },
+    PaletteCommand {
+        label: "Go: Previous Recently Used Tab",
+        shortcut: "Ctrl+Shift+Tab",
+        vscode_shortcut: "",
+        action: "TabSwitcherPrev",
+    },
+    PaletteCommand {
+        label: "Go: Next Recently Used Tab",
+        shortcut: "Ctrl+Tab",
+        vscode_shortcut: "",
+        action: "TabSwitcherNext",
     },
     PaletteCommand {
         label: "Search: Word Under Cursor",
@@ -1205,6 +1223,9 @@ pub enum PickerSource {
     /// (ACP has no `session/list` method — this is vimcode's own record of
     /// sessions it has itself created).
     AcpSessions,
+    /// `:LocalHistory`: stored versions of one file, newest first, from
+    /// `crate::core::local_history`.
+    LocalHistory,
     Custom(String),
 }
 
@@ -1273,6 +1294,8 @@ pub enum PickerAction {
     /// Resume a past ACP session by id via `session/load` (`:AiSessions`
     /// picker).
     ResumeAcpSession(String),
+    /// Restore a local-history version: (file it belongs to, entry file).
+    RestoreLocalHistory(PathBuf, PathBuf),
     Custom(String),
 }
 
@@ -1929,6 +1952,19 @@ pub enum PendingPlatformAction {
     /// need to stat a path whose existence is about to change once this
     /// queue drains.
     MoveToTrash { path: PathBuf, is_dir: bool },
+    /// Replace a file conflict from the "Confirm Replace" dialog: trash
+    /// `old_dest` (the existing file in the way, via the same
+    /// `PlatformServices::move_to_trash` the plain `MoveToTrash` action
+    /// uses), then move `src` to `dest` — exactly like a fresh
+    /// `Engine::move_file(src, dest)` call, now that nothing occupies the
+    /// resolved destination. If the trash step fails, the move must not
+    /// happen, so both steps are carried out together here rather than as
+    /// two independently-queued actions.
+    ReplaceViaTrash {
+        old_dest: PathBuf,
+        src: PathBuf,
+        dest: PathBuf,
+    },
 }
 
 /// Which `quadraui::PlatformServices` dialog method a [`PluginDialogRequest`]
@@ -1999,13 +2035,21 @@ pub struct ContextMenuState {
 }
 
 /// One visible row in the flat explorer file-tree list.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExplorerRow {
     pub depth: usize,
     pub name: String,
     pub path: PathBuf,
     pub is_dir: bool,
     pub is_expanded: bool,
+    /// A stand-in row for a pending New File/New Folder name, not a real
+    /// filesystem entry. `path` is a placeholder (the target parent
+    /// directory joined with a sentinel name) that must never be opened,
+    /// previewed, saved, deleted, renamed, dragged or watched — every call
+    /// site that acts on a row's `path` checks this flag first. A real file
+    /// that happens to share the sentinel name is an ordinary row with this
+    /// flag `false`.
+    pub is_placeholder: bool,
 }
 
 /// One panel in a VSCode-style editor-group split.
@@ -2457,6 +2501,7 @@ gI                  Insert at column 1
 gf gF               Open file / file:line under cursor
 gx                  Open URL in default application
 gt gT               Next / previous tab
+g<Tab>              Toggle last-accessed tab
 gv                  Reselect last visual selection
 gn gN               Select next / prev search match
 g* g#               Search word (partial match)
@@ -2585,7 +2630,12 @@ F5/F6/F9/F10/F11   Debug: start/pause/BP/step-over/step-into
                                                           :debug/:pause/:brkpt/:stepover/:stepin
 Shift+F5/F11        Debug: stop / step-out                :stop/:stepout
 Alt+M               Toggle Vim ↔ VSCode mode
-Ctrl+Tab            MRU tab switcher
+Ctrl+Tab  Ctrl+Shift+Tab
+                    MRU tab switcher — switches immediately, keeps
+                    cycling on every further press, ends on Enter/any
+                    other key/click/~1s idle                :TabSwitcherNext/:TabSwitcherPrev
+Alt+t  Alt+Shift+t  Continue an already-open MRU tab switcher cycle
+                    (Alt+T opens the Terminal menu while closed)
 
 ── Source Control Panel ────────────────────────────
 s                   Stage / unstage file (on header: bulk)
@@ -2705,7 +2755,12 @@ Ctrl+\\              Split editor right
 Ctrl+1..9           Focus editor group by position
 Alt+E               Focus file explorer
 Alt+F               Focus search panel
-Ctrl+Tab            MRU tab switcher
+Ctrl+Tab  Ctrl+Shift+Tab
+                    MRU tab switcher — switches immediately, keeps
+                    cycling on every further press, ends on Enter/any
+                    other key/click/~1s idle                :TabSwitcherNext/:TabSwitcherPrev
+Alt+t  Alt+Shift+t  Continue an already-open MRU tab switcher cycle
+                    (Alt+T opens the Terminal menu while closed)
 Ctrl+Q              Quit
 
 ── Debug Keys ──────────────────────────────────────────
@@ -3584,6 +3639,20 @@ pub struct Engine {
     /// index) so reordering or moving tabs between groups can never silently
     /// repoint an entry at the wrong tab.
     pub tab_mru: Vec<(GroupId, TabId)>,
+    /// The (group, tab) a cycle started from, so `Escape`
+    /// (`Engine::tab_switcher_cancel`) can snap back to it. `Some` only
+    /// while `tab_switcher_open` is `true`.
+    pub tab_switcher_origin: Option<(GroupId, TabId)>,
+    /// Whether the editor currently shows the `tab_switcher_selected` row.
+    /// `false` right after `open_tab_switcher` (which highlights a row
+    /// without switching), so the next cycling key lands on that row
+    /// instead of stepping past it; `true` once a cycle has landed.
+    pub tab_switcher_landed: bool,
+    /// The instant after which an idle tick ends the cycle with no further
+    /// cycling key — `TAB_SWITCHER_TIMEOUT` after the most recent cycling
+    /// keystroke. Consulted by `tick_tab_switcher_timeout`. `None` whenever
+    /// `tab_switcher_open` is `false`.
+    pub tab_switcher_deadline: Option<std::time::Instant>,
 
     /// Back/forward tab navigation history.
     /// Each entry is (GroupId, TabId) at the time of the switch.
@@ -3823,9 +3892,10 @@ pub struct Engine {
     /// `settings.vim_engine = "shadow"` state (see
     /// `crate::core::vim_bridge`), created on the first shadowed key.
     pub vim_shadow: Option<Box<crate::core::vim_bridge::VimShadow>>,
-    /// VS Code-mode shadow state (see `crate::core::vscode_bridge`),
-    /// installed only by a test (`Engine::vscode_shadow_install`) — unlike
-    /// `vim_shadow` above, there is no `:set` option that creates this one.
+    /// `settings.vscode_engine = "shadow"` state (see
+    /// `crate::core::vscode_bridge`), created on the first shadowed key —
+    /// or installed directly by a test (`Engine::vscode_shadow_install`),
+    /// regardless of `settings.vscode_engine`.
     pub vscode_shadow: Option<Box<crate::core::vscode_bridge::VscodeShadow>>,
     /// Read a decoded RGBA image off the system clipboard, for
     /// `Engine::acp_attach_clipboard_image`. Set by the GTK backend at
@@ -3934,8 +4004,15 @@ pub struct Engine {
     pub explorer_expanded: std::collections::HashSet<PathBuf>,
     /// When a new-file/folder inline edit is active, stores the parent
     /// directory and whether it's a folder.  Cleared on EditConfirmed /
-    /// EditCancelled.
+    /// EditCancelled. Mutually exclusive with `explorer_rename_target` —
+    /// at most one inline edit session is ever open.
     pub explorer_new_entry_pending: Option<(PathBuf, bool)>,
+    /// When an inline rename is active, the real path of the row being
+    /// renamed — the edit's identity, independent of whichever row index
+    /// that path happens to occupy once rows are rebuilt (e.g. another
+    /// entry created or deleted above it mid-edit). Cleared on
+    /// EditConfirmed / EditCancelled.
+    pub explorer_rename_target: Option<PathBuf>,
     /// Cached explorer rect from last render frame.
     pub explorer_tree_rect: std::cell::Cell<quadraui::Rect>,
     /// Cached viewport row count from last render frame.
@@ -4620,6 +4697,12 @@ pub struct Engine {
     /// Pending discard operation awaiting dialog confirmation.
     /// `Some(path)` for a single file, `Some("")` for discard-all.
     pub pending_sc_discard: Option<String>,
+    /// Discard target awaiting the "can't be saved to local history"
+    /// confirmation (the `confirm_sc_discard_uncapturable` dialog).
+    /// `Some(path)` for a single file, `Some("")` for discard-all; carries
+    /// across to the matching `sc_discard_file`/`sc_discard_all_unstaged`
+    /// call so it proceeds without re-blocking on the same failure.
+    pub pending_sc_discard_force: Option<String>,
 
     // --- Board panel state ---
     //
@@ -5127,6 +5210,12 @@ pub struct Engine {
     pub pending_move: Option<(PathBuf, PathBuf)>,
     /// Pending delete awaiting user confirmation.
     pub pending_delete: Option<PathBuf>,
+    /// Pending move awaiting the user's answer to the "Confirm Replace"
+    /// dialog: (source_path, dest_as_passed_to_move_file). Set by
+    /// `Engine::confirm_replace_file` when `move_conflict` finds an existing
+    /// file in the way; re-resolved and moved on "Replace", dropped on
+    /// "Cancel".
+    pub pending_replace: Option<(PathBuf, PathBuf)>,
     /// Set to true when a file move completes; backends should refresh the explorer tree
     /// and clear this flag.
     pub explorer_needs_refresh: bool,
@@ -5164,6 +5253,10 @@ pub struct Engine {
     file_watcher_rx: Option<std::sync::mpsc::Receiver<notify::Result<notify::Event>>>,
     /// Paths that have been reported as modified but not yet handled (avoids duplicate dialogs).
     pub file_watcher_pending: HashSet<PathBuf>,
+    /// Live-refresh state for the explorer tree: which folders are watched
+    /// for external changes, which fall back to polling, and the pending
+    /// rebuild. See [`explorer_ops::ExplorerWatchState`].
+    pub explorer_watch: explorer_ops::ExplorerWatchState,
 
     // ─── Phase B.2: accelerator registry ─────────────────────────────────
     /// Registered accelerators. Backends call [`Engine::match_accelerator`]
@@ -5226,6 +5319,9 @@ impl Engine {
                 .ok()
                 .and_then(|m| m.modified().ok())
         };
+        if let Some(dir) = crate::core::local_history::default_dir() {
+            crate::core::local_history::spawn_cleanup(dir);
+        }
         Self::new_from_state(settings, session, history, git_branch, settings_mtime)
     }
 
@@ -5514,6 +5610,9 @@ impl Engine {
             cwd,
             tab_switcher_open: false,
             tab_switcher_selected: 0,
+            tab_switcher_origin: None,
+            tab_switcher_landed: false,
+            tab_switcher_deadline: None,
             tab_mru: vec![(GroupId(0), TabId(1))],
             tab_nav_history: vec![(GroupId(0), TabId(1))],
             tab_nav_index: 0,
@@ -5631,6 +5730,7 @@ impl Engine {
                 set
             },
             explorer_new_entry_pending: None,
+            explorer_rename_target: None,
             explorer_tree_rect: std::cell::Cell::new(quadraui::Rect::new(0.0, 0.0, 0.0, 0.0)),
             explorer_viewport_rows: std::cell::Cell::new(0),
             explorer_toolbar_hits: std::cell::RefCell::new(Vec::new()),
@@ -5782,6 +5882,7 @@ impl Engine {
             pending_ext_remove: None,
             pending_git_remote_op: None,
             pending_sc_discard: None,
+            pending_sc_discard_force: None,
             board_has_focus: false,
             board_model: None,
             board_error: None,
@@ -5899,6 +6000,7 @@ impl Engine {
             diff_selected_file: None,
             pending_move: None,
             pending_delete: None,
+            pending_replace: None,
             explorer_needs_refresh: false,
             pending_platform_actions: Vec::new(),
             backend_caps: quadraui::BackendCaps::empty(),
@@ -5918,6 +6020,7 @@ impl Engine {
             file_watcher: None,
             file_watcher_rx: None,
             file_watcher_pending: HashSet::new(),
+            explorer_watch: explorer_ops::ExplorerWatchState::default(),
             accelerators: Vec::new(),
             idle_last_file_check: std::time::Instant::now(),
             session_autosave_last_check: std::time::Instant::now(),
@@ -6197,11 +6300,6 @@ impl Engine {
     /// - `post_draw_apply_widths` — paint-time, not idle-time; both backends
     ///   call it once per tick anyway (see that method's own doc for exactly
     ///   where)
-    /// - `tab_switcher_confirm`'s hold-to-cycle auto-confirm timer — both
-    ///   backends *call* it from `tick`, but neither backend ever arms the
-    ///   deadline it checks. Not a tick asymmetry to converge: it is equally
-    ///   dead on both backends today, and wiring the real hold-to-cycle
-    ///   gesture is separate feature work.
     pub fn poll_idle(&mut self) -> bool {
         let mut redraw = false;
         // Catch-all for edits that bypass `handle_key` / `execute_command`
@@ -6243,8 +6341,9 @@ impl Engine {
         self.ai_mention_tick();
         redraw |= self.tick_syntax_debounce();
         redraw |= self.tick_keymap_timeout();
+        redraw |= self.tick_tab_switcher_timeout();
         self.tick_swap_files();
-        self.tick_file_watcher();
+        redraw |= self.tick_file_watcher();
         redraw |= self.tick_git_branch();
         if self.prune_toasts() {
             redraw = true;

@@ -2068,6 +2068,7 @@ mod tests {
                 path: PathBuf::from("src"),
                 is_dir: true,
                 is_expanded: true,
+                is_placeholder: false,
             },
             ExplorerRow {
                 depth: 1,
@@ -2075,6 +2076,7 @@ mod tests {
                 path: PathBuf::from("src/main.rs"),
                 is_dir: false,
                 is_expanded: false,
+                is_placeholder: false,
             },
         ];
 

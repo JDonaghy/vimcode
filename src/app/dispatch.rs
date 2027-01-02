@@ -32,156 +32,178 @@ impl App {
             matches!(event, UiEvent::KeyPressed { .. }) && self.engine.borrow().is_vscode_mode();
         let event = normalize_mac_cmd_as_ctrl(event, backend, vscode_mode);
 
-        // Shared menu-bar reveal/hide routing: Alt+<letter> opens the menu bar (on
-        // backends where it's toggled), and the stale-hamburger-corner-click guard
-        // manages spurious state. A no-op on backends that don't toggle the menu bar;
-        // see `render::route_menu_bar_reveal`'s own doc. Must run before the
-        // `AppMenu` intercept just below, since the reveal has to take effect in
-        // the *same* dispatch that intercept reads `menu_bar_visible` from.
-        let menu_bar_reveal_reaction = {
-            let mut engine = self.engine.borrow_mut();
-            // Nothing in `handle_dispatch` returns before this point, so
-            // consuming the one-shot guard here is equivalent to TUI's "at
-            // the very top of `handle`, before any early exit" placement —
-            // see `consume_hamburger_stale_click_guard`'s own doc.
-            let stale_hamburger_corner_click =
-                render::consume_hamburger_stale_click_guard(&mut engine, &event);
-            render::route_menu_bar_reveal(
-                &mut engine,
-                &event,
-                stale_hamburger_corner_click,
-                backend,
-                ctx,
-            )
-        };
-        if let Some(reaction) = menu_bar_reveal_reaction {
-            return reaction;
-        }
+        // Ctrl+Alt+R (reveal), Shift+Alt+F (find in folder), and Alt+T while
+        // the MRU tab switcher is already open are the rows whose letter
+        // collides with a top-level menu bar mnemonic (Run, File, Terminal)
+        // — see `render::explorer_focus_claims_alt_chord`'s and
+        // `render::tab_switcher_claims_alt_chord`'s own docs. Computed once,
+        // up front, so it can gate both the menu-bar-reveal shim and the
+        // `AppMenu` intercept just below: without this, either rung claims
+        // the chord before the later rung that should own it — the
+        // explorer's own focus-owner rung, or `route_alt_key`'s own
+        // `AltBase::Char('t')` arm, both in `App::handle_key_press` — ever
+        // sees it.
+        let alt_chord_claimed_elsewhere =
+            render::explorer_focus_claims_alt_chord(&self.engine.borrow(), &event)
+                || render::tab_switcher_claims_alt_chord(&self.engine.borrow(), &event);
 
-        // ── Menu system intercept ────────────────────────────────────────────
-        // GTK's menu bar is always visible (see `ShellApp::setup`) and its
-        // dropdown overlay must intercept keys/clicks before the sidebar or
-        // editor sees them — same precedence TUI uses (mod.rs "AppMenu
-        // intercept" block) via the identical shared `app_menu.handle()`.
-        //
-        // Also gated on the dropdown genuinely
-        // being closed OR the change-review surface being closed. The menu
-        // bar/CSD row occupies the window's full top band (`bar_rect.x`
-        // starts right after the app icon, `bar_rect.width` spans the rest
-        // of the window) — exactly where the change-review surface's first
-        // diff rows paint, since that surface is genuinely full-viewport.
-        // Without this, `app_menu.handle` treated a click on those rows
-        // as landing on "File" (or whichever label happens to share that
-        // band) and returned `StateChanged`/`Activated`, swallowing the
-        // click into a menu open/highlight instead of ever reaching
-        // `handle_mouse_click_msg`. An *already-open* dropdown still wins
-        // regardless (`app_menu.borrow().is_open()`), matching every
-        // other "topmost modal wins" precedent in this function — only the
-        // idle bar itself yields.
-        let (menu_bar_visible, menu_bar_toggleable, app_menu, app_menu_state) = {
-            let eng = self.engine.borrow();
-            (
-                eng.menu_bar_visible,
-                eng.menu_bar_toggleable,
-                eng.app_menu.clone(),
-                eng.app_menu_state.clone(),
-            )
-        };
-        let menu_open = app_menu.borrow().is_open();
-        let change_review_open = self.engine.borrow().change_review.is_some();
-        // A *closed* dropdown must not be opened by an Alt+<mnemonic>
-        // `KeyPressed` while the engine is mid-text-entry (Insert/Replace) or
-        // mid-command-line (Command/Search) — see
-        // `render::alt_mnemonic_open_allowed`'s own doc for why (a bugbash
-        // repro traced a real macOS pty's Escape-then-letter collapsing into
-        // exactly this chord, and letting it open a menu here swallows the
-        // keystroke that was supposed to be the Escape, leaving every
-        // following key falling through as literal Insert-mode text).
-        // `menu_open` (a dropdown that's *already* open) is untouched — this
-        // only gates a fresh open.
-        let alt_mnemonic_open_blocked = !menu_open
-            && matches!(
-                event,
-                UiEvent::KeyPressed { modifiers, .. } if modifiers.alt
-            )
-            && !render::alt_mnemonic_open_allowed(self.engine.borrow().mode, menu_bar_toggleable);
-        if !alt_mnemonic_open_blocked && (menu_open || (menu_bar_visible && !change_review_open)) {
-            // `menu_items_rect`, not `menu_row_rect`: the app icon
-            // occupies a leading slot, so the items the last frame *painted*
-            // start one slot right of the band's left edge. Hit-testing
-            // against the full band would resolve a click on `File` to
-            // whatever label now sits a slot to its left. `render_content`
-            // writes this from the same `split_menu_row_for_app_icon` call
-            // that positions the paint.
-            //
-            // On the toggleable-menu-bar profile, `route_menu_bar_
-            // reveal`'s Alt+<letter> shim (just above) can reveal the bar in
-            // this very dispatch, before any paint has refreshed
-            // `menu_items_rect` — `render::menu_bar_intercept_rect` falls
-            // back to a synthetic full-width row for exactly that frame; see
-            // its own doc. Always `cached` unchanged on GTK/macOS/Win
-            // (`menu_bar_toggleable` is never `true` there).
-            let bar_rect = render::menu_bar_intercept_rect(
-                menu_bar_toggleable,
-                self.menu_items_rect.get(),
-                backend.viewport().width,
-            );
-            // With no dropdown open, a pointer past the last label is
-            // `Ignored` so the Command Center and window controls receive
-            // it; a hover leaving the labels is still cleared, and a view
-            // that moved asks for the repaint that shows it.
-            let view_before = app_menu.borrow().view.clone();
-            let menu_event = app_menu.borrow_mut().handle_ui_event(
-                &mut app_menu_state.borrow_mut(),
-                &event,
-                backend,
-                bar_rect,
-            );
-            if matches!(menu_event, quadraui::Handled::Ignored)
-                && app_menu.borrow().view != view_before
-            {
-                self.draw_needed.set(true);
+        if !alt_chord_claimed_elsewhere {
+            // Shared menu-bar reveal/hide routing: Alt+<letter> opens the menu bar (on
+            // backends where it's toggled), and the stale-hamburger-corner-click guard
+            // manages spurious state. A no-op on backends that don't toggle the menu bar;
+            // see `render::route_menu_bar_reveal`'s own doc. Must run before the
+            // `AppMenu` intercept just below, since the reveal has to take effect in
+            // the *same* dispatch that intercept reads `menu_bar_visible` from.
+            let menu_bar_reveal_reaction = {
+                let mut engine = self.engine.borrow_mut();
+                // Nothing in `handle_dispatch` returns before this point, so
+                // consuming the one-shot guard here is equivalent to TUI's "at
+                // the very top of `handle`, before any early exit" placement —
+                // see `consume_hamburger_stale_click_guard`'s own doc.
+                let stale_hamburger_corner_click =
+                    render::consume_hamburger_stale_click_guard(&mut engine, &event);
+                render::route_menu_bar_reveal(
+                    &mut engine,
+                    &event,
+                    stale_hamburger_corner_click,
+                    backend,
+                    ctx,
+                )
+            };
+            if let Some(reaction) = menu_bar_reveal_reaction {
+                return reaction;
             }
-            match menu_event {
-                quadraui::Handled::Event(quadraui::AppMenuEvent::Activated(id)) => {
-                    self.handle_menu_action(id.as_str().to_string());
-                    self.draw_needed.set(true);
-                    return quadraui::Reaction::Redraw;
-                }
-                quadraui::Handled::Event(_) | quadraui::Handled::Consumed => {
-                    self.draw_needed.set(true);
-                    return quadraui::Reaction::Redraw;
-                }
-                // A dropdown that was genuinely open (`menu_open`, not just the bar revealed)
-                // and a `KeyPressed` it doesn't recognise (anything but Escape/arrows/Enter/
-                // a matching Alt+<letter>, all handled above) falls all the way through to
-                // `Ignored` — type-ahead is off, so `quadraui::AppMenu::handle` reports the
-                // key unhandled and does not dismiss itself. Left alone, the dropdown stays `is_open()`
-                // and keeps painting every subsequent frame while this same event keeps
-                // flowing to the Vim/editor dispatch below and is applied there as normal —
-                // so a key sequence that happens to open a menu leaves every following
-                // keystroke editing the buffer correctly *underneath* a dropdown that
-                // visually never goes away. Closing here mirrors `AppMenu::handle`'s own
-                // `handle_escape` for the one case that handler can't reach: the key wasn't
-                // Escape, so `AppMenu::handle` never ran that arm itself.
+
+            // ── Menu system intercept ────────────────────────────────────────────
+            // GTK's menu bar is always visible (see `ShellApp::setup`) and its
+            // dropdown overlay must intercept keys/clicks before the sidebar or
+            // editor sees them — same precedence TUI uses (mod.rs "AppMenu
+            // intercept" block) via the identical shared `app_menu.handle()`.
+            //
+            // Also gated on the dropdown genuinely
+            // being closed OR the change-review surface being closed. The menu
+            // bar/CSD row occupies the window's full top band (`bar_rect.x`
+            // starts right after the app icon, `bar_rect.width` spans the rest
+            // of the window) — exactly where the change-review surface's first
+            // diff rows paint, since that surface is genuinely full-viewport.
+            // Without this, `app_menu.handle` treated a click on those rows
+            // as landing on "File" (or whichever label happens to share that
+            // band) and returned `StateChanged`/`Activated`, swallowing the
+            // click into a menu open/highlight instead of ever reaching
+            // `handle_mouse_click_msg`. An *already-open* dropdown still wins
+            // regardless (`app_menu.borrow().is_open()`), matching every
+            // other "topmost modal wins" precedent in this function — only the
+            // idle bar itself yields.
+            let (menu_bar_visible, menu_bar_toggleable, app_menu, app_menu_state) = {
+                let eng = self.engine.borrow();
+                (
+                    eng.menu_bar_visible,
+                    eng.menu_bar_toggleable,
+                    eng.app_menu.clone(),
+                    eng.app_menu_state.clone(),
+                )
+            };
+            let menu_open = app_menu.borrow().is_open();
+            let change_review_open = self.engine.borrow().change_review.is_some();
+            // A *closed* dropdown must not be opened by an Alt+<mnemonic>
+            // `KeyPressed` while the engine is mid-text-entry (Insert/Replace) or
+            // mid-command-line (Command/Search) — see
+            // `render::alt_mnemonic_open_allowed`'s own doc for why (a bugbash
+            // repro traced a real macOS pty's Escape-then-letter collapsing into
+            // exactly this chord, and letting it open a menu here swallows the
+            // keystroke that was supposed to be the Escape, leaving every
+            // following key falling through as literal Insert-mode text).
+            // `menu_open` (a dropdown that's *already* open) is untouched — this
+            // only gates a fresh open.
+            let alt_mnemonic_open_blocked = !menu_open
+                && matches!(
+                    event,
+                    UiEvent::KeyPressed { modifiers, .. } if modifiers.alt
+                )
+                && !render::alt_mnemonic_open_allowed(
+                    self.engine.borrow().mode,
+                    menu_bar_toggleable,
+                );
+            if !alt_mnemonic_open_blocked
+                && (menu_open || (menu_bar_visible && !change_review_open))
+            {
+                // `menu_items_rect`, not `menu_row_rect`: the app icon
+                // occupies a leading slot, so the items the last frame *painted*
+                // start one slot right of the band's left edge. Hit-testing
+                // against the full band would resolve a click on `File` to
+                // whatever label now sits a slot to its left. `render_content`
+                // writes this from the same `split_menu_row_for_app_icon` call
+                // that positions the paint.
                 //
-                // This lives in *shared* `handle_dispatch`, not TUI-side wiring, so the same
-                // dismiss-on-unrecognised-key behaviour lands on GTK and macOS too, where
-                // `menu_bar_visible` is always `true` and `menu_open` is reachable by a plain
-                // mouse click on a bar label.
-                //
-                // Deliberately does not also return early or consume the key — the event must
-                // still fall through to the rest of this dispatch unchanged. A dropdown open
-                // from a genuine user click, dismissed by a stray letter, now also lets that
-                // letter reach and mutate the buffer underneath. Swallowing the key instead
-                // would silently eat whatever the user actually meant to type, which is the
-                // worse failure mode. A plain Escape close already leaves the toggleable bar
-                // row itself visible too, so an unrecognised key closing only the dropdown —
-                // and letting the key fall through — is the narrower, consistent fix.
-                quadraui::Handled::Ignored => {
-                    if menu_open && matches!(event, UiEvent::KeyPressed { .. }) {
-                        app_menu.borrow_mut().dismiss(backend);
+                // On the toggleable-menu-bar profile, `route_menu_bar_
+                // reveal`'s Alt+<letter> shim (just above) can reveal the bar in
+                // this very dispatch, before any paint has refreshed
+                // `menu_items_rect` — `render::menu_bar_intercept_rect` falls
+                // back to a synthetic full-width row for exactly that frame; see
+                // its own doc. Always `cached` unchanged on GTK/macOS/Win
+                // (`menu_bar_toggleable` is never `true` there).
+                let bar_rect = render::menu_bar_intercept_rect(
+                    menu_bar_toggleable,
+                    self.menu_items_rect.get(),
+                    backend.viewport().width,
+                );
+                // With no dropdown open, a pointer past the last label is
+                // `Ignored` so the Command Center and window controls receive
+                // it; a hover leaving the labels is still cleared, and a view
+                // that moved asks for the repaint that shows it.
+                let view_before = app_menu.borrow().view.clone();
+                let menu_event = app_menu.borrow_mut().handle_ui_event(
+                    &mut app_menu_state.borrow_mut(),
+                    &event,
+                    backend,
+                    bar_rect,
+                );
+                if matches!(menu_event, quadraui::Handled::Ignored)
+                    && app_menu.borrow().view != view_before
+                {
+                    self.draw_needed.set(true);
+                }
+                match menu_event {
+                    quadraui::Handled::Event(quadraui::AppMenuEvent::Activated(id)) => {
+                        self.handle_menu_action(id.as_str().to_string());
                         self.draw_needed.set(true);
+                        return quadraui::Reaction::Redraw;
+                    }
+                    quadraui::Handled::Event(_) | quadraui::Handled::Consumed => {
+                        self.draw_needed.set(true);
+                        return quadraui::Reaction::Redraw;
+                    }
+                    // A dropdown that was genuinely open (`menu_open`, not just the bar revealed)
+                    // and a `KeyPressed` it doesn't recognise (anything but Escape/arrows/Enter/
+                    // a matching Alt+<letter>, all handled above) falls all the way through to
+                    // `Ignored` — type-ahead is off, so `quadraui::AppMenu::handle` reports the
+                    // key unhandled and does not dismiss itself. Left alone, the dropdown stays `is_open()`
+                    // and keeps painting every subsequent frame while this same event keeps
+                    // flowing to the Vim/editor dispatch below and is applied there as normal —
+                    // so a key sequence that happens to open a menu leaves every following
+                    // keystroke editing the buffer correctly *underneath* a dropdown that
+                    // visually never goes away. Closing here mirrors `AppMenu::handle`'s own
+                    // `handle_escape` for the one case that handler can't reach: the key wasn't
+                    // Escape, so `AppMenu::handle` never ran that arm itself.
+                    //
+                    // This lives in *shared* `handle_dispatch`, not TUI-side wiring, so the same
+                    // dismiss-on-unrecognised-key behaviour lands on GTK and macOS too, where
+                    // `menu_bar_visible` is always `true` and `menu_open` is reachable by a plain
+                    // mouse click on a bar label.
+                    //
+                    // Deliberately does not also return early or consume the key — the event must
+                    // still fall through to the rest of this dispatch unchanged. A dropdown open
+                    // from a genuine user click, dismissed by a stray letter, now also lets that
+                    // letter reach and mutate the buffer underneath. Swallowing the key instead
+                    // would silently eat whatever the user actually meant to type, which is the
+                    // worse failure mode. A plain Escape close already leaves the toggleable bar
+                    // row itself visible too, so an unrecognised key closing only the dropdown —
+                    // and letting the key fall through — is the narrower, consistent fix.
+                    quadraui::Handled::Ignored => {
+                        if menu_open && matches!(event, UiEvent::KeyPressed { .. }) {
+                            app_menu.borrow_mut().dismiss(backend);
+                            self.draw_needed.set(true);
+                        }
                     }
                 }
             }
@@ -638,7 +660,7 @@ impl App {
                         //    pre-existing GTK gap noted at the old comment
                         //    here rather than needing its own audit.
                         //  * `Insert`: was `"Insert"`, and the shared decoder
-                        //    used to return `None` for `NamedKey::Insert`
+                        // used to return `None` for `NamedKey::Insert`
                         //    (dropping the key entirely — GTK's terminal PTY
                         //    passthrough bypassed the shared decoder just to
                         //    avoid that). `render::engine_key_from_ui` now

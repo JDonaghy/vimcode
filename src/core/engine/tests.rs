@@ -11325,6 +11325,701 @@ fn test_reload_marks_lsp_dirty() {
     let _ = std::fs::remove_file(&path);
 }
 
+// =======================================================================
+// Tests: reloading a buffer from disk is undoable
+// =======================================================================
+//
+// Every path that replaces a buffer's text with what's on disk — autoread
+// (`check_file_changes`), `:e[dit]!`, project-wide replace
+// (`apply_replace_result`), Source Control discard/discard-all
+// (`sc_discard_file`/`sc_discard_all_unstaged`), and hunk revert
+// (`diff_peek_revert`) — now goes through `BufferState::reload_from_disk`,
+// which commits the replacement as one ordinary undo step instead of
+// discarding history outright.
+
+#[test]
+fn test_autoread_reload_is_one_undo_step_with_restore_hint() {
+    let path = test_temp_path("vimcode_undoreload_autoread.txt");
+    std::fs::write(&path, "work\n").unwrap();
+    let mut engine = Engine::new();
+    engine.settings.undoreload = 10_000;
+    engine.settings.autoread = true;
+    engine.new_tab(Some(&path));
+    let buf_id = engine.active_buffer_id();
+    assert!(!engine.buffer_manager.get(buf_id).unwrap().dirty);
+
+    // An external tool throws the work away.
+    std::fs::write(&path, "discarded\n").unwrap();
+    engine.buffer_manager.get_mut(buf_id).unwrap().file_mtime =
+        Some(std::time::SystemTime::UNIX_EPOCH);
+
+    assert!(engine.check_file_changes());
+    assert_eq!(buffer_text(&engine), "discarded\n");
+    assert!(
+        engine.message.contains("reloaded from disk") && engine.message.contains("u to restore"),
+        "got: {}",
+        engine.message
+    );
+    assert!(
+        !engine.dirty(),
+        "freshly reloaded text matches disk — not modified"
+    );
+
+    press_char(&mut engine, 'u');
+    assert_eq!(buffer_text(&engine), "work\n");
+    assert!(
+        engine.dirty(),
+        "restored pre-reload text differs from disk — modified"
+    );
+
+    press_ctrl(&mut engine, 'r');
+    assert_eq!(buffer_text(&engine), "discarded\n");
+    assert!(!engine.dirty());
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn test_autoread_noop_reload_updates_mtime_only() {
+    let path = test_temp_path("vimcode_undoreload_noop.txt");
+    std::fs::write(&path, "same\n").unwrap();
+    let mut engine = Engine::new();
+    engine.settings.undoreload = 10_000;
+    engine.settings.autoread = true;
+    engine.new_tab(Some(&path));
+    let buf_id = engine.active_buffer_id();
+    engine.message.clear();
+
+    // A bare `touch`: mtime changes, content doesn't.
+    engine.buffer_manager.get_mut(buf_id).unwrap().file_mtime =
+        Some(std::time::SystemTime::UNIX_EPOCH);
+    assert!(
+        !engine.check_file_changes(),
+        "no content change — nothing to report"
+    );
+    assert_eq!(buffer_text(&engine), "same\n");
+    assert!(
+        engine.message.is_empty(),
+        "a no-op reload must show no message, got: {}",
+        engine.message
+    );
+    assert!(
+        engine
+            .buffer_manager
+            .get(buf_id)
+            .unwrap()
+            .undo_tree
+            .nodes
+            .is_empty(),
+        "a no-op reload must not create an undo step"
+    );
+    assert_ne!(
+        engine.buffer_manager.get(buf_id).unwrap().file_mtime,
+        Some(std::time::SystemTime::UNIX_EPOCH),
+        "mtime must still be refreshed even when content is unchanged"
+    );
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn test_edit_bang_reload_is_undoable() {
+    let path = test_temp_path("vimcode_undoreload_editbang.txt");
+    std::fs::write(&path, "saved\n").unwrap();
+    let mut engine = Engine::new();
+    engine.settings.undoreload = 10_000;
+    engine.new_tab(Some(&path));
+    // An edit the user wants `:e!` to discard, applied directly so it
+    // isn't itself an undo-tree commit — the tree is empty when `:e!` runs,
+    // exercising `replace_content_as_reload`'s own `ensure_root`.
+    engine.buffer_mut().insert(0, "unsaved ");
+    let unsaved_text = buffer_text(&engine);
+
+    engine.execute_command("edit!");
+    assert_eq!(buffer_text(&engine), "saved\n");
+    assert!(
+        engine.message.contains("u to restore"),
+        "got: {}",
+        engine.message
+    );
+    assert!(!engine.dirty());
+
+    assert!(engine.undo());
+    assert_eq!(buffer_text(&engine), unsaved_text);
+    assert!(engine.dirty());
+
+    assert!(engine.redo());
+    assert_eq!(buffer_text(&engine), "saved\n");
+    assert!(!engine.dirty());
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn test_edit_bang_on_text_matching_disk_clears_modified_flag() {
+    // `x` then `P` (delete a char, retype it) flags the buffer modified
+    // even though the text is back to what's on disk. `:e!` must still
+    // clear that stale `[+]` flag — the old `Unchanged` early return in
+    // `replace_content_as_reload` skipped `dirty = false` entirely.
+    let path = test_temp_path("vimcode_undoreload_editbang_noop.txt");
+    std::fs::write(&path, "saved\n").unwrap();
+    let mut engine = Engine::new();
+    engine.settings.undoreload = 10_000;
+    engine.new_tab(Some(&path));
+
+    press_char(&mut engine, 'x');
+    press_char(&mut engine, 'P');
+    assert_eq!(buffer_text(&engine), "saved\n");
+    assert!(
+        engine.dirty(),
+        "x then P flags the buffer modified even though the text round-tripped"
+    );
+
+    engine.execute_command("edit!");
+    assert_eq!(buffer_text(&engine), "saved\n");
+    assert!(
+        !engine.dirty(),
+        ":e! on text matching disk must clear the modified flag"
+    );
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn test_project_replace_reload_is_undoable() {
+    let dir = make_search_dir("replace_reload_undo");
+    let path = dir.join("sample.txt");
+    let mut engine = Engine::open(&path);
+    engine.settings.undoreload = 10_000;
+    let original = buffer_text(&engine);
+    assert!(original.contains("hello"));
+
+    engine.project_search_query = "hello".to_string();
+    engine.project_replace_text = "hi".to_string();
+    engine.run_project_replace(&dir);
+
+    let replaced = buffer_text(&engine);
+    assert!(replaced.contains("hi world"));
+    assert!(!engine.dirty());
+
+    assert!(engine.undo());
+    assert_eq!(buffer_text(&engine), original);
+    assert!(engine.dirty());
+
+    assert!(engine.redo());
+    assert_eq!(buffer_text(&engine), replaced);
+    assert!(!engine.dirty());
+}
+
+#[test]
+#[cfg(not(target_os = "windows"))] // git diff/apply tests require Unix-style paths
+fn test_sc_discard_file_reload_is_undoable() {
+    let (dir, file) = setup_git_diff_split_repo("sc_discard_undo");
+    let mut engine = Engine::new();
+    engine.settings.undoreload = 10_000;
+    engine.cwd = dir.clone();
+    engine
+        .open_file_with_mode(&file, OpenMode::Permanent)
+        .unwrap();
+    let modified_text = buffer_text(&engine);
+    assert!(modified_text.contains("hello world"));
+
+    engine.sc_discard_file("hello.rs");
+    assert_eq!(
+        buffer_text(&engine),
+        "fn main() {\n    println!(\"hello\");\n}\n"
+    );
+    assert!(!engine.dirty());
+
+    assert!(engine.undo());
+    assert_eq!(buffer_text(&engine), modified_text);
+    assert!(engine.dirty());
+
+    assert!(engine.redo());
+    assert_eq!(
+        buffer_text(&engine),
+        "fn main() {\n    println!(\"hello\");\n}\n"
+    );
+    assert!(!engine.dirty());
+}
+
+#[test]
+#[cfg(not(target_os = "windows"))]
+fn test_sc_discard_all_leaves_unrelated_modified_buffer_untouched() {
+    let (dir, file_a) = setup_git_diff_split_repo("discard_all_untouched");
+    let file_b = dir.join("other.txt");
+    std::fs::write(&file_b, "original b\n").unwrap();
+    std::process::Command::new("git")
+        .args(["add", "other.txt"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    std::process::Command::new("git")
+        .args(["commit", "-m", "add other"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+
+    let mut engine = Engine::new();
+    engine.settings.undoreload = 10_000;
+    engine.cwd = dir.clone();
+    engine
+        .open_file_with_mode(&file_a, OpenMode::Permanent)
+        .unwrap();
+    engine.new_tab(Some(&file_b));
+    // `file_b` itself is unchanged on disk — only the buffer has an
+    // unsaved edit, so it must not appear in `sc_discard_all_unstaged`'s
+    // discard list.
+    engine.buffer_mut().insert(0, "unsaved edit to b\n");
+    let edited_b_text = buffer_text(&engine);
+
+    engine.sc_refresh();
+    engine.sc_discard_all_unstaged();
+
+    assert_eq!(
+        buffer_text(&engine),
+        edited_b_text,
+        "a buffer whose file wasn't discarded must be left untouched"
+    );
+
+    engine.goto_tab(0);
+    assert_eq!(
+        buffer_text(&engine),
+        "fn main() {\n    println!(\"hello\");\n}\n",
+        "the actually-discarded file must be reverted"
+    );
+}
+
+// =======================================================================
+// Tests: Source Control discard saves a copy to local history first
+// =======================================================================
+
+#[test]
+#[cfg(not(target_os = "windows"))]
+fn test_sc_discard_all_captures_on_disk_text_even_for_closed_files() {
+    let (dir, hello) = setup_git_diff_split_repo("discard_all_lh");
+    let _home = crate::core::paths::set_test_home(&dir.join("home"));
+
+    // A second tracked file, modified on disk but never opened in a
+    // buffer.
+    let second = dir.join("second.rs");
+    std::fs::write(&second, "fn second() {}\n").unwrap();
+    std::process::Command::new("git")
+        .args(["add", "second.rs"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    std::process::Command::new("git")
+        .args(["commit", "-m", "add second"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    std::fs::write(&second, "fn second() { /* edited */ }\n").unwrap();
+    let hello_before = std::fs::read_to_string(&hello).unwrap();
+    let second_before = std::fs::read_to_string(&second).unwrap();
+
+    let mut engine = Engine::new();
+    engine.cwd = dir.clone();
+    engine.sc_refresh();
+
+    engine.sc_confirm_discard_all();
+    assert!(engine.dialog.is_some());
+    assert_eq!(
+        engine.dialog.as_ref().unwrap().body[1],
+        "A copy will be kept in local history."
+    );
+    engine.dialog_click_button(1); // "Discard All"
+
+    assert_eq!(
+        std::fs::read_to_string(&hello).unwrap(),
+        "fn main() {\n    println!(\"hello\");\n}\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&second).unwrap(),
+        "fn second() {}\n"
+    );
+    assert!(
+        engine.message.contains("Discarded 2 files") && engine.message.contains(":LocalHistory"),
+        "got: {}",
+        engine.message
+    );
+
+    let cfg_dir = crate::core::local_history::default_dir().unwrap();
+    let hello_entries = crate::core::local_history::list(&cfg_dir, &hello);
+    assert_eq!(
+        crate::core::local_history::read_content(&hello_entries[0].file).as_deref(),
+        Some(hello_before.as_str())
+    );
+    let second_entries = crate::core::local_history::list(&cfg_dir, &second);
+    assert_eq!(
+        crate::core::local_history::read_content(&second_entries[0].file).as_deref(),
+        Some(second_before.as_str()),
+        "the never-opened file's on-disk text must be captured too"
+    );
+}
+
+#[test]
+#[cfg(not(target_os = "windows"))]
+fn test_sc_discard_oversized_file_shows_second_confirm_and_cancel_leaves_disk_untouched() {
+    let (dir, hello) = setup_git_diff_split_repo("discard_oversize");
+    let _home = crate::core::paths::set_test_home(&dir.join("home"));
+
+    let mut engine = Engine::new();
+    engine.cwd = dir.clone();
+    engine.settings.localhistorymaxfilesize = 0; // any non-empty file "fails" capture
+    let modified_text = std::fs::read_to_string(&hello).unwrap();
+
+    engine.sc_discard_file("hello.rs");
+    assert_eq!(
+        std::fs::read_to_string(&hello).unwrap(),
+        modified_text,
+        "a capture failure must block the discard, not just warn after the fact"
+    );
+    let dialog = engine
+        .dialog
+        .as_ref()
+        .expect("second confirmation expected");
+    assert_eq!(dialog.tag, "confirm_sc_discard_uncapturable");
+    assert!(dialog.body[0].contains("hello.rs"), "{:?}", dialog.body);
+    assert!(dialog.body[1]
+        .to_lowercase()
+        .contains("cannot be recovered"));
+
+    // Cancel: nothing changes on disk, nothing left pending.
+    engine.dialog_cancel();
+    assert_eq!(std::fs::read_to_string(&hello).unwrap(), modified_text);
+    assert!(engine.pending_sc_discard_force.is_none());
+
+    // Retry and this time confirm "Discard Anyway".
+    engine.sc_discard_file("hello.rs");
+    engine.dialog_click_button(1); // "Discard Anyway"
+    assert_eq!(
+        std::fs::read_to_string(&hello).unwrap(),
+        "fn main() {\n    println!(\"hello\");\n}\n",
+        "confirming the second dialog must actually discard"
+    );
+    assert_eq!(
+        engine.message, "Discarded hello.rs",
+        "a file whose copy could not be saved must not get a :LocalHistory restore hint"
+    );
+}
+
+#[test]
+#[cfg(not(target_os = "windows"))]
+fn test_sc_discard_all_forced_omits_restore_hint_only_for_uncaptured_file() {
+    let (dir, hello) = setup_git_diff_split_repo("discard_all_mixed");
+    let _home = crate::core::paths::set_test_home(&dir.join("home"));
+
+    // A second tracked file whose working-tree content is not UTF-8, so
+    // local history cannot hold it.
+    let second = dir.join("second.rs");
+    std::fs::write(&second, "fn second() {}\n").unwrap();
+    for args in [
+        &["add", "second.rs"][..],
+        &["commit", "-m", "add second"][..],
+    ] {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+    }
+    std::fs::write(&second, [0xff, 0xfe, 0x00, 0x80]).unwrap();
+
+    let mut engine = Engine::new();
+    engine.cwd = dir.clone();
+    engine.sc_refresh();
+
+    engine.sc_confirm_discard_all();
+    engine.dialog_click_button(1); // "Discard All"
+    let dialog = engine
+        .dialog
+        .as_ref()
+        .expect("second confirmation expected for the non-UTF-8 file");
+    assert_eq!(dialog.tag, "confirm_sc_discard_uncapturable");
+    assert!(dialog.body[0].contains("second.rs"), "{:?}", dialog.body);
+    assert!(!dialog.body[0].contains("hello.rs"), "{:?}", dialog.body);
+    engine.dialog_click_button(1); // "Discard Anyway"
+
+    assert_eq!(
+        std::fs::read_to_string(&second).unwrap(),
+        "fn second() {}\n"
+    );
+    assert_eq!(
+        engine.message,
+        "Discarded 2 files (restore each with :LocalHistory {path}; no copy kept of: second.rs)"
+    );
+    let cfg_dir = crate::core::local_history::default_dir().unwrap();
+    assert!(!crate::core::local_history::list(&cfg_dir, &hello).is_empty());
+    assert!(crate::core::local_history::list(&cfg_dir, &second).is_empty());
+}
+
+#[test]
+#[cfg(not(target_os = "windows"))]
+fn test_sc_discard_with_local_history_off_skips_second_confirm() {
+    let (dir, hello) = setup_git_diff_split_repo("discard_lh_off");
+    let _home = crate::core::paths::set_test_home(&dir.join("home"));
+
+    let mut engine = Engine::new();
+    engine.cwd = dir.clone();
+    engine.settings.localhistory = false;
+    engine.settings.localhistorymaxfilesize = 0; // would fail capture if history were on
+
+    engine.sc_discard_file("hello.rs");
+    assert!(
+        engine.dialog.is_none(),
+        "local history off must never show the second confirmation"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&hello).unwrap(),
+        "fn main() {\n    println!(\"hello\");\n}\n"
+    );
+    assert!(
+        !engine.message.contains(":LocalHistory"),
+        "no restore hint when nothing was captured, got: {}",
+        engine.message
+    );
+}
+
+#[test]
+#[cfg(not(target_os = "windows"))]
+fn test_sc_discard_file_capture_resolves_against_repo_root_not_cwd() {
+    let (dir, hello) = setup_git_diff_split_repo("discard_subdir");
+    let _home = crate::core::paths::set_test_home(&dir.join("home"));
+    let sub = dir.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let modified_text = std::fs::read_to_string(&hello).unwrap();
+
+    let mut engine = Engine::new();
+    engine.cwd = sub; // below the repo root
+
+    engine.sc_discard_file("hello.rs");
+    assert_eq!(
+        std::fs::read_to_string(&hello).unwrap(),
+        "fn main() {\n    println!(\"hello\");\n}\n",
+        "discard itself must still work from a subdirectory"
+    );
+
+    let cfg_dir = crate::core::local_history::default_dir().unwrap();
+    let entries = crate::core::local_history::list(&cfg_dir, &hello);
+    assert_eq!(
+        crate::core::local_history::read_content(&entries[0].file).as_deref(),
+        Some(modified_text.as_str()),
+        "capture must read the repo-root-relative file, not cwd-relative"
+    );
+}
+
+#[test]
+fn test_sc_discard_all_reports_restore_error_instead_of_silently_ignoring() {
+    let dir = test_temp_path("vimcode_sc_discard_all_error");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::process::Command::new("git")
+        .args(["init"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+
+    let mut engine = Engine::new();
+    engine.cwd = dir.clone();
+    engine.settings.localhistory = false;
+    // A path git doesn't know about: `git checkout --` fails outright
+    // instead of silently doing nothing.
+    engine.sc_file_statuses = vec![git::FileStatus {
+        path: "does-not-exist.rs".to_string(),
+        staged: None,
+        unstaged: Some(git::StatusKind::Modified),
+        unmerged: None,
+    }];
+
+    engine.sc_discard_all_unstaged();
+    assert!(
+        engine.message.starts_with("discard all:") && engine.message.len() > "discard all:".len(),
+        "a failed `git restore` must be reported, not ignored; got: {:?}",
+        engine.message
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[cfg(not(target_os = "windows"))]
+fn test_diff_peek_revert_reload_is_undoable() {
+    let (dir, file) = setup_git_diff_split_repo("diffpeek_undo");
+    // `git::revert_hunk` applies the reverse patch with `--index`, which
+    // requires the hunk's "after" text to already match the index — stage
+    // it first so the revert actually succeeds (an unstaged-only reverse
+    // apply with `--index` fails with "does not match index", a
+    // `git::revert_hunk` limitation unrelated to undo-tree reload
+    // behaviour, so worked around here rather than fixed).
+    std::process::Command::new("git")
+        .args(["add", "hello.rs"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let mut engine = Engine::new();
+    engine.settings.undoreload = 10_000;
+    engine.cwd = dir.clone();
+    engine
+        .open_file_with_mode(&file, OpenMode::Permanent)
+        .unwrap();
+    let buf_id = engine.active_buffer_id();
+    engine.refresh_git_diff(buf_id);
+    assert!(!engine
+        .buffer_manager
+        .get(buf_id)
+        .unwrap()
+        .diff_hunks
+        .is_empty());
+    let modified_text = buffer_text(&engine);
+
+    engine.view_mut().cursor.line = 1;
+    engine.open_diff_peek();
+    assert!(engine.diff_peek.is_some(), "message: {}", engine.message);
+
+    engine.diff_peek_revert();
+    assert_eq!(
+        buffer_text(&engine),
+        "fn main() {\n    println!(\"hello\");\n}\n"
+    );
+    assert!(!engine.dirty());
+
+    assert!(engine.undo());
+    assert_eq!(buffer_text(&engine), modified_text);
+    assert!(engine.dirty());
+
+    assert!(engine.redo());
+    assert_eq!(
+        buffer_text(&engine),
+        "fn main() {\n    println!(\"hello\");\n}\n"
+    );
+    assert!(!engine.dirty());
+}
+
+#[test]
+fn test_undoreload_limit_skips_undo_step_for_oversized_buffer() {
+    let path = test_temp_path("vimcode_undoreload_cap.txt");
+    let big: String = (0..20).map(|i| format!("line{i}\n")).collect();
+    std::fs::write(&path, &big).unwrap();
+    let mut engine = Engine::new();
+    engine.settings.undoreload = 10;
+    engine.settings.autoread = true;
+    engine.new_tab(Some(&path));
+    let buf_id = engine.active_buffer_id();
+
+    std::fs::write(&path, "small\n").unwrap();
+    engine.buffer_manager.get_mut(buf_id).unwrap().file_mtime =
+        Some(std::time::SystemTime::UNIX_EPOCH);
+    assert!(engine.check_file_changes());
+    assert_eq!(buffer_text(&engine), "small\n");
+    assert!(
+        !engine.message.contains("u to restore"),
+        "an oversized reload must not offer undo, got: {}",
+        engine.message
+    );
+    assert!(
+        !engine.undo(),
+        "no undo step should exist when 'undoreload' ruled it out"
+    );
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn test_undoreload_zero_disables_undo_step() {
+    let path = test_temp_path("vimcode_undoreload_zero.txt");
+    std::fs::write(&path, "work\n").unwrap();
+    let mut engine = Engine::new();
+    engine.settings.undoreload = 0;
+    engine.settings.autoread = true;
+    engine.new_tab(Some(&path));
+    let buf_id = engine.active_buffer_id();
+
+    std::fs::write(&path, "discarded\n").unwrap();
+    engine.buffer_manager.get_mut(buf_id).unwrap().file_mtime =
+        Some(std::time::SystemTime::UNIX_EPOCH);
+    assert!(engine.check_file_changes());
+    assert!(
+        !engine.undo(),
+        "'undoreload'=0 must save no undo step at all"
+    );
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn test_undoreload_negative_always_saves_regardless_of_size() {
+    let path = test_temp_path("vimcode_undoreload_negative.txt");
+    let big: String = (0..50).map(|i| format!("line{i}\n")).collect();
+    std::fs::write(&path, &big).unwrap();
+    let mut engine = Engine::new();
+    engine.settings.undoreload = -1;
+    engine.settings.autoread = true;
+    engine.new_tab(Some(&path));
+    let buf_id = engine.active_buffer_id();
+
+    std::fs::write(&path, "small\n").unwrap();
+    engine.buffer_manager.get_mut(buf_id).unwrap().file_mtime =
+        Some(std::time::SystemTime::UNIX_EPOCH);
+    assert!(engine.check_file_changes());
+    assert!(
+        engine.undo(),
+        "a negative 'undoreload' must always save a step, regardless of size"
+    );
+    assert_eq!(buffer_text(&engine), big);
+
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Repeated reloads with no edits in between form one consecutive run —
+/// bounded to the 10 most recent, dropping the oldest, never coalescing.
+#[test]
+fn test_reload_run_keeps_at_most_ten_consecutive_reload_steps() {
+    let path = test_temp_path("vimcode_undoreload_run_cap.txt");
+    std::fs::write(&path, "v0\n").unwrap();
+    let mut engine = Engine::new();
+    engine.settings.undoreload = 10_000;
+    engine.settings.autoread = true;
+    engine.new_tab(Some(&path));
+    let buf_id = engine.active_buffer_id();
+
+    for i in 1..=12 {
+        std::fs::write(&path, format!("v{i}\n")).unwrap();
+        engine.buffer_manager.get_mut(buf_id).unwrap().file_mtime =
+            Some(std::time::SystemTime::UNIX_EPOCH);
+        assert!(engine.check_file_changes());
+    }
+    assert_eq!(buffer_text(&engine), "v12\n");
+
+    let live_reloads = engine
+        .buffer_manager
+        .get(buf_id)
+        .unwrap()
+        .undo_tree
+        .nodes
+        .iter()
+        .filter(|n| !n.removed && n.is_reload)
+        .count();
+    assert_eq!(
+        live_reloads, 10,
+        "must keep exactly the 10 most recent consecutive reload steps"
+    );
+
+    // `v11`..`v3` are each one `u` away; the 2 oldest reloads (`v1`, `v2`)
+    // were dropped, so the 10th `u` lands straight on the root (`v0`),
+    // never on either of them.
+    for _ in 0..10 {
+        assert!(engine.undo());
+    }
+    assert_eq!(buffer_text(&engine), "v0\n");
+    assert!(
+        !engine.undo(),
+        "only the 10 most recent reload steps should be reachable"
+    );
+
+    let _ = std::fs::remove_file(&path);
+}
+
 #[test]
 fn test_undo_redo_marks_lsp_dirty() {
     let mut engine = Engine::new();
@@ -15106,6 +15801,82 @@ fn test_rename_file_empty_name() {
     assert!(result.unwrap_err().contains("empty"));
 }
 
+/// Renaming a symlink onto its own target must be refused, not treated as
+/// a case-only rename of "the same file". `old_path.canonicalize()` and
+/// `new_path.canonicalize()` both resolve a symlink to the file it points
+/// at, so comparing canonicalized paths alone cannot tell the symlink
+/// entry apart from the real file it targets — `fs::rename` would then
+/// replace the real file's directory entry with the symlink, destroying
+/// its contents. Unix-only: symlinks on Windows need `SeCreateSymbolicLinkPrivilege`,
+/// which isn't available in CI.
+#[cfg(unix)]
+#[test]
+fn test_rename_symlink_onto_its_own_target_is_refused() {
+    let dir = test_temp_path("vimcode_rename_symlink_onto_target");
+    std::fs::create_dir_all(&dir).unwrap();
+    let real = dir.join("real2358");
+    std::fs::write(&real, "real-contents").unwrap();
+    let link = dir.join("link2358");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+
+    let mut engine = Engine::new();
+    let result = engine.rename_file(&link, "real2358");
+
+    assert!(
+        result.is_err(),
+        "renaming a symlink onto the file it points at must be refused"
+    );
+    assert!(
+        result.unwrap_err().contains("already exists"),
+        "the error must name the conflict"
+    );
+    assert!(
+        link.symlink_metadata().is_ok(),
+        "the symlink must still be in place after a refused rename"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&real).unwrap(),
+        "real-contents",
+        "the real file's contents must survive the refused rename"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A broken symlink at the destination must still count as "occupied":
+/// `Path::exists` follows symlinks and reports `false` for a broken one,
+/// so the check must use `symlink_metadata` instead or it would silently
+/// let `fs::rename` replace the dangling link.
+#[cfg(unix)]
+#[test]
+fn test_rename_onto_broken_symlink_is_refused() {
+    let dir = test_temp_path("vimcode_rename_onto_broken_symlink");
+    std::fs::create_dir_all(&dir).unwrap();
+    let old = dir.join("old2358");
+    std::fs::write(&old, "old-contents").unwrap();
+    let broken_link = dir.join("broken2358");
+    std::os::unix::fs::symlink(dir.join("does_not_exist2358"), &broken_link).unwrap();
+
+    let mut engine = Engine::new();
+    let result = engine.rename_file(&old, "broken2358");
+
+    assert!(
+        result.is_err(),
+        "renaming onto a broken symlink must be refused rather than \
+         silently replacing it"
+    );
+    assert!(
+        old.exists(),
+        "the source file must still exist after a refused rename"
+    );
+    assert!(
+        broken_link.symlink_metadata().is_ok(),
+        "the broken symlink must still be in place"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn test_move_file_basic() {
     let base = test_temp_path("vimcode_move_basic");
@@ -15225,6 +15996,97 @@ fn test_move_file_same_directory_noop() {
     let result = engine.move_file(&src, &base);
     assert!(result.is_ok());
     assert!(src.exists(), "file should still be at original location");
+
+    // Cleanup
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_move_file_refuses_silent_overwrite() {
+    let base = test_temp_path("vimcode_move_conflict");
+    let dest_dir = base.join("dest");
+    std::fs::create_dir_all(&dest_dir).unwrap();
+    let src = base.join("foo.txt");
+    std::fs::write(&src, "src-data").unwrap();
+    let existing = dest_dir.join("foo.txt");
+    std::fs::write(&existing, "existing-data").unwrap();
+
+    let mut engine = Engine::new();
+    let result = engine.move_file(&src, &dest_dir);
+    assert!(
+        result.is_err(),
+        "a move onto an occupied destination must be refused, not silently replace it"
+    );
+    assert!(src.exists(), "source must still exist after a refused move");
+    assert_eq!(
+        std::fs::read(&existing).unwrap(),
+        b"existing-data",
+        "the existing destination must be untouched"
+    );
+
+    // Cleanup
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_move_file_refuses_folder_destination() {
+    let base = test_temp_path("vimcode_move_folder_conflict");
+    let dest_dir = base.join("dest");
+    std::fs::create_dir_all(dest_dir.join("samename")).unwrap();
+    let src = base.join("samename");
+    std::fs::create_dir_all(&src).unwrap();
+
+    let mut engine = Engine::new();
+    let result = engine.move_file(&src, &dest_dir);
+    assert!(result.is_err(), "a folder destination must be refused");
+    assert!(
+        result.unwrap_err().contains("folder"),
+        "the error must explain it's a folder destination"
+    );
+    assert!(src.exists(), "source folder must still exist");
+    assert!(
+        dest_dir.join("samename").exists(),
+        "existing destination folder must be untouched"
+    );
+
+    // Cleanup
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_move_conflict_distinguishes_file_and_folder() {
+    let base = test_temp_path("vimcode_move_conflict_kind");
+    let dest_dir = base.join("dest");
+    std::fs::create_dir_all(&dest_dir).unwrap();
+
+    let file_src = base.join("f.txt");
+    std::fs::write(&file_src, "x").unwrap();
+    std::fs::write(dest_dir.join("f.txt"), "y").unwrap();
+    assert!(
+        matches!(
+            Engine::move_conflict(&file_src, &dest_dir),
+            Some(super::buffers::MoveConflict::File(_))
+        ),
+        "an occupied file destination must report a File conflict"
+    );
+
+    let dir_src = base.join("d");
+    std::fs::create_dir_all(&dir_src).unwrap();
+    std::fs::create_dir_all(dest_dir.join("d")).unwrap();
+    assert!(
+        matches!(
+            Engine::move_conflict(&dir_src, &dest_dir),
+            Some(super::buffers::MoveConflict::Folder(_))
+        ),
+        "an occupied folder destination must report a Folder conflict"
+    );
+
+    let clear_src = base.join("clear.txt");
+    std::fs::write(&clear_src, "z").unwrap();
+    assert!(
+        Engine::move_conflict(&clear_src, &dest_dir).is_none(),
+        "an unoccupied destination must report no conflict"
+    );
 
     // Cleanup
     let _ = std::fs::remove_dir_all(&base);
