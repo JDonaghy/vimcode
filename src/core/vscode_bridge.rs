@@ -364,9 +364,11 @@ fn vscode_shadow_skip_reason(
 /// skip needed for those. Only the handful of states where letting the key
 /// reach `EditEngine` at all would be actively wrong stay here:
 ///
-/// - every overlay state [`vscode_overlay_active`] lists, plus a bare
-///   `Ctrl+K`: this engine would set its *own* internal pending-chord bit
-///   instead of vimcode's `vscode_pending_ctrl_k`, which
+/// - every overlay state [`vscode_overlay_active`] lists, plus `Ctrl+K`
+///   (bare, or with `Shift`/`Alt` also held — the `base_key` stripping
+///   below catches those too, harmlessly, since none of them are bindings
+///   of their own): this engine would set its *own* internal pending-chord
+///   bit instead of vimcode's `vscode_pending_ctrl_k`, which
 ///   `handle_vscode_key`'s own `Ctrl+K` dispatch (reached only on the
 ///   *next* key, after this function's insertion point) reads — two
 ///   independent pending-chord bits would desync instantly. Skipping the
@@ -382,12 +384,48 @@ fn vscode_shadow_skip_reason(
 ///   onto `quadraui_text::Selections` this first integration builds (see
 ///   this module's own top doc); a multi-cursor key falls through to
 ///   `builtin`'s own match arms unchanged, same as every other skip here.
+///   This covers a key that only *acts* on an already-existing multi-cursor
+///   (checked above); a key that *creates* one — `EditEngine`'s own
+///   `Ctrl+D`/`Ctrl+Shift+L` (add next occurrence / select all
+///   occurrences) and `Ctrl+Alt+Up`/`Down` (add cursor above/below) — is
+///   skipped below instead, by name, since `extra_cursors` is still empty
+///   at the time this function runs for it.
 /// - clipboard (`Ctrl+C`/`Ctrl+X`/`Ctrl+V`): `EditEngine` answers these
 ///   with `Effect::ClipboardGet`/`Effect::ClipboardSet` for the host to
 ///   carry out out-of-band; wiring that handshake is later work, so these
 ///   stay on `builtin`'s own, already-host-wired `vscode_copy`/
 ///   `vscode_cut`/`vscode_paste` instead of silently dropping a cut
 ///   selection's text.
+/// - `Ctrl+G` (go to line): `EditEngine` answers this with
+///   `Effect::HostCommand(CommandId::GO_TO_LINE, ..)` rather than editing
+///   anything, but nothing in [`Engine::vscode_live_key`] turns that effect
+///   into `builtin`'s own `vscode_goto_line` (which opens the real
+///   `Mode::Command` prompt) — skipped here so `builtin`'s own `"g"` arm
+///   still runs.
+/// - `Ctrl+D`/`Ctrl+Shift+L` (add next occurrence / select all
+///   occurrences) and `Ctrl+Alt+Up`/`Down` (add cursor above/below):
+///   `EditEngine` implements all four itself, by growing `sel` to more
+///   than one selection — but [`Engine::vscode_live_key`] only ever writes
+///   `sel.primary()` back onto the view cursor/anchor, so the rest would
+///   simply vanish instead of landing in `view.extra_cursors` the way
+///   `builtin`'s own `vscode_ctrl_d`/`vscode_select_all_occurrences`/
+///   `vscode_add_cursor_above`/`_below` do.
+/// - `Ctrl+Enter`/`Ctrl+Shift+Enter` (insert line below/above): `EditEngine`
+///   leaves the cursor on the new blank line; `builtin`'s own
+///   `vscode_insert_line_below`/`_above` (`src/core/engine/vscode.rs`)
+///   leaves it on the original line instead — a genuine, untracked
+///   behaviour difference (not a representability gap like the above),
+///   skipped here until it is settled against VS Code's own convention
+///   and one side is made to match the other.
+/// - `Ctrl+A` (select all): the same `line_count()` trailing-newline
+///   convention gap [`vscode_shadow_skip_reason`] already calls out for
+///   `Ctrl+End`/`Ctrl+A` (its own `"line_shaping"` reason) — `EditEngine`'s
+///   `doc_end()` lands one line short of `builtin`'s own `doc_end()` for a
+///   buffer ending in `\n`, so a selection built from it silently drops
+///   that trailing newline from the copy/cut text. `Ctrl+End` reaches
+///   `EditEngine` too (it is a plain motion, not a chord), but with no
+///   selection built from it there is nothing to drop — only the
+///   selection-building `Ctrl+A` needs the skip.
 fn vscode_live_skip_reason(engine: &Engine, key_name: &str, ctrl: bool) -> Option<&'static str> {
     if vscode_overlay_active(engine) {
         return Some("overlay");
@@ -408,6 +446,15 @@ fn vscode_live_skip_reason(engine: &Engine, key_name: &str, ctrl: bool) -> Optio
         .unwrap_or(key_name);
     if ctrl && matches!(base_key, "k" | "c" | "x" | "v") {
         return Some("clipboard_or_chord");
+    }
+    if ctrl && matches!(key_name, "g" | "d" | "L" | "a") {
+        return Some("workbench_or_multicursor_create");
+    }
+    if ctrl && matches!(key_name, "Alt_Up" | "Alt_Down") {
+        return Some("multicursor_create");
+    }
+    if ctrl && base_key == "Return" {
+        return Some("line_insert_cursor_convention");
     }
     None
 }
@@ -436,6 +483,11 @@ impl Engine {
     /// all for a key it doesn't consume (every effect-or-nothing-returning
     /// arm in its own dispatch returns before touching the buffer or
     /// selection), so there is nothing to undo before falling through.
+    ///
+    /// `*changed` is set only for a key that actually wrote to the buffer
+    /// (an insert, delete, undo or redo) — never for a `Consumed` motion
+    /// like a plain or Shift+arrow, matching `builtin`'s own match arms,
+    /// which likewise never set `changed` for those.
     pub(crate) fn vscode_live_key(
         &mut self,
         key_name: &str,
@@ -454,9 +506,10 @@ impl Engine {
         let mut sel = Selections::single(Selection::new(to_qpos(anchor), to_qpos(cursor)));
 
         let mut live = std::mem::replace(&mut self.vscode_live, quadraui_edit::EditEngine::new());
-        let effects = {
+        let (effects, wrote) = {
             let mut buf = super::vim_bridge::EngineTextBuffer::new(self);
-            live.handle_key(key, mods, &mut buf, &mut sel, &ctx)
+            let effects = live.handle_key(key, mods, &mut buf, &mut sel, &ctx);
+            (effects, buf.wrote())
         };
         let outcome = live.last_key_outcome();
         self.vscode_live = live;
@@ -500,12 +553,14 @@ impl Engine {
             // own grouping (run just before this call, in
             // `src/core/engine/vscode.rs`) already owns vimcode's undo
             // tree; this engine's burst tracking is purely internal
-            // bookkeeping on top of that. `ModeChanged`/`HostCommand`/
-            // `Jump`/`JumpLinewise`/`ExCommand`/`ClipboardGet`/
-            // `ClipboardSet`: no binding this function lets through emits
-            // any of these (`vscode_live_skip_reason` keeps clipboard keys
-            // off this path entirely; `Ctrl+G`'s `HostCommand` has no
-            // `builtin` equivalent to run either way).
+            // bookkeeping on top of that. `ModeChanged`/`Jump`/
+            // `JumpLinewise`/`ExCommand`/`ClipboardGet`/`ClipboardSet`: no
+            // binding this function lets through emits any of these
+            // (`vscode_live_skip_reason` keeps clipboard keys off this path
+            // entirely). `HostCommand`: the one binding that emits it
+            // (`Ctrl+G`'s `GO_TO_LINE`) is skipped too, so `builtin`'s own
+            // `"g"` arm opens the real prompt instead of this falling
+            // through to here with nothing to act on it.
         }
 
         let primary = *sel.primary();
@@ -515,14 +570,42 @@ impl Engine {
         };
         if primary.is_cursor() {
             self.visual_anchor = None;
+            // Mirrors `vscode_clear_selection`/`vscode_extend_selection`
+            // (`src/core/engine/vscode.rs`): `self.mode` and
+            // `visual_anchor` are kept in lockstep everywhere else in VS
+            // Code mode, and `get_visual_selection_text`
+            // (`src/core/engine/visual.rs`) branches on `self.mode`
+            // specifically — leaving it at `Insert` here would make
+            // `builtin`'s own `Ctrl+C`/`Ctrl+X` (still dispatched after
+            // this call, since clipboard keys are skipped above) see no
+            // selection at all despite `visual_anchor` being set.
+            self.mode = Mode::Insert;
         } else {
             self.visual_anchor = Some(super::Cursor {
                 line: primary.anchor.line,
                 col: primary.anchor.col,
             });
             self.visual_end_exclusive = true;
+            self.mode = Mode::Visual;
         }
-        *changed = true;
+        // Only a real edit (`wrote`) marks the buffer changed — a pure
+        // cursor/selection move (arrows, Shift+arrows, Home/End, …) this
+        // engine still reports `Consumed` for must leave `changed` false,
+        // matching `builtin`'s own match arms, none of which set `changed`
+        // for a motion-only key either. `handle_vscode_key`'s `if changed`
+        // block right after this call (`src/core/engine/vscode.rs`) is what
+        // runs `set_dirty`/`preview_tab_promote`/the LSP-dirty mark/
+        // `run_search` on that flag, so getting this wrong here marks the
+        // buffer modified, promotes a preview tab and sends a spurious LSP
+        // `didChange` on every arrow key.
+        if wrote {
+            *changed = true;
+            // Mirrors `builtin`'s own typed-char and `BackSpace` arms
+            // (`src/core/engine/vscode.rs`), which both re-run completion
+            // after an edit so the popup tracks the new prefix instead of
+            // never opening (insert) or going stale (delete).
+            self.trigger_completion(false);
+        }
         Some(EngineAction::None)
     }
 }
@@ -1305,6 +1388,161 @@ mod tests {
         );
     }
 
+    /// A pure cursor motion (`EditEngine` reports `Consumed` for it, but
+    /// never writes through `EngineTextBuffer`) must not mark the buffer
+    /// dirty, promote a preview tab or queue an LSP `didChange` — exactly
+    /// what `builtin`'s own match arms do for the same keys. Regression
+    /// test for the bug where `vscode_live_key` set `*changed = true`
+    /// unconditionally on every `Consumed` outcome.
+    #[test]
+    fn live_engine_arrow_key_leaves_the_buffer_clean() {
+        let mut engine = live_engine("hello\n");
+        engine.view_mut().cursor = crate::core::Cursor { line: 0, col: 1 };
+        engine.set_dirty(false);
+        engine.handle_key("Right", None, false);
+        assert_eq!(
+            engine.view().cursor,
+            crate::core::Cursor { line: 0, col: 2 }
+        );
+        assert!(
+            !engine.active_buffer_state().dirty,
+            "an arrow key must not dirty the buffer"
+        );
+    }
+
+    /// Same as above for Shift+Right (keyboard selection extension): a
+    /// selection-only change is not a buffer edit either.
+    #[test]
+    fn live_engine_shift_arrow_extends_selection_without_dirtying() {
+        let mut engine = live_engine("hello\n");
+        engine.view_mut().cursor = crate::core::Cursor { line: 0, col: 0 };
+        engine.set_dirty(false);
+        engine.handle_key("Shift_Right", None, false);
+        assert_eq!(
+            engine.visual_anchor,
+            Some(crate::core::Cursor { line: 0, col: 0 })
+        );
+        assert!(
+            !engine.active_buffer_state().dirty,
+            "Shift+Right must not dirty the buffer"
+        );
+    }
+
+    /// `Ctrl+D`/`Ctrl+Alt+Up`/`Down` create more than one selection inside
+    /// `EditEngine` itself, but [`Engine::vscode_live_key`] only ever
+    /// writes the primary selection back onto vimcode's own
+    /// `view.extra_cursors` model — so these must be skipped outright and
+    /// fall through to `builtin`'s own multi-cursor implementation instead
+    /// of silently losing every selection past the first.
+    #[test]
+    fn live_engine_ctrl_d_falls_through_to_builtins_multicursor() {
+        let mut engine = live_engine("hello world hello\n");
+        engine.view_mut().cursor = crate::core::Cursor { line: 0, col: 1 };
+        engine.handle_key("d", Some('d'), true);
+        assert!(engine.visual_anchor.is_some());
+        assert_eq!(engine.mode, Mode::Visual);
+        assert_eq!(engine.cursor().col, 4);
+    }
+
+    #[test]
+    fn live_engine_ctrl_alt_down_falls_through_to_builtins_multicursor() {
+        let mut engine = live_engine("aaa\nbbb\nccc\n");
+        engine.view_mut().cursor = crate::core::Cursor { line: 0, col: 1 };
+        engine.handle_key("Alt_Down", None, true);
+        assert_eq!(engine.view().extra_cursors.len(), 1);
+        assert_eq!(
+            engine.view().extra_cursors[0],
+            crate::core::Cursor { line: 1, col: 1 }
+        );
+    }
+
+    /// `Ctrl+G` (go to line): `EditEngine` answers with
+    /// `Effect::HostCommand(GO_TO_LINE, ..)` rather than opening anything —
+    /// `vscode_live_key` has nothing to turn that into, so this key must
+    /// fall through to `builtin`'s own `vscode_goto_line`, which opens the
+    /// real `Mode::Command` prompt.
+    #[test]
+    fn live_engine_ctrl_g_falls_through_to_builtins_goto_line() {
+        let mut engine = live_engine("aaa\nbbb\nccc\n");
+        engine.handle_key("g", Some('g'), true);
+        assert_eq!(engine.mode, Mode::Command);
+    }
+
+    /// A live-handled selection (`Shift+Right`, extending through
+    /// `EditEngine`) must leave `self.mode` in lockstep with
+    /// `visual_anchor`, exactly like `builtin`'s own
+    /// `vscode_extend_selection`/`vscode_clear_selection`/`vscode_select_all`
+    /// — `get_visual_selection_text` (`src/core/engine/visual.rs`)
+    /// branches on `self.mode`, so leaving it at `Insert` here would make a
+    /// following `Ctrl+C` (still `builtin`'s own, since clipboard keys are
+    /// skipped) see no selection at all and copy nothing.
+    #[test]
+    fn live_engine_shift_right_then_ctrl_c_copies_the_selection() {
+        let mut engine = live_engine("hello world\n");
+        engine.view_mut().cursor = crate::core::Cursor { line: 0, col: 0 };
+        for _ in 0..5 {
+            engine.handle_key("Shift_Right", None, false);
+        }
+        assert_eq!(engine.mode, Mode::Visual);
+        engine.handle_key("c", Some('c'), true);
+        let (text, _) = engine
+            .get_register_content('+')
+            .expect("Ctrl+C must populate the clipboard register");
+        assert_eq!(text, "hello");
+    }
+
+    /// `Ctrl+V` (paste) is skipped by [`vscode_live_skip_reason`]
+    /// (`Effect::ClipboardGet` needs a host round-trip this bridge doesn't
+    /// wire up yet) and must still reach `builtin`'s own, already-wired
+    /// `vscode_paste` under `vscode_engine = "quadraui"`.
+    #[test]
+    fn live_engine_ctrl_v_still_pastes_through_builtin() {
+        let mut engine = live_engine("hello\n");
+        engine.set_register_typed('+', "X".to_string(), crate::RegType::Charwise);
+        engine.view_mut().cursor = crate::core::Cursor { line: 0, col: 5 };
+        engine.handle_key("v", Some('v'), true);
+        assert_eq!(engine.buffer().content.to_string(), "helloX\n");
+    }
+
+    /// A typed character that `EditEngine` itself edits the buffer with
+    /// must still re-trigger the completion popup, exactly like
+    /// `builtin`'s own typed-char arm (`src/core/engine/vscode.rs`) does —
+    /// otherwise the popup never opens while typing under
+    /// `vscode_engine = "quadraui"`.
+    #[test]
+    fn live_engine_typed_char_triggers_completion() {
+        let mut engine = live_engine("hel\nhello\n");
+        engine.view_mut().cursor = crate::core::Cursor { line: 0, col: 3 };
+        engine.handle_key("l", Some('l'), false);
+        assert_eq!(engine.buffer().content.to_string(), "hell\nhello\n");
+        assert!(
+            engine
+                .completion_candidates
+                .iter()
+                .any(|c| c.insert_text == "hello"),
+            "typing should have re-triggered completion with `hello` as a candidate: {:?}",
+            engine.completion_candidates
+        );
+    }
+
+    /// Deleting text through `EditEngine` (`BackSpace`) must re-trigger
+    /// completion the same way, matching `builtin`'s own `BackSpace` arm.
+    #[test]
+    fn live_engine_backspace_triggers_completion() {
+        let mut engine = live_engine("hellx\nhello\n");
+        engine.view_mut().cursor = crate::core::Cursor { line: 0, col: 5 };
+        engine.handle_key("BackSpace", None, false);
+        assert_eq!(engine.buffer().content.to_string(), "hell\nhello\n");
+        assert!(
+            engine
+                .completion_candidates
+                .iter()
+                .any(|c| c.insert_text == "hello"),
+            "backspacing should have re-triggered completion: {:?}",
+            engine.completion_candidates
+        );
+    }
+
     /// A live edit still lands through `Engine::insert_with_undo`, so
     /// `builtin`'s own undo tree (not some separate history the shared
     /// engine would have to keep itself — it keeps none, see this module's
@@ -1374,6 +1612,29 @@ mod tests {
             vscode_live_skip_reason(&engine, "v", true),
             Some("clipboard_or_chord")
         );
+    }
+
+    /// `Ctrl+G`/`Ctrl+D`/`Ctrl+Shift+L`/`Ctrl+Alt+Up`/`Down`/`Ctrl+Enter`/
+    /// `Ctrl+Shift+Enter`/`Ctrl+A`: see this function's own doc for why
+    /// each must stay on `builtin`.
+    #[test]
+    fn live_engine_skips_workbench_and_multicursor_create_keys() {
+        let engine = live_engine("hello");
+        for (key_name, ctrl) in [
+            ("g", true),
+            ("d", true),
+            ("L", true),
+            ("Alt_Up", true),
+            ("Alt_Down", true),
+            ("Return", true),
+            ("Shift_Return", true),
+            ("a", true),
+        ] {
+            assert!(
+                vscode_live_skip_reason(&engine, key_name, ctrl).is_some(),
+                "{key_name:?} (ctrl={ctrl}) should be skipped"
+            );
+        }
     }
 
     /// A bare `Ctrl+K` must never reach `EditEngine`: it would set that
